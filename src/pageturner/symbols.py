@@ -249,7 +249,24 @@ def _analyze_measure_contents(
         }
 
     sub_bw = bw[ya:yb, xa:xb]
-    rel_ys = tuple(ly - ya for ly in system.line_ys)
+    # Refine each of the 5 staff line ys locally inside [xa..xb] so slight page skew
+    # never leaves a 1-2px horizontal staff-line stub that mimics a beam or occludes whole rests.
+    local_rel_ys: list[float] = []
+    search_r = max(1, int(round(0.24 * s)))
+    for ly in system.line_ys:
+        ry_nom = int(round(ly - ya))
+        r0 = max(0, ry_nom - search_r)
+        r1 = min(sub_bw.shape[0] - 1, ry_nom + search_r)
+        if r1 >= r0:
+            row_sums = (sub_bw[r0 : r1 + 1, :] > 0).sum(axis=1)
+            best_off = int(np.argmax(row_sums))
+            if row_sums[best_off] >= 0.45 * sub_bw.shape[1]:
+                local_rel_ys.append(float(r0 + best_off))
+            else:
+                local_rel_ys.append(float(ry_nom))
+        else:
+            local_rel_ys.append(float(ry_nom))
+    rel_ys = tuple(local_rel_ys)
     clean = erase_staff_lines(sub_bw, rel_ys, s)
 
     staff_top = max(0, int(round(rel_ys[0])))
@@ -433,12 +450,13 @@ def _analyze_measure_contents(
     trail = staff_clean[:, max(0, mw - trail_w) :]
     trail_dens = float((trail > 0).mean()) if trail.size > 0 else 0.0
 
-    # Detect beams (long horizontal/slanted thick strokes spanning >= 1.5s) in trailing half
+    # Detect beams (long horizontal/slanted thick strokes >= 1.5s wide and >= 0.22s tall)
     half_start = max(0, mw // 2)
     tail_half = clean[:, half_start:]
-    beam_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(4, int(round(1.5 * s))), max(2, int(round(0.22 * s)))))
+    beam_h = max(3, int(round(0.24 * s)))
+    beam_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(4, int(round(1.5 * s))), beam_h))
     beams = cv2.morphologyEx(tail_half, cv2.MORPH_OPEN, beam_k)
-    has_beam_in_tail = float((beams > 0).sum()) >= max(8.0, 0.8 * s * s)
+    has_beam_in_tail = float((beams > 0).sum()) >= max(10.0, 0.95 * s * s)
 
     # Check if measure ends cleanly (low ink in final ~1.2s) vs active running notes
     final_slice = staff_clean[:, max(0, mw - max(3, int(round(1.35 * s)))) :]
@@ -577,6 +595,18 @@ def analyze_systems_symbols(
             )
             measures.append(m)
             left_x = right_x
+
+        # Filter trailing courtesy key-signature trailer after a double barline near staff_x1
+        # (e.g., key-change courtesy accidentals printed after the final barline of a system)
+        if len(measures) >= 2 and measures[-2].ends_with_kind == "double":
+            tail_m = measures[-1]
+            if tail_m.bbox.width <= 6.8 * s and not tail_m.has_multibar_rest and not tail_m.has_whole_rest:
+                measures.pop()
+                for b in sys.barlines:
+                    if round(b.x, 2) == round(measures[-1].right_barline_x, 2):
+                        b.is_system_end = True
+                    elif b.is_system_end and b.x > measures[-1].right_barline_x:
+                        b.is_system_end = False
 
         sys.measures = measures
         # Filter barlines to keep system_start + those matching kept measures

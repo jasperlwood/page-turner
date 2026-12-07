@@ -25,9 +25,9 @@ class Config:
     bottom_margin_frac: float = 0.055
     left_margin_frac: float = 0.065
     right_margin_frac: float = 0.055
-    title_block_max_frac: float = 0.165
-    title_to_music_gap_s: float = 2.0
-    min_system_gap_s: float = 2.0
+    title_block_max_frac: float = 0.20
+    title_to_music_gap_s: float = 1.8
+    min_system_gap_s: float = 1.1
     system_crop_above_s: float = 4.2
     system_crop_below_s: float = 3.8
 
@@ -68,19 +68,19 @@ class Config:
     # Turn candidate scoring weights
     score_movement_end: float = 115.0
     score_multibar_rest_base: float = 90.0
-    score_multibar_rest_per_bar: float = 6.0
+    score_multibar_rest_per_bar: float = 4.0
     score_whole_rest: float = 75.0
     score_cue_rest: float = 80.0
     score_held_note_fermata: float = 60.0
-    score_held_note: float = 25.0
+    score_held_note: float = 14.0
     score_partial_rest: float = 24.0
     score_original_good_turn_bonus: float = 14.0
     penalty_mid_line_cut: float = -22.0
     penalty_running_passage: float = -130.0
     penalty_inside_repeat: float = -85.0
-    penalty_short_page_per_line: float = -18.0
-    penalty_scale_below_one: float = -120.0
-    penalty_page_count: float = -135.0
+    penalty_short_page_per_line: float = -20.0
+    penalty_scale_below_one: float = -160.0
+    penalty_page_count: float = -105.0
     min_lines_normal_page: int = 8
     target_lines_per_page: int = 11
     min_half_line_width_frac: float = 0.14

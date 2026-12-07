@@ -160,8 +160,9 @@ def _compose_line_crop(
     ya = max(0, int(round(ln.crop_y0)))
     yb = min(src_page.height, int(round(ln.crop_y1)))
     if not ln.is_continuation:
-        # Include slight left pad if printed bar number sits just left of staff_x0
-        pad_left = max(4, int(round(1.4 * s)))
+        # Include enough left margin for printed bar numbers, and for instrument labels on bar 1
+        pad_left_s = 7.2 if (ln.bar_start == 1 and not ln.is_continuation) else 1.8
+        pad_left = max(4, int(round(pad_left_s * s)))
         xa = max(0, int(round(ln.x_start - pad_left)))
         xb = min(src_page.width, int(round(ln.x_end + max(3, int(round(0.35 * s))))))
         crop = src_page.gray[ya:yb, xa:xb].copy()
@@ -232,18 +233,20 @@ def _trim_vertical_whitespace(
     s: float,
     keep_top_full: bool = False,
 ) -> tuple[np.ndarray, float, float]:
-    """Trim excess blank whitespace above/below ink while keeping margins safe."""
-    bw = crop < 220
+    """Trim pure blank whitespace rows while preserving all bar numbers and markings."""
+    bw = crop < 225
     row_has = bw.any(axis=1)
     active = np.where(row_has)[0]
     if len(active) == 0:
         return (crop, rel_y0, rel_y4)
 
-    top_lim = 0 if keep_top_full else max(0, int(round(rel_y0 - 3.1 * s)))
-    bot_lim = min(crop.shape[0], int(round(rel_y4 + 2.5 * s)))
-    y_top = max(top_lim, int(active[0]) - max(2, int(round(0.25 * s))))
-    y_top = min(y_top, max(0, int(round(rel_y0 - 1.8 * s))))
-    y_bot = min(bot_lim, int(active[-1]) + max(2, int(round(0.25 * s))))
+    pad = max(2, int(round(0.20 * s)))
+    if keep_top_full:
+        y_top = 0
+    else:
+        y_top = max(0, int(active[0]) - pad)
+        y_top = min(y_top, max(0, int(round(rel_y0 - 1.8 * s))))
+    y_bot = min(crop.shape[0], int(active[-1]) + pad)
     y_bot = max(y_bot, min(crop.shape[0], int(round(rel_y4 + 1.4 * s))))
 
     if y_bot <= y_top + 4:

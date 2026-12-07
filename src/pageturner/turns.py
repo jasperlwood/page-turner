@@ -29,13 +29,15 @@ def _measure_turn_score(
     score = 0.0
 
     if is_mvt_end:
-        score += cfg.score_movement_end
+        # Full-page-end movement finale scores highest; mid-page movement end still scores well
+        # without forcing tiny split pages when the next movement's opening fits cleanly below.
+        score += cfg.score_movement_end if is_orig_page_end else 75.0
         reasons.append("end of movement")
         flags.append("movement_end")
 
     if m.has_multibar_rest:
         score += cfg.score_multibar_rest_base + cfg.score_multibar_rest_per_bar * min(
-            12, m.multibar_count
+            6, m.multibar_count
         )
         reasons.append(f"{m.multibar_count}-bar rest")
         flags.append("multibar_rest")
@@ -51,6 +53,10 @@ def _measure_turn_score(
         score += cfg.score_held_note_fermata
         reasons.append("held note with fermata")
         flags.append("fermata")
+    elif m.ends_with_kind == "repeat_end":
+        score += 55.0
+        reasons.append("repeat section end")
+        flags.append("repeat_end")
     elif m.has_held_note and not m.is_busy_running:
         score += cfg.score_held_note
         reasons.append("held note")
@@ -60,14 +66,24 @@ def _measure_turn_score(
         reasons.append("trailing rest")
         flags.append("partial_rest")
 
+    if m.ends_with_kind == "double" and score > 0.0:
+        score += 12.0
+        flags.append("section_double_bar")
+
     # Check if next measure opens with rest/cue (adds turnaround breathing room)
     if next_m is not None and (next_m.has_multibar_rest or next_m.has_whole_rest or next_m.is_cue_rest):
         score += 18.0
         reasons.append("rest/cue follows")
         flags.append("rest_follows")
 
-    # Running 8ths/16ths penalty unless we already have a strong rest or movement end
-    if m.is_busy_running and not is_mvt_end and not m.has_multibar_rest and not m.has_whole_rest:
+    # Running 8ths/16ths penalty unless we already have a strong rest, repeat end, or movement end
+    if (
+        m.is_busy_running
+        and not is_mvt_end
+        and not m.has_multibar_rest
+        and not m.has_whole_rest
+        and m.ends_with_kind != "repeat_end"
+    ):
         score += cfg.penalty_running_passage
         reasons.append("busy running notes")
         flags.append("busy_running")
@@ -264,18 +280,15 @@ def compute_page_fit(
     if usable_h <= 0.0:
         return (False, 0.0, 0.0)
 
-    # Compact per-line visual heights: preserve extra height at movement openings,
-    # and use tight engraving height (staff + notation margins) for regular lines.
+    # Use realistic engraving height (~10.4s) so 14 lines ~ 91% and 15 lines < 90%.
     line_heights: list[float] = []
     for idx, ln in enumerate(lines):
         raw_h = ln.crop_y1 - ln.crop_y0
         s = ln.staff_space
-        # Tight ink height ~ 4s (staff) + 3.2s above + 2.6s below = 9.8s,
-        # capped at raw_h so movement titles on top lines keep full space.
-        tight_h = min(raw_h, (4.0 + 3.1 + 2.5) * s)
+        tight_h = min(raw_h, (4.0 + 3.8 + 3.2) * s)
         # Keep full crop_y0 height when top margin includes a movement heading
         if idx == 0 or (ln.bar_start == 1 and not ln.is_continuation):
-            tight_h = min(raw_h, (ln.line_ys[4] - ln.crop_y0) + 2.5 * s)
+            tight_h = min(raw_h, (ln.line_ys[4] - ln.crop_y0) + 3.0 * s)
         line_heights.append(max(4.0 * s, tight_h))
 
     n_lines = len(lines)

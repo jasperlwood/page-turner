@@ -532,7 +532,7 @@ def reconcile_movements_and_bar_numbers(
                         continue
                     est_span = sum(sys_bar_counts[ki:kj])
                     min_possible = sum(max(1, len(sub[x].measures)) for x in range(ki, kj))
-                    if (vj - vi) < min_possible - max(0, (kj - ki) // 3):
+                    if (vj - vi) < min_possible - max(1, (kj - ki) // 2):
                         continue
                     diff = abs((vj - vi) - est_span)
                     if diff <= max(8, 4 * (kj - ki)):
