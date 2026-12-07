@@ -1,0 +1,196 @@
+"""Step 6c: Deterministic JSON and Markdown report generation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pageturner.config import Config
+from pageturner.models import (
+    BarCountCheck,
+    FlaggedCrossing,
+    Movement,
+    PageImage,
+    PagePlan,
+    RenderedLineMetrics,
+    System,
+)
+
+
+def build_report_data(
+    source_name: str,
+    pages: list[PageImage],
+    systems: list[System],
+    movements: list[Movement],
+    page_plans: list[PagePlan],
+    rendered_metrics: list[RenderedLineMetrics],
+    bar_checks: list[BarCountCheck],
+    flagged_crossings: list[FlaggedCrossing],
+    max_x_dev_px: float,
+    cfg: Config,
+) -> dict:
+    """Build deterministic report dictionary (facts, coordinates, scales, counts)."""
+    music_pages = [p for p in pages if not p.is_title_page]
+    ref_page = music_pages[0] if music_pages else pages[0]
+    dpi_used = round(0.5 * (ref_page.dpi_x + ref_page.dpi_y), 2)
+    align_tol_px = round(cfg.alignment_tolerance_inches * dpi_used, 3)
+
+    turns_list: list[dict] = []
+    for plan in page_plans:
+        t = plan.turn_after
+        if t is None:
+            continue
+        turns_list.append(
+            {
+                "turn": len(turns_list) + 1,
+                "output_page": plan.output_page,
+                "movement_index": t.movement_index,
+                "orig_page": t.orig_page,
+                "orig_system": t.orig_system,
+                "cut_after_bar": t.cut_after_bar,
+                "mid_line": bool(t.mid_line),
+                "score": round(t.score, 2),
+                "reason": t.reason,
+                "clef_in_force": t.clef_in_force,
+                "key_in_force": t.key_in_force,
+            }
+        )
+
+    page_scales: list[dict] = []
+    for plan in page_plans:
+        first_ln = plan.lines[0] if plan.lines else None
+        last_ln = plan.lines[-1] if plan.lines else None
+        page_scales.append(
+            {
+                "output_page": plan.output_page,
+                "include_title": plan.include_title,
+                "line_count": len(plan.lines),
+                "scale": round(plan.scale, 4),
+                "scale_pct": round(plan.scale * 100.0, 2),
+                "system_gap_px": round(plan.system_gap_px, 2),
+                "range": (
+                    f"p{first_ln.orig_page} S{first_ln.orig_system}..p{last_ln.orig_page} S{last_ln.orig_system}"
+                    if first_ln and last_ln
+                    else ""
+                ),
+            }
+        )
+
+    return {
+        "source_file": source_name,
+        "input_pdf_pages": len(pages),
+        "title_pages": [p.page_number for p in pages if p.is_title_page],
+        "original_music_pages": len(music_pages),
+        "detected_systems": len(systems),
+        "output_pages": len(page_plans),
+        "turn_count": len(turns_list),
+        "dpi_used": dpi_used,
+        "alignment_tolerance_inches": cfg.alignment_tolerance_inches,
+        "alignment_tolerance_px": align_tol_px,
+        "max_staff_x0_deviation_px": round(max_x_dev_px, 4),
+        "min_scale_floor": cfg.min_scale,
+        "min_observed_scale": min((p["scale"] for p in page_scales), default=1.0),
+        "movements": [
+            {
+                "index": m.index,
+                "label": m.label,
+                "start": f"p{m.start_page} S{m.start_system}",
+                "end": f"p{m.end_page} S{m.end_system}",
+                "bar_count": m.bar_count,
+            }
+            for m in movements
+        ],
+        "bar_count_checks": [c.to_dict() for c in bar_checks],
+        "turns": turns_list,
+        "pages": page_scales,
+        "flagged_crossings": [fc.to_dict() for fc in flagged_crossings],
+        "added_bar_numbers_count": sum(
+            1 for m in rendered_metrics if m.added_bar_number is not None
+        ),
+    }
+
+
+def format_report_markdown(data: dict) -> str:
+    """Format deterministic Markdown summary from report dictionary."""
+    lines: list[str] = [
+        f"# Page Turner Report: `{data['source_file']}`",
+        "",
+        "## Summary",
+        f"- **Input PDF pages:** {data['input_pdf_pages']} (title pages: {data['title_pages']}, music pages: {data['original_music_pages']})",
+        f"- **Detected systems:** {data['detected_systems']}",
+        f"- **Output iPad pages:** {data['output_pages']} ({data['turn_count']} turns)",
+        f"- **Render DPI:** {data['dpi_used']} dpi",
+        f"- **Staff x-alignment tolerance:** {data['alignment_tolerance_inches']} in = {data['alignment_tolerance_px']} px at {data['dpi_used']} dpi (max observed deviation: {data['max_staff_x0_deviation_px']} px)",
+        f"- **Minimum staff scale:** {round(data['min_observed_scale'] * 100.0, 1)}% (floor: {round(data['min_scale_floor'] * 100.0, 0)}%)",
+        f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
+        "",
+        "## Bar-Count Check per Movement",
+        "| Movement | Start | End | Original Bars | Output Bars | Status |",
+        "|---|---|---|---:|---:|---|",
+    ]
+    mvt_map = {m["index"]: m for m in data["movements"]}
+    for chk in data["bar_count_checks"]:
+        m = mvt_map.get(chk["movement_index"], {})
+        status = "PASS" if chk["matched"] else "FAIL"
+        lines.append(
+            f"| {chk['movement_label']} | {m.get('start', '')} | {m.get('end', '')} | "
+            f"{chk['original_bars']} | {chk['output_bars']} | {status} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Turn List",
+            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Reason |",
+            "|---:|---:|---|---|---:|---|---|",
+        ]
+    )
+    for t in data["turns"]:
+        mid = "yes" if t["mid_line"] else "no"
+        lines.append(
+            f"| {t['turn']} | {t['output_page']} | {t['movement_index']} | "
+            f"p{t['orig_page']} S{t['orig_system']} | {t['cut_after_bar']} | {mid} | {t['reason']} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Output Page Scales",
+            "| Output Page | Title | Lines | Scale | Original Span |",
+            "|---|---|---:|---:|---|",
+        ]
+    )
+    for p in data["pages"]:
+        title_str = "yes" if p["include_title"] else "no"
+        lines.append(
+            f"| {p['output_page']} | {title_str} | {p['line_count']} | {p['scale_pct']:.1f}% | {p['range']} |"
+        )
+
+    lines.extend(["", "## Flagged Markings Crossing a Cut"])
+    if not data["flagged_crossings"]:
+        lines.append("- None detected.")
+    else:
+        for fc in data["flagged_crossings"]:
+            lines.append(
+                f"- Output p{fc['output_page']} (orig p{fc['orig_page']} S{fc['orig_system']}, "
+                f"bar {fc['cut_after_bar']}): {fc['description']} at x={fc['cut_x']}"
+            )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_reports(
+    out_dir: Path,
+    stem: str,
+    data: dict,
+) -> tuple[Path, Path]:
+    """Write `<stem>_report.json` and `<stem>_report.md` deterministically."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / f"{stem}_report.json"
+    md_path = out_dir / f"{stem}_report.md"
+
+    json_text = json.dumps(data, indent=2) + "\n"
+    md_text = format_report_markdown(data)
+    json_path.write_text(json_text, encoding="utf-8", newline="\n")
+    md_path.write_text(md_text, encoding="utf-8", newline="\n")
+    return (json_path, md_path)
