@@ -1,0 +1,47 @@
+# Copyrighted music and scans: never commit
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.tif
+*.tiff
+*.gif
+*.webp
+*.bmp
+*.svg
+*.mxl
+*.musicxml
+*.mscz
+*.omr
+private/
+private_*/
+test_music/
+sheet-music-test/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Output
+output/
+out/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+secrets*
+credentials*
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

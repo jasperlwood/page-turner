@@ -1,0 +1,364 @@
+{
+  "piece": "Brahms, Piano Quartet in G minor, Op. 25, violin part (Henle)",
+  "source_file": "upload2.pdf (private, not in repo)",
+  "source_pdf_pages": 20,
+  "title_page": 1,
+  "original_music_pages": 19,
+  "output_pages": 20,
+  "output_page_1_includes_title": true,
+  "turn_count": 19,
+  "bar_numbering": "Printed Henle bar numbers; they restart at 1 in each movement. cut_after_bar is the last bar on the page before the turn.",
+  "system_numbering": "S = system (line) on the original PDF page, counted from the top.",
+  "ipad_page_index": "Output page that ENDS with this turn.",
+  "movements": [
+    {
+      "movement": "I",
+      "name": "Allegro",
+      "starts": "p2"
+    },
+    {
+      "movement": "II",
+      "name": "Intermezzo",
+      "starts": "p8"
+    },
+    {
+      "movement": "III",
+      "name": "Andante con moto",
+      "starts": "p13"
+    },
+    {
+      "movement": "IV",
+      "name": "Rondo alla Zingarese",
+      "starts": "p16 S8"
+    }
+  ],
+  "turns": [
+    {
+      "turn": 1,
+      "movement": "I",
+      "cut_after_bar": 45,
+      "orig_page": 2,
+      "orig_system": 7,
+      "mid_line": false,
+      "ipad_page_index": 1,
+      "next_starts": "p2 S8 (b46)",
+      "notes": "2 bars of free time: b44 held whole note, b45 whole rest. iPad p1 = title + p2 S1-S7."
+    },
+    {
+      "turn": 2,
+      "movement": "I",
+      "cut_after_bar": 106,
+      "orig_page": 3,
+      "orig_system": 8,
+      "mid_line": true,
+      "ipad_page_index": 2,
+      "next_starts": "p3 S8 (b107)",
+      "notes": "Violin silent 5 bars (3-bar rest + 2 cue bars); 'animato ff' entry right after the turn. Continuation line needs clef + key."
+    },
+    {
+      "turn": 3,
+      "movement": "I",
+      "cut_after_bar": 176,
+      "orig_page": 4,
+      "orig_system": 5,
+      "mid_line": false,
+      "ipad_page_index": 3,
+      "next_starts": "p4 S6 (b177)",
+      "notes": "End of long rest/cue passage (~6 bars of rest)."
+    },
+    {
+      "turn": 4,
+      "movement": "I",
+      "cut_after_bar": 236,
+      "orig_page": 5,
+      "orig_system": 8,
+      "mid_line": true,
+      "ipad_page_index": 4,
+      "next_starts": "p5 S8 (b237)",
+      "notes": "b235 mostly rests, b236 whole rest, key change to G follows. iPad p4 has 13 lines at 96%."
+    },
+    {
+      "turn": 5,
+      "movement": "I",
+      "cut_after_bar": 290,
+      "orig_page": 6,
+      "orig_system": 7,
+      "mid_line": false,
+      "ipad_page_index": 5,
+      "next_starts": "p6 S8 (b291)",
+      "notes": "Quarter note + rests in 288, then 2-bar rest (289-290)."
+    },
+    {
+      "turn": 6,
+      "movement": "I",
+      "cut_after_bar": 334,
+      "orig_page": 7,
+      "orig_system": 6,
+      "mid_line": false,
+      "ipad_page_index": 6,
+      "next_starts": "p7 S7 (b335)",
+      "notes": "Whole-rest bar after a phrase end."
+    },
+    {
+      "turn": 7,
+      "movement": "I",
+      "cut_after_bar": 373,
+      "orig_page": 7,
+      "orig_system": 11,
+      "mid_line": false,
+      "ipad_page_index": 7,
+      "next_starts": "p8 S1 (II, b1)",
+      "notes": "End of movement I, final held chords with fermata. Same as original p7->p8 turn. iPad p7 has 5 lines only."
+    },
+    {
+      "turn": 8,
+      "movement": "II",
+      "cut_after_bar": 62,
+      "orig_page": 8,
+      "orig_system": 12,
+      "mid_line": false,
+      "ipad_page_index": 8,
+      "next_starts": "p9 S1",
+      "notes": "b61 dotted note + rests, b62 whole rest. Same as original p8->p9 turn."
+    },
+    {
+      "turn": 9,
+      "movement": "II",
+      "cut_after_bar": 126,
+      "orig_page": 9,
+      "orig_system": 11,
+      "mid_line": false,
+      "ipad_page_index": 9,
+      "next_starts": "p9 S12 (b127)",
+      "notes": "After the 4-bar rest (Trio, Klav. cue)."
+    },
+    {
+      "turn": 10,
+      "movement": "II",
+      "cut_after_bar": 192,
+      "orig_page": 10,
+      "orig_system": 10,
+      "mid_line": false,
+      "ipad_page_index": 10,
+      "next_starts": "p10 S11 (b193)",
+      "notes": "b191 held, b192 whole rest; key change / Tempo del Intermezzo follows."
+    },
+    {
+      "turn": 11,
+      "movement": "II",
+      "cut_after_bar": 259,
+      "orig_page": 11,
+      "orig_system": 12,
+      "mid_line": false,
+      "ipad_page_index": 11,
+      "next_starts": "p12 S1 (b260)",
+      "notes": "b259 whole rest. Same as original p11->p12 turn. iPad p11 has 14 lines at 91% (tightest page)."
+    },
+    {
+      "turn": 12,
+      "movement": "II",
+      "cut_after_bar": 321,
+      "orig_page": 12,
+      "orig_system": 11,
+      "mid_line": false,
+      "ipad_page_index": 12,
+      "next_starts": "p13 S1 (III, b1)",
+      "notes": "End of movement II. Same as original p12->p13 turn."
+    },
+    {
+      "turn": 13,
+      "movement": "III",
+      "cut_after_bar": 62,
+      "orig_page": 13,
+      "orig_system": 10,
+      "mid_line": false,
+      "ipad_page_index": 13,
+      "next_starts": "p14 S1 (b63)",
+      "notes": "Cue bars 61-62, violin resting. Same as original p13->p14 turn."
+    },
+    {
+      "turn": 14,
+      "movement": "III",
+      "cut_after_bar": 102,
+      "orig_page": 14,
+      "orig_system": 10,
+      "mid_line": true,
+      "ipad_page_index": 14,
+      "next_starts": "p14 S10 (b103)",
+      "notes": "WEAKEST turn: b102 = one 8th note + ~1.5 beats rest; 16ths start after. No better rest nearby. Continuation line needs clef + key."
+    },
+    {
+      "turn": 15,
+      "movement": "III",
+      "cut_after_bar": 180,
+      "cut_after_bar_in_table": "~176",
+      "orig_page": 15,
+      "orig_system": 11,
+      "mid_line": false,
+      "ipad_page_index": 15,
+      "next_starts": "p16 S1 (b181)",
+      "notes": "After the 5-bar rest (Klav. cue). Same as original p15->p16 turn. Scan check: p15 S11 starts at printed 170 and has 6 bars (170-175) + a 5-bar rest (176-180); next page starts at printed 181. So the cut is after bar 180; '~176' is the first bar of the rest."
+    },
+    {
+      "turn": 16,
+      "movement": "IV",
+      "cut_after_bar": 57,
+      "cut_after_bar_in_table": "Rondo ~bar 52",
+      "orig_page": 16,
+      "orig_system": 13,
+      "mid_line": false,
+      "ipad_page_index": 16,
+      "next_starts": "p17 S1 (Rondo b58)",
+      "notes": "After 3-bar rest. Same as original p16->p17 turn. iPad p16 holds end of III + start of Rondo, 13 lines at 93%. Scan check: p16 S13 starts at printed 44 and ends with a 3-bar rest; p17 S1 starts at printed 58, so the cut is after bar 57. The table's '~52' is wrong. Confirm with Jasper."
+    },
+    {
+      "turn": 17,
+      "movement": "IV",
+      "cut_after_bar": 172,
+      "orig_page": 17,
+      "orig_system": 13,
+      "mid_line": false,
+      "ipad_page_index": 17,
+      "next_starts": "p18 S1 (b173)",
+      "notes": "Fermata held note + repeat sign. Same as original p17->p18 turn. Whole Meno Presto repeat block on this one page."
+    },
+    {
+      "turn": 18,
+      "movement": "IV",
+      "cut_after_bar": 254,
+      "orig_page": 19,
+      "orig_system": 1,
+      "mid_line": false,
+      "ipad_page_index": 18,
+      "next_starts": "p19 S2 (b255)",
+      "notes": "b253 8th + rests, b254 chord 8th + rests. Replaces the bad original p18->p19 turn (middle of 18 bars of non-stop 16ths). iPad p18 = p18 S1-S11 + p19 S1 (12 lines)."
+    },
+    {
+      "turn": 19,
+      "movement": "IV",
+      "cut_after_bar": 328,
+      "orig_page": 19,
+      "orig_system": 11,
+      "mid_line": false,
+      "ipad_page_index": 19,
+      "next_starts": "p20 S1 (b329 cue, violin enters 330)",
+      "notes": "After the 7-bar rest. Same as original p19->p20 turn."
+    }
+  ],
+  "end": {
+    "ipad_page_index": 20,
+    "content": "p20 S1-S11",
+    "final_bar_in_table": "~422",
+    "notes": "Final fermata chord. Scan check of p20 S11 (starts at printed 412): 10 bars, 412-421, so final bar is 421. Confirm with Jasper."
+  },
+  "original_turns": [
+    {
+      "original_turn": "p2->3",
+      "bars": "65/66",
+      "verdict": "BAD",
+      "reason": "running 8ths with only 8th rests"
+    },
+    {
+      "original_turn": "p3->4",
+      "bars": "132",
+      "verdict": "GOOD",
+      "reason": "quarter rest + whole rest bar (not reused)"
+    },
+    {
+      "original_turn": "p4->5",
+      "bars": "206/207",
+      "verdict": "BAD",
+      "reason": "pp continuous 16ths"
+    },
+    {
+      "original_turn": "p5->6",
+      "bars": "252",
+      "verdict": "GOOD",
+      "reason": "6 bars of rest (not reused)"
+    },
+    {
+      "original_turn": "p6->7",
+      "bars": "306",
+      "verdict": "BAD",
+      "reason": "continuous 16ths"
+    },
+    {
+      "original_turn": "p7->8",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "end of movement I, fermata (reused = turn 7)"
+    },
+    {
+      "original_turn": "p8->9",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "whole-rest bar (reused = turn 8)"
+    },
+    {
+      "original_turn": "p9->10",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "3-bar rest (iPad turn 9 is one line earlier, also after a rest)"
+    },
+    {
+      "original_turn": "p10->11",
+      "bars": "202",
+      "verdict": "BAD",
+      "reason": "flowing melody, no rest"
+    },
+    {
+      "original_turn": "p11->12",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "whole-rest bar (reused = turn 11)"
+    },
+    {
+      "original_turn": "p12->13",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "end of movement II (reused = turn 12)"
+    },
+    {
+      "original_turn": "p13->14",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "cue bars (reused = turn 13)"
+    },
+    {
+      "original_turn": "p14->15",
+      "bars": "112",
+      "verdict": "BAD",
+      "reason": "continuous 16ths/triplets, crescendo"
+    },
+    {
+      "original_turn": "p15->16",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "5-bar rest (reused = turn 15)"
+    },
+    {
+      "original_turn": "p16->17",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "3-bar rest (reused = turn 16)"
+    },
+    {
+      "original_turn": "p17->18",
+      "bars": null,
+      "verdict": "OK",
+      "reason": "fermata + repeat sign (reused = turn 17)"
+    },
+    {
+      "original_turn": "p18->19",
+      "bars": "249/250",
+      "verdict": "BAD",
+      "reason": "continuous 16ths, 'cresc. molto'"
+    },
+    {
+      "original_turn": "p19->20",
+      "bars": null,
+      "verdict": "GOOD",
+      "reason": "7-bar rest (reused = turn 19)"
+    }
+  ]
+}
