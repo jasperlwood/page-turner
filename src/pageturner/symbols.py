@@ -1,0 +1,581 @@
+"""Step 3: Rule-based musical symbol, rest, hold, beam, and clef/key detection."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+from pageturner.barlines import read_number_from_crop
+from pageturner.config import Config
+from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
+from pageturner.staffs import binarize_gray
+
+
+def erase_staff_lines(
+    bw_crop: np.ndarray,
+    line_ys_rel: tuple[float, ...],
+    s: float,
+) -> np.ndarray:
+    """Remove horizontal staff lines while preserving symbols crossing them."""
+    out = bw_crop.copy()
+    h, w = out.shape
+    probe = max(1, int(round(0.14 * s)))
+    half_t = max(1, int(round(0.08 * s)))
+    for ly in line_ys_rel:
+        yc = int(round(ly))
+        y_top = max(0, yc - half_t)
+        y_bot = min(h, yc + half_t + 1)
+        y_above = max(0, y_top - probe)
+        y_below = min(h - 1, y_bot + probe - 1)
+        # Only erase column pixels on the staff line where ink does NOT continue above and below
+        above_ink = (bw_crop[y_above:y_top, :] > 0).any(axis=0) if y_top > y_above else np.zeros(w, dtype=bool)
+        below_ink = (bw_crop[y_bot : y_below + 1, :] > 0).any(axis=0) if y_below >= y_bot else np.zeros(w, dtype=bool)
+        # Erase pixels not anchored both/either strongly above & below
+        erase_cols = ~(above_ink | below_ink)
+        out[y_top:y_bot, erase_cols] = 0
+    return out
+
+
+def _detect_opening_clef_and_key(
+    bw: np.ndarray,
+    system: System,
+    cfg: Config,
+) -> tuple[str, int, float, BBox, BBox | None]:
+    """Classify opening clef and measure header right edge (clef + key sig)."""
+    h, w = bw.shape
+    s = system.staff_space
+    y0, y1, y2, y3, y4 = system.line_ys
+    sx0 = int(round(system.staff_x0))
+
+    # Find clef bounding box in [sx0, sx0 + 3.2s]
+    cx_start = max(0, sx0 + max(1, int(round(0.12 * s))))
+    cx_end = min(w, sx0 + int(round(3.2 * s)))
+    cy_top = max(0, int(round(y0 - 2.2 * s)))
+    cy_bot = min(h, int(round(y4 + 2.2 * s)))
+
+    sub = bw[cy_top:cy_bot, cx_start:cx_end]
+    rel_ys = tuple(ly - cy_top for ly in system.line_ys)
+    clean = erase_staff_lines(sub, rel_ys, s)
+
+    # Scan columns to find the first glyph (clef)
+    col_sums = (clean > 0).sum(axis=0)
+    active = np.where(col_sums >= max(2, int(round(0.25 * s))))[0]
+    if len(active) == 0:
+        clef_bbox = BBox(float(sx0), y0 - s, float(sx0 + 2.2 * s), y4 + s)
+        return ("treble", 0, sx0 + 2.6 * s, clef_bbox, None)
+
+    # Find first contiguous glyph cluster (allowing 0.35s gap inside clef)
+    clef_c0 = int(active[0])
+    clef_c1 = clef_c0
+    max_gap = max(2, int(round(0.35 * s)))
+    for c in active[1:]:
+        ci = int(c)
+        if ci - clef_c1 <= max_gap:
+            clef_c1 = ci
+        else:
+            break
+    # Ensure minimum clef width (~1.1s)
+    if clef_c1 - clef_c0 < 0.7 * s:
+        end_limit = min(clean.shape[1] - 1, clef_c0 + int(round(2.0 * s)))
+        more = active[(active > clef_c1) & (active <= end_limit)]
+        if len(more) > 0:
+            clef_c1 = int(more[-1])
+
+    clef_patch = clean[:, clef_c0 : clef_c1 + 1]
+    ys_c, xs_c = np.where(clef_patch > 0)
+    if len(ys_c) > 0:
+        glyph_top = cy_top + int(ys_c.min())
+        glyph_bot = cy_top + int(ys_c.max())
+    else:
+        glyph_top, glyph_bot = int(y0), int(y4)
+
+    above_ext = (y0 - glyph_top) / s
+    below_ext = (glyph_bot - y4) / s
+
+    # Classify clef using invariant vertical geometry relative to [y0, y4]
+    if above_ext >= 0.70 and below_ext >= 0.60:
+        clef = "treble"
+    elif glyph_bot <= y3 + 0.55 * s and above_ext <= 0.45:
+        clef = "bass"
+    elif above_ext <= 0.45 and below_ext <= 0.45:
+        # Check alto vs bass: alto spans evenly [y0..y4] with thick left bar
+        left_w = max(2, int(round(0.45 * (clef_c1 - clef_c0 + 1))))
+        left_dens = float((clef_patch[int(y0 - cy_top) : int(y4 - cy_top + 1), :left_w] > 0).mean())
+        bot_span = (glyph_bot - y2) / s
+        clef = "alto" if (bot_span >= 1.55 and left_dens >= 0.25) else "bass"
+    else:
+        clef = "treble"
+
+    abs_clef_x0 = float(cx_start + clef_c0)
+    abs_clef_x1 = float(cx_start + clef_c1 + 1)
+    clef_bbox = BBox(abs_clef_x0, float(glyph_top), abs_clef_x1, float(glyph_bot))
+
+    # Scan right of clef for key signature accidentals (# or b)
+    ks_search_x0 = int(round(abs_clef_x1 + 0.15 * s))
+    ks_search_x1 = min(w, int(round(abs_clef_x1 + 6.5 * s)))
+    ks_y0 = max(0, int(round(y0 - 1.45 * s)))
+    ks_y1 = min(h, int(round(y4 + 1.05 * s)))
+    ks_sub = bw[ks_y0:ks_y1, ks_search_x0:ks_search_x1]
+    ks_clean = erase_staff_lines(ks_sub, tuple(ly - ks_y0 for ly in system.line_ys), s)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(ks_clean, connectivity=8)
+    acc_boxes: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, num_labels):
+        ax, ay, aw, ah, area = [int(v) for v in stats[lbl]]
+        # Accidentals are taller than wide: h in [1.1s, 3.0s], w in [0.25s, 1.1s]
+        if 1.05 * s <= ah <= 3.1 * s and 0.20 * s <= aw <= 1.15 * s and area >= max(4, int(0.12 * aw * ah)):
+            # Must not sit way outside staff vertical bounds
+            abs_ay_mid = ks_y0 + ay + 0.5 * ah
+            if (y0 - 0.9 * s) <= abs_ay_mid <= (y4 + 0.7 * s):
+                acc_boxes.append((ax, ay, aw, ah))
+
+    acc_boxes.sort(key=lambda b: b[0])
+    # Keep tight contiguous cluster of accidentals starting near clef
+    key_accs: list[tuple[int, int, int, int]] = []
+    cursor = 0
+    for b in acc_boxes:
+        if not key_accs:
+            if b[0] <= 1.4 * s:
+                key_accs.append(b)
+                cursor = b[0] + b[2]
+            else:
+                break
+        else:
+            if b[0] - cursor <= 1.1 * s:
+                key_accs.append(b)
+                cursor = b[0] + b[2]
+            else:
+                break
+
+    if key_accs:
+        kx0 = float(ks_search_x0 + key_accs[0][0])
+        kx1 = float(ks_search_x0 + max(b[0] + b[2] for b in key_accs))
+        keysig_bbox: BBox | None = BBox(kx0, y0 - 1.2 * s, kx1, y4 + 0.8 * s)
+        # Estimate sharp (+) vs flat (-) from vertical symmetry of first accidental
+        b0 = key_accs[0]
+        p0 = ks_clean[b0[1] : b0[1] + b0[3], b0[0] : b0[0] + b0[2]]
+        top_half = float((p0[: b0[3] // 2, :] > 0).sum())
+        bot_half = float((p0[b0[3] // 2 :, :] > 0).sum())
+        # Flat has much heavier bottom loop than top stem; sharp is balanced
+        is_flat = bot_half > 1.45 * max(1.0, top_half)
+        key_count = -len(key_accs) if is_flat else len(key_accs)
+        content_x0 = kx1 + 0.4 * s
+    else:
+        keysig_bbox = None
+        key_count = 0
+        content_x0 = abs_clef_x1 + 0.4 * s
+
+    return (clef, key_count, float(content_x0), clef_bbox, keysig_bbox)
+
+
+def _detect_mid_system_clef_change(
+    bw: np.ndarray,
+    system: System,
+    m_x0: float,
+    m_x1: float,
+) -> str | None:
+    """Detect full-size mid-measure clef changes (ignoring cue-sized clefs)."""
+    h, w = bw.shape
+    s = system.staff_space
+    y0, y1, y2, y3, y4 = system.line_ys
+    xa = max(0, int(round(m_x0 + 0.2 * s)))
+    xb = min(w, int(round(m_x1 - 0.2 * s)))
+    if xb - xa < int(round(1.5 * s)):
+        return None
+    ya = max(0, int(round(y0 - 2.0 * s)))
+    yb = min(h, int(round(y4 + 2.0 * s)))
+    sub = bw[ya:yb, xa:xb]
+    clean = erase_staff_lines(sub, tuple(ly - ya for ly in system.line_ys), s)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    detected_clef: str | None = None
+    best_x = -1.0
+    for lbl in range(1, num_labels):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        abs_top = ya + cy
+        abs_bot = ya + cy + ch
+        # Full-size treble clef extends way above y0 and below y4 (>= 5.4s tall)
+        if ch >= 5.2 * s and 0.9 * s <= cw <= 2.8 * s and (y0 - abs_top) >= 0.75 * s and (abs_bot - y4) >= 0.65 * s:
+            if cx > best_x:
+                best_x = float(cx)
+                detected_clef = "treble"
+        # Full-size alto clef: thick double vertical bar spanning exactly [y0..y4] (~3.7..4.4s tall)
+        elif 3.6 * s <= ch <= 4.4 * s and 1.1 * s <= cw <= 2.6 * s and abs(abs_top - y0) <= 0.45 * s and abs(abs_bot - y4) <= 0.45 * s:
+            # Distinguish alto clef from a dense chord or double-stop by checking left-side dense vertical bar
+            patch = clean[cy : cy + ch, cx : cx + cw]
+            left_bar = float((patch[:, : max(2, int(round(0.4 * s)))] > 0).mean())
+            right_mid = float((patch[int(0.25 * ch) : int(0.75 * ch), int(0.4 * cw) :] > 0).mean())
+            if left_bar >= 0.38 and right_mid >= 0.15 and cx > best_x:
+                best_x = float(cx)
+                detected_clef = "alto"
+        # Full-size bass clef: spans ~2.8..3.6s from y0 down to y3/y4 with solid head at y1
+        elif 2.7 * s <= ch <= 3.7 * s and 1.1 * s <= cw <= 2.5 * s and abs(abs_top - y0) <= 0.45 * s and abs_bot <= y4 + 0.2 * s:
+            patch = clean[cy : cy + ch, cx : cx + cw]
+            head_dens = float((patch[: int(0.55 * ch), : int(0.65 * cw)] > 0).mean())
+            if head_dens >= 0.25 and cx > best_x:
+                best_x = float(cx)
+                detected_clef = "bass"
+    return detected_clef
+
+
+def _analyze_measure_contents(
+    gray: np.ndarray,
+    bw: np.ndarray,
+    system: System,
+    m_x0: float,
+    m_x1: float,
+    cfg: Config,
+) -> dict:
+    """Analyze musical content inside one measure [m_x0, m_x1]."""
+    h, w = bw.shape
+    s = system.staff_space
+    y0, y1, y2, y3, y4 = system.line_ys
+
+    xa = max(0, int(round(m_x0 + 0.15 * s)))
+    xb = min(w, int(round(m_x1 - 0.15 * s)))
+    ya = max(0, int(round(y0 - 2.6 * s)))
+    yb = min(h, int(round(y4 + 1.8 * s)))
+    if xb <= xa + 2 or yb <= ya + 4:
+        return {
+            "has_multibar_rest": False,
+            "multibar_count": 1,
+            "has_whole_rest": False,
+            "has_half_rest": False,
+            "has_trailing_rest": False,
+            "is_cue_rest": False,
+            "has_held_note": False,
+            "has_fermata": False,
+            "is_busy_running": False,
+        }
+
+    sub_bw = bw[ya:yb, xa:xb]
+    rel_ys = tuple(ly - ya for ly in system.line_ys)
+    clean = erase_staff_lines(sub_bw, rel_ys, s)
+
+    staff_top = max(0, int(round(rel_ys[0])))
+    staff_bot = min(clean.shape[0], int(round(rel_ys[4])) + 1)
+    staff_clean = clean[staff_top:staff_bot, :]
+    mw = clean.shape[1]
+
+    # 1. Multi-bar rest:
+    # Style A: thick H-bar centered on y2 (line 3) + bold printed count above staff.
+    # Style B (Henle/classical): bold horizontal bar in space 2 [y1..y2] (width >= 1.25s)
+    #          + tall bold numeral (1.50s..2.50s tall) centered above y0.
+    has_multibar_rest = False
+    multibar_count = 1
+    above_y0 = max(0, int(round(y0 - 3.6 * s)))
+    above_y1 = min(h, int(round(y0 + 0.35 * s)))
+    above_crop = gray[above_y0:above_y1, xa:xb]
+    staff_top_rel_ab = int(round(y0)) - above_y0
+    tall_cnt, tall_conf, tall_bb = read_number_from_crop(
+        above_crop,
+        staff_space=s,
+        min_digit_h_s=1.50,
+        max_digit_h_s=2.50,
+        font_styles=("tibo", "hebo", "tiro"),
+        min_score=max(0.42, cfg.ncc_digit_min_score - 0.05),
+        filter_staff_connected_y=staff_top_rel_ab,
+    )
+    # Helper to verify a candidate multi-bar numeral is isolated (not inside text like "Molto")
+    # and centered over a sparse measure without running stems.
+    _, ab_bw = cv2.threshold(above_crop, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n_ab, _, st_ab, _ = cv2.connectedComponentsWithStats(ab_bw, connectivity=8)
+
+    def _is_isolated_multibar_numeral(bb: BBox) -> bool:
+        cx_frac = bb.cx / float(max(1, xb - xa))
+        if not (0.14 <= cx_frac <= 0.86):
+            return False
+        for lbl in range(1, n_ab):
+            ax, ay, aw, ah, _ = [int(v) for v in st_ab[lbl]]
+            if ah < 0.45 * s or ay + ah >= staff_top_rel_ab - 2:
+                continue
+            if (ax + aw < bb.x0 - 0.1 * s or ax > bb.x1 + 0.1 * s) and (
+                ay < bb.y1 and ay + ah > bb.y0
+            ):
+                if abs(ax - bb.x1) < 1.8 * s or abs(bb.x0 - (ax + aw)) < 1.8 * s:
+                    return False
+        return True
+
+    stem_cols = int(((staff_clean > 0).sum(axis=0) >= max(4, int(round(1.8 * s)))).sum())
+    lower_staff = clean[int(round(rel_ys[3])) : staff_bot, :]
+    lower_dens = float((lower_staff > 0).mean()) if lower_staff.size > 0 else 0.0
+
+    if (
+        tall_cnt is not None
+        and 2 <= tall_cnt <= 99
+        and tall_bb is not None
+        and _is_isolated_multibar_numeral(tall_bb)
+        and lower_dens < 0.14
+    ):
+        # Check horizontal rest bar in space 2 [y1+1 .. y2+0.45s] using row-run span
+        bar_y0 = max(0, int(round(rel_ys[1] + 0.08 * s)))
+        bar_y1 = min(clean.shape[0], int(round(rel_ys[2] + 0.45 * s)))
+        bar_band = clean[bar_y0:bar_y1, :]
+        if bar_band.size > 0:
+            col_dark_rows = (bar_band > 0).sum(axis=0)
+            thick_cols = col_dark_rows >= max(3, int(round(0.32 * s)))
+            run = 0
+            max_run = 0
+            run_start = 0
+            best_start = 0
+            best_end = 0
+            for idx_c, v in enumerate(thick_cols):
+                if v:
+                    if run == 0:
+                        run_start = idx_c
+                    run += 1
+                    if run > max_run:
+                        max_run = run
+                        best_start = run_start
+                        best_end = idx_c
+                else:
+                    run = 0
+            bar_cx_frac = (0.5 * (best_start + best_end)) / float(max(1, mw))
+            if max_run >= cfg.multibar_bar_min_width_s * s and 0.18 <= bar_cx_frac <= 0.82:
+                # Check stems OUTSIDE the multi-bar rest H-bar + end-serifs
+                mask_outside = staff_clean.copy()
+                ex0 = max(0, best_start - max(2, int(round(0.35 * s))))
+                ex1 = min(mw, best_end + max(3, int(round(0.35 * s))))
+                mask_outside[:, ex0:ex1] = 0
+                stem_cols_out = int(((mask_outside > 0).sum(axis=0) >= max(4, int(round(1.8 * s)))).sum())
+                if stem_cols_out <= max(2, int(round(0.25 * s))):
+                    has_multibar_rest = True
+                    multibar_count = tall_cnt
+
+    if not has_multibar_rest and stem_cols <= max(3, int(round(0.35 * s))) and lower_dens < 0.12:
+        mid_y_lo = max(0, int(round(rel_ys[2] - 0.70 * s)))
+        mid_y_hi = min(clean.shape[0], int(round(rel_ys[2] + 0.70 * s)))
+        mid_band = clean[mid_y_lo:mid_y_hi, :]
+        if mid_band.size > 0:
+            col_dark_rows = (mid_band > 0).sum(axis=0)
+            thick_cols = col_dark_rows >= max(2, int(round(0.35 * s)))
+            run = 0
+            max_run = 0
+            for v in thick_cols:
+                run = run + 1 if v else 0
+                if run > max_run:
+                    max_run = run
+            if max_run >= cfg.multibar_bar_min_width_s * s:
+                cnt, conf, cnt_bb = read_number_from_crop(
+                    above_crop,
+                    staff_space=s,
+                    min_digit_h_s=1.45,
+                    max_digit_h_s=2.50,
+                    font_styles=("tibo", "hebo", "tiro"),
+                    min_score=cfg.ncc_digit_min_score,
+                    filter_staff_connected_y=staff_top_rel_ab,
+                )
+                if cnt is not None and 2 <= cnt <= 99 and cnt_bb is not None and _is_isolated_multibar_numeral(cnt_bb):
+                    has_multibar_rest = True
+                    multibar_count = cnt
+
+    # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2)
+    has_whole_rest = False
+    has_half_rest = False
+    num_l, _, stats, _ = cv2.connectedComponentsWithStats(staff_clean, connectivity=8)
+    for lbl in range(1, num_l):
+        rx, ry, rw, rh, area = [int(v) for v in stats[lbl]]
+        if (
+            cfg.whole_half_rest_min_width_s * s <= rw <= cfg.whole_half_rest_max_width_s * s
+            and cfg.whole_half_rest_min_height_s * s <= rh <= cfg.whole_half_rest_max_height_s * s
+            and area >= 0.55 * rw * rh
+        ):
+            abs_cy = y0 + ry + 0.5 * rh
+            if abs(abs_cy - (y1 + 0.30 * s)) <= 0.35 * s:
+                has_whole_rest = True
+            elif abs(abs_cy - (y2 - 0.30 * s)) <= 0.35 * s:
+                has_half_rest = True
+
+    # 3. Cue rest check: whole rest present along with small cue ink or empty main staff
+    staff_ink_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 0.0
+    is_cue_rest = bool(has_whole_rest and staff_ink_dens > 0.06)
+
+    # 4. Fermata detection above y0 (wide arc + dot)
+    has_fermata = False
+    above_clean = clean[: max(1, staff_top - int(round(0.25 * s))), :]
+    if above_clean.size > 0:
+        n_ab, _, st_ab, _ = cv2.connectedComponentsWithStats(above_clean, connectivity=8)
+        for lbl in range(1, n_ab):
+            fx, fy, fw, fh, farea = [int(v) for v in st_ab[lbl]]
+            if 1.1 * s <= fw <= 2.6 * s and 0.45 * s <= fh <= 1.2 * s and farea <= 0.55 * fw * fh:
+                # Check for central dot right underneath arc
+                dot_y0 = fy + int(round(0.55 * fh))
+                dot_y1 = min(above_clean.shape[0], fy + fh + int(round(0.75 * s)))
+                dot_x0 = fx + int(round(0.25 * fw))
+                dot_x1 = fx + int(round(0.75 * fw))
+                dot_patch = above_clean[dot_y0:dot_y1, dot_x0:dot_x1]
+                if dot_patch.size > 0 and (dot_patch > 0).sum() >= max(2, int(round(0.05 * s * s))):
+                    has_fermata = True
+                    break
+
+    # 5. Held note detection (hollow oval notehead inside measure)
+    has_held_note = False
+    contours, hierarchy = cv2.findContours(staff_clean, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is not None:
+        for idx, cnt in enumerate(contours):
+            # Look for inner hole (parent != -1) sized like a whole/half notehead interior
+            if hierarchy[0][idx][3] != -1:
+                _, _, hw, hh = cv2.boundingRect(cnt)
+                if 0.35 * s <= hw <= 1.3 * s and 0.30 * s <= hh <= 1.0 * s:
+                    has_held_note = True
+                    break
+
+    # 6. Trailing rest & busy running 8ths/16ths detection
+    # Inspect the trailing slice right before the right barline
+    trail_w = min(mw, max(4, int(round(2.6 * s))))
+    trail = staff_clean[:, max(0, mw - trail_w) :]
+    trail_dens = float((trail > 0).mean()) if trail.size > 0 else 0.0
+
+    # Detect beams (long horizontal/slanted thick strokes spanning >= 1.5s) in trailing half
+    half_start = max(0, mw // 2)
+    tail_half = clean[:, half_start:]
+    beam_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(4, int(round(1.5 * s))), max(2, int(round(0.22 * s)))))
+    beams = cv2.morphologyEx(tail_half, cv2.MORPH_OPEN, beam_k)
+    has_beam_in_tail = float((beams > 0).sum()) >= max(8.0, 0.8 * s * s)
+
+    # Check if measure ends cleanly (low ink in final ~1.2s) vs active running notes
+    final_slice = staff_clean[:, max(0, mw - max(3, int(round(1.35 * s)))) :]
+    final_dens = float((final_slice > 0).mean()) if final_slice.size > 0 else 0.0
+
+    has_trailing_rest = bool(
+        not has_multibar_rest
+        and not has_whole_rest
+        and (has_half_rest or (final_dens < 0.045 and trail_dens < 0.095 and not has_beam_in_tail))
+    )
+    is_busy_running = bool(
+        not has_multibar_rest
+        and not has_whole_rest
+        and (has_beam_in_tail or final_dens >= 0.10 or (trail_dens >= 0.14 and not has_half_rest))
+    )
+
+    return {
+        "has_multibar_rest": has_multibar_rest,
+        "multibar_count": multibar_count,
+        "has_whole_rest": has_whole_rest,
+        "has_half_rest": has_half_rest,
+        "has_trailing_rest": has_trailing_rest,
+        "is_cue_rest": is_cue_rest,
+        "has_held_note": has_held_note,
+        "has_fermata": has_fermata,
+        "is_busy_running": is_busy_running,
+    }
+
+
+def analyze_systems_symbols(
+    pages: list[PageImage],
+    systems: list[System],
+    cfg: Config = Config(),
+) -> dict[tuple[str, int], ClefKeyState]:
+    """Detect clefs, key signatures, rests, holds, and busy runs across systems.
+
+    Returns a dictionary mapping (clef, key_accidentals) -> representative ClefKeyState
+    with clean engraved header coordinates for mid-line continuations.
+    """
+    page_map = {p.page_number: p for p in pages}
+    bw_cache = {p.page_number: binarize_gray(p.gray) for p in pages}
+    header_library: dict[tuple[str, int], ClefKeyState] = {}
+
+    cur_clef = "treble"
+    cur_key = 0
+    inside_repeat = False
+
+    for sys in systems:
+        page = page_map[sys.orig_page]
+        bw = bw_cache[sys.orig_page]
+        s = sys.staff_space
+
+        # Opening clef and key signature
+        op_clef, op_key, content_x0, clef_bbox, keysig_bbox = _detect_opening_clef_and_key(
+            bw, sys, cfg
+        )
+        sys.opening_clef = op_clef
+        sys.opening_key = op_key
+        sys.content_x0 = content_x0
+        hdr_x1 = keysig_bbox.x1 if keysig_bbox is not None else clef_bbox.x1
+        sys.header_bbox = BBox(
+            sys.staff_x0,
+            max(0.0, sys.line_ys[0] - 2.4 * s),
+            hdr_x1 + 0.15 * s,
+            min(float(page.height), sys.line_ys[4] + 2.2 * s),
+        )
+
+        # Register into header library (prefer full clean headers)
+        sig_key = (op_clef, op_key)
+        if sig_key not in header_library:
+            header_library[sig_key] = ClefKeyState(
+                clef=op_clef,
+                key_accidentals=op_key,
+                source_page=sys.orig_page,
+                source_system=sys.orig_system,
+                header_bbox=sys.header_bbox,
+                clef_bbox=clef_bbox,
+                keysig_bbox=keysig_bbox,
+                staff_line_ys=sys.line_ys,
+            )
+
+        cur_clef = op_clef
+        cur_key = op_key
+
+        # Build Measure objects between consecutive non-start barlines
+        # First bar content starts after opening header (clef + key + optional time sig)
+        non_start_bars = [b for b in sys.barlines if not b.is_system_start]
+        if not non_start_bars:
+            continue
+
+        left_x = content_x0
+        measures: list[Measure] = []
+        for idx, bar in enumerate(non_start_bars):
+            right_x = bar.x
+            if idx == 0 and (right_x - left_x) < 1.2 * s:
+                # Skip tiny spurious barline right inside time signature
+                continue
+            info = _analyze_measure_contents(
+                page.gray, bw, sys, left_x, right_x, cfg
+            )
+            mid_clef = _detect_mid_system_clef_change(bw, sys, left_x, right_x)
+            if mid_clef is not None:
+                cur_clef = mid_clef
+
+            if bar.kind == "repeat_start":
+                inside_repeat = True
+            bar.clef_in_force = cur_clef
+            bar.key_in_force = cur_key
+            bar.inside_repeat = inside_repeat
+            if bar.kind == "repeat_end":
+                inside_repeat = False
+
+            m = Measure(
+                orig_page=sys.orig_page,
+                orig_system=sys.orig_system,
+                movement_index=sys.movement_index,
+                bar_start=0,
+                bar_end=0,
+                bar_span=info["multibar_count"],
+                bbox=BBox(left_x, sys.crop_y0, right_x, sys.crop_y1),
+                left_barline_x=left_x,
+                right_barline_x=right_x,
+                has_multibar_rest=info["has_multibar_rest"],
+                multibar_count=info["multibar_count"],
+                has_whole_rest=info["has_whole_rest"],
+                has_half_rest=info["has_half_rest"],
+                has_trailing_rest=info["has_trailing_rest"],
+                is_cue_rest=info["is_cue_rest"],
+                has_held_note=info["has_held_note"],
+                has_fermata=info["has_fermata"],
+                is_busy_running=info["is_busy_running"],
+                inside_repeat=bar.inside_repeat,
+                ends_with_kind=bar.kind,
+                clef_after=cur_clef,
+                key_after=cur_key,
+            )
+            measures.append(m)
+            left_x = right_x
+
+        sys.measures = measures
+        # Filter barlines to keep system_start + those matching kept measures
+        kept_xs = {round(m.right_barline_x, 2) for m in measures}
+        sys.barlines = [
+            b for b in sys.barlines if b.is_system_start or round(b.x, 2) in kept_xs
+        ]
+
+    return header_library
