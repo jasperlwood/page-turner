@@ -535,7 +535,7 @@ def reconcile_movements_and_bar_numbers(
                     if (vj - vi) < min_possible - max(0, (kj - ki) // 3):
                         continue
                     diff = abs((vj - vi) - est_span)
-                    if diff <= max(3, 3 * (kj - ki)):
+                    if diff <= max(8, 4 * (kj - ki)):
                         # Strongly prefer chains that agree closely with structural bar counts
                         cand = dp_score[i] + 1.0 - 0.12 * diff
                         if cand > dp_score[j]:
@@ -575,18 +575,23 @@ def reconcile_movements_and_bar_numbers(
                 cur_total = sum(m.bar_span for m in sys.measures)
                 if actual_total != cur_total and len(sys.measures) > 0:
                     mb_measures = [m for m in sys.measures if m.has_multibar_rest]
-                    if len(mb_measures) == 1:
-                        delta = actual_total - cur_total
+                    delta = actual_total - cur_total
+                    if len(mb_measures) == 1 and 2 <= (mb_measures[0].bar_span + delta) <= 30:
                         new_span = mb_measures[0].bar_span + delta
-                        if 2 <= new_span <= 30:
-                            mb_measures[0].bar_span = new_span
-                            mb_measures[0].multibar_count = new_span
+                        mb_measures[0].bar_span = new_span
+                        mb_measures[0].multibar_count = new_span
                     elif actual_total > cur_total:
-                        cands = [m for m in sys.measures if m.has_whole_rest or m.is_cue_rest]
-                        if len(cands) == 1:
-                            delta = actual_total - cur_total
-                            if 1 <= delta <= 6:
-                                cands[0].bar_span += delta
+                        cands = [
+                            m
+                            for m in sys.measures
+                            if m.has_whole_rest or m.is_cue_rest or m.has_trailing_rest
+                        ]
+                        target_m = (
+                            max(cands, key=lambda x: x.bbox.width)
+                            if cands
+                            else max(sys.measures, key=lambda x: x.bbox.width)
+                        )
+                        target_m.bar_span += delta
                     elif actual_total < cur_total and actual_total == len(sys.measures):
                         for m in sys.measures:
                             m.bar_span = 1

@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<museScore version="4.00">
+  <Score>
+    <metaTag name="workTitle">Synthetic Study 2: Mid-Line Cuts and Clefs</metaTag>
+    <metaTag name="composer">Page Turner Synthetic Suite (CC0)</metaTag>
+    <Part>
+      <Staff id="1"><StaffType group="pitched"><name>stdNormal</name></StaffType></Staff>
+      <Instrument><trackName>Violin</trackName></Instrument>
+    </Part>
+    <Staff id="1">
+      <VBox><Text><style>title</style><text>Study II: Mid-Line Cuts &amp; Clefs (CC0)</text></Text></VBox>
+      <!-- Systems 1-9 -->
+      <Measure><voice><Clef><concertClefType>G</concertClefType></Clef><KeySig><accidental>-2</accidental></KeySig><TimeSig><sigN>3</sigN><sigD>4</sigD></TimeSig><Chord><durationType>quarter</durationType></Chord><Chord><durationType>quarter</durationType></Chord><Chord><durationType>quarter</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <!-- System 10: mid-line whole rest (bar 38) before 16ths in bars 39-40 -->
+      <Measure><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+      <Measure><voice><Rest><durationType>measure</durationType></Rest></voice></Measure>
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><LayoutBreak><subtype>page</subtype></LayoutBreak><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+
+      <!-- Page 2: Systems 11-12 -->
+      <Measure><voice><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord><Chord><durationType>16th</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+      <Measure><voice><Rest><durationType>measure</durationType></Rest></voice></Measure>
+      <Measure><LayoutBreak><subtype>line</subtype></LayoutBreak><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+
+      <Measure><voice><Chord><durationType>quarter</durationType></Chord><Chord><durationType>half</durationType></Chord></voice></Measure>
+      <Measure><voice><Chord><durationType>whole</durationType></Chord><Fermata><subtype>fermataAbove</subtype></Fermata><BarLine><subtype>end</subtype></BarLine></voice></Measure>
+    </Staff>
+  </Score>
+</museScore>

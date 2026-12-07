@@ -1,0 +1,13 @@
+{
+  "name": "part2_midline_and_clefs",
+  "provenance": "Self-written original exercise for Page Turner testing (CC0)",
+  "movements": [
+    {
+      "movement": "I",
+      "bars": 46
+    }
+  ],
+  "total_bars": 46,
+  "systems": 12,
+  "expected_midline_turn_bar": 38
+}

@@ -46,3 +46,4 @@ Newest entries at the bottom. Each entry: date, decision, reason.
 - **Default, bar numbers (awaiting Jasper):** use the corrected values: turn 15 after bar 180,
   turn 16 after Rondo bar 57, final bar 421. Flagged in the expected-turns JSON.
 - **Added `AGENTS.md`** with the project purpose, links, and hard rules for agents.
+- **Pure-Python PyMuPDF synthetic engraver fallback (Build 1):** `tests/synthetic/engraver.py` uses MuseScore CLI if already installed locally, and otherwise renders the committed `.mscx` test parts directly via PyMuPDF vector engraving (and optional rasterization at 72/300 dpi). Why: keeps synthetic tests self-contained, deterministic, and runnable without requiring MuseScore 4 to be installed.

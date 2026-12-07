@@ -354,15 +354,15 @@ def plan_pages(
                 break
             continue
 
-        # Evaluate page 1 utility
+        # Evaluate page 1 utility: if page 1 includes title, natural capacity is smaller (~7 lines)
         n_lines = len(slices)
+        min_p1 = max(3, cfg.min_lines_normal_page - 3) if has_title else max(4, cfg.min_lines_normal_page - 1)
         short_pen = 0.0
-        if not c_end.is_movement_end and n_lines < max(4, cfg.min_lines_normal_page - 2):
-            short_pen = cfg.penalty_short_page_per_line * (
-                max(4, cfg.min_lines_normal_page - 2) - n_lines
-            )
+        if not c_end.is_movement_end and not c_end.is_piece_end and n_lines < min_p1:
+            short_pen = cfg.penalty_short_page_per_line * (min_p1 - n_lines)
         scale_pen = cfg.penalty_scale_below_one * max(0.0, 1.0 - scale)
-        score = c_end.score + short_pen + scale_pen + cfg.penalty_page_count
+        turn_reward = 0.0 if c_end.is_piece_end else c_end.score
+        score = turn_reward + short_pen + scale_pen + cfg.penalty_page_count
         dp[j] = score
         prev[j] = 0
         page_num_at[j] = 1

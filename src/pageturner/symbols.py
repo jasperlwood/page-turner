@@ -390,21 +390,28 @@ def _analyze_measure_contents(
     staff_ink_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 0.0
     is_cue_rest = bool(has_whole_rest and staff_ink_dens > 0.06)
 
-    # 4. Fermata detection above y0 (wide arc + dot)
+    # 4. Fermata detection above y0 (symmetric downward-curving arc + centered dot)
     has_fermata = False
     above_clean = clean[: max(1, staff_top - int(round(0.25 * s))), :]
     if above_clean.size > 0:
         n_ab, _, st_ab, _ = cv2.connectedComponentsWithStats(above_clean, connectivity=8)
         for lbl in range(1, n_ab):
             fx, fy, fw, fh, farea = [int(v) for v in st_ab[lbl]]
-            if 1.1 * s <= fw <= 2.6 * s and 0.45 * s <= fh <= 1.2 * s and farea <= 0.55 * fw * fh:
-                # Check for central dot right underneath arc
-                dot_y0 = fy + int(round(0.55 * fh))
-                dot_y1 = min(above_clean.shape[0], fy + fh + int(round(0.75 * s)))
-                dot_x0 = fx + int(round(0.25 * fw))
-                dot_x1 = fx + int(round(0.75 * fw))
+            if 1.15 * s <= fw <= 2.4 * s and 0.45 * s <= fh <= 1.05 * s and farea <= 0.50 * fw * fh:
+                arc = above_clean[fy : fy + fh, fx : fx + fw]
+                # Check upward arch geometry: top-center has ink while bottom-center is hollow
+                top_mid = (arc[: max(1, fh // 2), fw // 3 : (2 * fw) // 3] > 0).sum()
+                bot_mid = (arc[max(1, fh // 2) :, fw // 3 : (2 * fw) // 3] > 0).sum()
+                if top_mid <= bot_mid:
+                    continue
+                # Check for isolated small central dot right underneath arc
+                dot_y0 = fy + int(round(0.50 * fh))
+                dot_y1 = min(above_clean.shape[0], fy + fh + int(round(0.60 * s)))
+                dot_x0 = fx + int(round(0.32 * fw))
+                dot_x1 = fx + int(round(0.68 * fw))
                 dot_patch = above_clean[dot_y0:dot_y1, dot_x0:dot_x1]
-                if dot_patch.size > 0 and (dot_patch > 0).sum() >= max(2, int(round(0.05 * s * s))):
+                dot_px = int((dot_patch > 0).sum()) if dot_patch.size > 0 else 0
+                if max(2, int(round(0.04 * s * s))) <= dot_px <= max(12, int(round(0.30 * s * s))):
                     has_fermata = True
                     break
 

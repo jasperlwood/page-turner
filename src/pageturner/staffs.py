@@ -61,25 +61,31 @@ def _estimate_staff_space(peaks: list[tuple[float, float]], page_h: int, cfg: Co
     s_min = cfg.staff_space_min_frac_h * page_h
     s_max = cfg.staff_space_max_frac_h * page_h
 
-    diffs: list[float] = []
-    for i in range(len(ys)):
-        for j in range(i + 1, min(i + 4, len(ys))):
-            d = float(ys[j] - ys[i])
-            if s_min <= d <= s_max:
-                diffs.append(d)
+    # Prefer consecutive peak differences so 2*s harmonics never outweigh fundamental s.
+    consec = np.diff(ys)
+    diffs = consec[(consec >= s_min) & (consec <= s_max)]
     if len(diffs) < 4:
-        return None
+        fallback: list[float] = []
+        for i in range(len(ys)):
+            for j in range(i + 1, min(i + 3, len(ys))):
+                d = float(ys[j] - ys[i])
+                if s_min <= d <= s_max:
+                    fallback.append(d)
+        if len(fallback) < 4:
+            return None
+        diffs = np.array(fallback, dtype=np.float32)
 
-    arr = np.array(diffs, dtype=np.float32)
-    # Find tightest cluster around median via 1D histogram mode
-    bins = np.linspace(s_min, s_max, 60)
-    hist, edges = np.histogram(arr, bins=bins)
-    best_bin = int(np.argmax(hist))
-    center = 0.5 * (edges[best_bin] + edges[best_bin + 1])
-    near = arr[np.abs(arr - center) <= max(2.5, 0.18 * center)]
-    if len(near) == 0:
-        return float(np.median(arr))
-    return float(np.median(near))
+    # Sliding-window mode: find value with maximum neighbor support within +-15%
+    best_center = float(np.median(diffs))
+    best_count = -1
+    for d in np.sort(diffs):
+        tol = max(1.5, 0.15 * float(d))
+        cnt = int(np.sum(np.abs(diffs - d) <= tol))
+        if cnt > best_count:
+            best_count = cnt
+            best_center = float(d)
+    near = diffs[np.abs(diffs - best_center) <= max(1.5, 0.15 * best_center)]
+    return float(np.median(near)) if len(near) > 0 else best_center
 
 
 def _fit_five_lines_in_band(

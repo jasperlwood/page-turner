@@ -66,22 +66,22 @@ class Config:
     continuation_bar_num_height_s: float = 1.45
 
     # Turn candidate scoring weights
-    score_movement_end: float = 120.0
-    score_multibar_rest_base: float = 85.0
+    score_movement_end: float = 115.0
+    score_multibar_rest_base: float = 90.0
     score_multibar_rest_per_bar: float = 6.0
-    score_whole_rest: float = 70.0
-    score_cue_rest: float = 75.0
-    score_held_note_fermata: float = 55.0
-    score_held_note: float = 28.0
-    score_partial_rest: float = 22.0
-    score_original_good_turn_bonus: float = 12.0
-    penalty_mid_line_cut: float = -18.0
-    penalty_running_passage: float = -120.0
-    penalty_inside_repeat: float = -75.0
-    penalty_short_page_per_line: float = -2.5
-    penalty_scale_below_one: float = -80.0
-    penalty_page_count: float = -14.0
-    min_lines_normal_page: int = 7
+    score_whole_rest: float = 75.0
+    score_cue_rest: float = 80.0
+    score_held_note_fermata: float = 60.0
+    score_held_note: float = 25.0
+    score_partial_rest: float = 24.0
+    score_original_good_turn_bonus: float = 14.0
+    penalty_mid_line_cut: float = -22.0
+    penalty_running_passage: float = -130.0
+    penalty_inside_repeat: float = -85.0
+    penalty_short_page_per_line: float = -18.0
+    penalty_scale_below_one: float = -120.0
+    penalty_page_count: float = -135.0
+    min_lines_normal_page: int = 8
     target_lines_per_page: int = 11
     min_half_line_width_frac: float = 0.14
     min_remainder_width_frac: float = 0.14
