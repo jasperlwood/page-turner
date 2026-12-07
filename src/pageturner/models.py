@@ -1,0 +1,287 @@
+"""Data structures carrying coordinates and metadata across pipeline stages."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class BBox:
+    """Axis-aligned pixel bounding box (x0, y0, x1, y1)."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x1 - self.x0)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y1 - self.y0)
+
+    @property
+    def cx(self) -> float:
+        return 0.5 * (self.x0 + self.x1)
+
+    @property
+    def cy(self) -> float:
+        return 0.5 * (self.y0 + self.y1)
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "x0": round(self.x0, 2),
+            "y0": round(self.y0, 2),
+            "x1": round(self.x1, 2),
+            "y1": round(self.y1, 2),
+        }
+
+
+@dataclass
+class PageImage:
+    """Rendered grayscale page image with native resolution metadata."""
+
+    page_number: int  # 1-based original PDF page
+    gray: np.ndarray  # uint8 (H, W)
+    width: int
+    height: int
+    dpi_x: float
+    dpi_y: float
+    page_width_pt: float
+    page_height_pt: float
+    is_title_page: bool = False
+    title_bbox: Optional[BBox] = None
+
+
+@dataclass
+class ClefKeyState:
+    """Clef and key signature in force at a given point."""
+
+    clef: str = "treble"  # "treble", "alto", "bass"
+    key_accidentals: int = 0  # +N sharps, -N flats, 0 natural
+    source_page: int = 0
+    source_system: int = 0
+    header_bbox: Optional[BBox] = None
+    clef_bbox: Optional[BBox] = None
+    keysig_bbox: Optional[BBox] = None
+    staff_line_ys: tuple[float, ...] = ()
+
+    @property
+    def signature_key(self) -> tuple[str, int]:
+        return (self.clef, self.key_accidentals)
+
+
+@dataclass
+class Barline:
+    """A detected vertical barline within a system."""
+
+    orig_page: int
+    orig_system: int
+    x: float
+    x_left: float
+    x_right: float
+    y0: float
+    y4: float
+    kind: str = "single"  # "single", "double", "final", "repeat_start", "repeat_end"
+    is_system_start: bool = False
+    is_system_end: bool = False
+    movement_index: int = 1
+    cut_after_bar: int = 0
+    clef_in_force: str = "treble"
+    key_in_force: int = 0
+    inside_repeat: bool = False
+
+
+@dataclass
+class Measure:
+    """A measure bounded by two barlines on a system."""
+
+    orig_page: int
+    orig_system: int
+    movement_index: int
+    bar_start: int
+    bar_end: int
+    bar_span: int
+    bbox: BBox
+    left_barline_x: float
+    right_barline_x: float
+    has_multibar_rest: bool = False
+    multibar_count: int = 1
+    has_whole_rest: bool = False
+    has_half_rest: bool = False
+    has_trailing_rest: bool = False
+    is_cue_rest: bool = False
+    has_held_note: bool = False
+    has_fermata: bool = False
+    is_busy_running: bool = False
+    inside_repeat: bool = False
+    ends_with_kind: str = "single"
+    clef_after: str = "treble"
+    key_after: int = 0
+
+
+@dataclass
+class System:
+    """A 5-line musical staff system on an original page."""
+
+    orig_page: int
+    orig_system: int  # 1-based on page
+    global_index: int  # 0-based across piece
+    line_ys: tuple[float, float, float, float, float]
+    staff_space: float
+    staff_x0: float
+    staff_x1: float
+    crop_y0: float
+    crop_y1: float
+    content_x0: float  # right edge of opening clef/key/time header
+    printed_bar_number: Optional[int] = None
+    printed_bar_number_bbox: Optional[BBox] = None
+    opening_clef: str = "treble"
+    opening_key: int = 0
+    header_bbox: Optional[BBox] = None
+    movement_index: int = 1
+    first_bar: int = 1
+    last_bar: int = 1
+    barlines: list[Barline] = field(default_factory=list)
+    measures: list[Measure] = field(default_factory=list)
+    starts_new_movement: bool = False
+    movement_title: str = ""
+
+
+@dataclass
+class Movement:
+    """A detected movement in the score."""
+
+    index: int  # 1-based
+    label: str  # "I", "II", ...
+    name: str
+    start_page: int
+    start_system: int
+    end_page: int
+    end_system: int
+    bar_count: int
+
+
+@dataclass
+class TurnCandidate:
+    """A candidate cut point (on a barline) evaluated by the planner."""
+
+    index: int  # 0 = start of music, 1..N-1 = interior/end barlines, N = end of piece
+    orig_page: int
+    orig_system: int
+    global_system_index: int
+    x: float
+    movement_index: int
+    cut_after_bar: int
+    mid_line: bool
+    is_piece_end: bool = False
+    is_movement_end: bool = False
+    is_original_page_end: bool = False
+    clef_in_force: str = "treble"
+    key_in_force: int = 0
+    score: float = 0.0
+    reason: str = ""
+    flags: tuple[str, ...] = ()
+
+
+@dataclass
+class LineSlice:
+    """One horizontal staff slice (full line, left half, or continuation right half)."""
+
+    orig_page: int
+    orig_system: int
+    global_system_index: int
+    movement_index: int
+    x_start: float
+    x_end: float
+    staff_x0: float
+    staff_x1: float
+    crop_y0: float
+    crop_y1: float
+    line_ys: tuple[float, float, float, float, float]
+    staff_space: float
+    bar_start: int
+    bar_end: int
+    is_half_left: bool = False
+    is_continuation: bool = False
+    needs_bar_number: bool = False
+    continuation_clef: str = "treble"
+    continuation_key: int = 0
+
+
+@dataclass
+class PagePlan:
+    """Planned layout for one output iPad portrait page."""
+
+    output_page: int  # 1-based
+    include_title: bool
+    scale: float
+    system_gap_px: float
+    lines: list[LineSlice]
+    turn_after: Optional[TurnCandidate] = None
+
+
+@dataclass
+class FlaggedCrossing:
+    """Ink marking (slur, tie, hairpin) that crosses a chosen cut line."""
+
+    output_page: int
+    orig_page: int
+    orig_system: int
+    cut_after_bar: int
+    cut_x: float
+    bbox: BBox
+    description: str
+
+    def to_dict(self) -> dict:
+        return {
+            "output_page": self.output_page,
+            "orig_page": self.orig_page,
+            "orig_system": self.orig_system,
+            "cut_after_bar": self.cut_after_bar,
+            "cut_x": round(self.cut_x, 2),
+            "bbox": self.bbox.to_dict(),
+            "description": self.description,
+        }
+
+
+@dataclass
+class RenderedLineMetrics:
+    """Verified placement metrics for a line rendered on an output page."""
+
+    output_page: int
+    line_index: int
+    orig_page: int
+    orig_system: int
+    bar_start: int
+    bar_end: int
+    rendered_staff_x0: float
+    rendered_width: float
+    is_half_left: bool
+    is_continuation: bool
+    added_bar_number: Optional[int] = None
+
+
+@dataclass
+class BarCountCheck:
+    """Per-movement bar-count verification result."""
+
+    movement_index: int
+    movement_label: str
+    original_bars: int
+    output_bars: int
+    matched: bool
+
+    def to_dict(self) -> dict:
+        return {
+            "movement_index": self.movement_index,
+            "movement_label": self.movement_label,
+            "original_bars": self.original_bars,
+            "output_bars": self.output_bars,
+            "matched": self.matched,
+        }
