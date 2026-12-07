@@ -12,24 +12,27 @@ with no AI. AI tools are used only to build, review, and improve the code.
   chose a turn plan, and made a mock iPad PDF. Jasper approved the plan: 19 music pages became
   20 iPad pages with 19 turns. The approved turns are in
   `tests/reference/brahms_op25_expected_turns.json`.
-- Build 1 brief for Gemini: `HANDOFF-01-gemini.md`. No app code in the repo yet.
+- Build 1 brief for Gemini (Antigravity): `HANDOFF-01-gemini.md`. Agent rules: `AGENTS.md`. No app code in the repo yet.
 
 ## Workflow (three AIs)
 1. **Engineering lead (us):** writes and maintains the spec, build briefs, and `DECISIONS.md`.
-2. **Gemini:** does the first build from a brief. Jasper pastes the brief into Gemini and attaches
-   the files the brief lists.
+2. **Gemini, via Google Antigravity Remote Agents:** does the first build from a brief. The
+   Antigravity project has the repo attached and the private Brahms PDF in `/home/antigravity/upload`.
+   The agent works on branch `build-1` and opens a PR to `main`.
 3. **Claude:** reviews Gemini's code and output against the brief and acceptance tests.
 4. **Grok:** fixes the review findings and finishes the build.
 Jasper approves musical choices (turn quality) and answers open questions.
 
 ## Privacy rule
 Copyrighted music (PDFs, scans, page images, crops) is never committed to this repo. Test parts live
-in a private local folder outside the repo. Point the code at it with a path argument or the
-environment variable `PAGE_TURNER_PRIVATE_DIR`. The repo holds only code, docs, and fact-only
-reference data (bar numbers, page/system positions).
+in a private folder outside the repo (in Antigravity: `/home/antigravity/upload`). Point the code
+at it with a path argument or the environment variable `PAGE_TURNER_PRIVATE_DIR` (default
+`/home/antigravity/upload`). Generated output goes to the gitignored `out/` folder. The repo holds
+only code, docs, and fact-only reference data (bar numbers, page/system positions).
 
 ## Files
 - `SPEC.md`: build spec v0.1
 - `DECISIONS.md`: dated decisions log
-- `HANDOFF-01-gemini.md`: build 1 brief for Gemini
+- `AGENTS.md`: rules agents read automatically
+- `HANDOFF-01-gemini.md`: build 1 brief for Gemini (Antigravity)
 - `tests/reference/brahms_op25_expected_turns.json`: the 19 approved Brahms turns

@@ -33,3 +33,16 @@ Newest entries at the bottom. Each entry: date, decision, reason.
 - **Turn-table bar numbers checked against the scan:** turn 15 is after bar 180 (table: "~176"),
   turn 16 is after Rondo bar 57 (table: "~52"), final bar is 421 (table: "~422"). Recorded in the
   expected-turns JSON; waiting for Jasper to confirm.
+
+## 2026-12-07 (update 2)
+- **Gemini builds through Google Antigravity Remote Agents.** This replaces Jules (shuts down
+  Dec 31, 2026) and the Gemini chat app with manual file uploads. Why: the Antigravity remote
+  project attaches the GitHub repo `jasperlwood/page-turner`, keeps private uploads at
+  `/home/antigravity/upload` (max 8 MiB per file), and the agent commits on a branch and opens a
+  PR. It reads `AGENTS.md` at the repo root automatically. Build 1 is delivered on branch `build-1`
+  with a PR to `main`.
+- **Default, resolution (awaiting Jasper):** use the current 72 dpi Brahms scan as is; do not
+  upscale. The pipeline must be resolution-independent so a 300-400 dpi rescan drops in later.
+- **Default, bar numbers (awaiting Jasper):** use the corrected values: turn 15 after bar 180,
+  turn 16 after Rondo bar 57, final bar 421. Flagged in the expected-turns JSON.
+- **Added `AGENTS.md`** with the project purpose, links, and hard rules for agents.

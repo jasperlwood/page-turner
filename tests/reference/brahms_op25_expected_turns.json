@@ -197,7 +197,8 @@
       "mid_line": false,
       "ipad_page_index": 15,
       "next_starts": "p16 S1 (b181)",
-      "notes": "After the 5-bar rest (Klav. cue). Same as original p15->p16 turn. Scan check: p15 S11 starts at printed 170 and has 6 bars (170-175) + a 5-bar rest (176-180); next page starts at printed 181. So the cut is after bar 180; '~176' is the first bar of the rest."
+      "notes": "After the 5-bar rest (Klav. cue). Same as original p15->p16 turn. Scan check: p15 S11 starts at printed 170 and has 6 bars (170-175) + a 5-bar rest (176-180); next page starts at printed 181. So the cut is after bar 180; '~176' is the first bar of the rest.",
+      "awaiting_jasper_confirmation": true
     },
     {
       "turn": 16,
@@ -209,7 +210,8 @@
       "mid_line": false,
       "ipad_page_index": 16,
       "next_starts": "p17 S1 (Rondo b58)",
-      "notes": "After 3-bar rest. Same as original p16->p17 turn. iPad p16 holds end of III + start of Rondo, 13 lines at 93%. Scan check: p16 S13 starts at printed 44 and ends with a 3-bar rest; p17 S1 starts at printed 58, so the cut is after bar 57. The table's '~52' is wrong. Confirm with Jasper."
+      "notes": "After 3-bar rest. Same as original p16->p17 turn. iPad p16 holds end of III + start of Rondo, 13 lines at 93%. Scan check: p16 S13 starts at printed 44 and ends with a 3-bar rest; p17 S1 starts at printed 58, so the cut is after bar 57. The table's '~52' is wrong. Confirm with Jasper.",
+      "awaiting_jasper_confirmation": true
     },
     {
       "turn": 17,
@@ -249,7 +251,9 @@
     "ipad_page_index": 20,
     "content": "p20 S1-S11",
     "final_bar_in_table": "~422",
-    "notes": "Final fermata chord. Scan check of p20 S11 (starts at printed 412): 10 bars, 412-421, so final bar is 421. Confirm with Jasper."
+    "notes": "Final fermata chord. Scan check of p20 S11 (starts at printed 412): 10 bars, 412-421, so final bar is 421. Confirm with Jasper.",
+    "final_bar": 421,
+    "awaiting_jasper_confirmation": true
   },
   "original_turns": [
     {
@@ -360,5 +364,9 @@
       "verdict": "GOOD",
       "reason": "7-bar rest (reused = turn 19)"
     }
-  ]
+  ],
+  "defaults_pending_jasper": {
+    "dpi": "Use the current 72 dpi scan as is; pipeline must accept a 300-400 dpi rescan later without code changes.",
+    "bar_numbers": "Use corrected values: turn 15 after b180, turn 16 after Rondo b57, end b421. Awaiting Jasper's confirmation."
+  }
 }
