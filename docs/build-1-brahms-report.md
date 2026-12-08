@@ -15,7 +15,12 @@
 1. **Prefer 100% scale in Auto mode & `< 4`-line exception (`models.py`, `config.py`, `turns.py`, `report.py`):** Added two-pass auto planning: Pass 1 strictly chooses `100.0%` layouts using good turns (`> 1`-bar rests: multi-bar rests `>= 2` or 2+ consecutive rest/cue bars, plus movement ends) with `>= 4` lines per page; Pass 2 scales down (`>= 90%`) only when staying at `100%` would create a `< 4`-line page, reporting `scale_reason` per scaled page. Brahms Auto now renders **all 21 pages at 100.0% scale**.
 2. **Manual mode `--turns` (`turns.py`, `cli.py`, `report.py`):** Added `--turns` accepting comma-separated page-start bars (`"51,78,132,185,236,289,335"`, supporting movement prefixes such as `"II:51"` and inheriting the previous movement). Movements with manual turns cut at exact requested barlines (preserving alignment, half lines, continuation clefs, numbering, continuity check, and footer), auto-planning unspecified subsequent movements, and failing loudly with `ManualTurnError` (exit code `4`, no PDF written) when any requested turn is invalid or cannot fit at `>= 90%`.
 3. **True strict bar numbering (`staffs.py`, `barlines.py`, `symbols.py`, `check.py`):** Removed all anchor-delta distribution and silent narrow-bar merging. Tightened 0-gap barline notehead/beam rejection (`min_beam_t = 0.31 * s`), sharp staff-line fitting on skewed scans, OCR truncation/top-edge guards, opening `|:` repeat skips, and opening anacrusis handling. Strict continuity passes all 215 Brahms systems with 0 disagreements (`373, 321, 235, 422`), and unexplained conflicts raise `BarCountMismatchError` naming the system and bars with zero PDF output.
-4. **Tests (`tests/`):** Added all 5 Round 3 tests plus `parse_manual_turns` validation tests and updated Brahms Auto + Manual acceptance tests — **23/23 passing (0 skipped)**.
+
+### Reruns, Caching & Fixes System
+1. **Byte-deterministic output (`layout.py`):** Stripped variable PDF creation/mod timestamps and random trailer IDs (`no_new_id=True`) so identical PDF + fixes runs emit byte-identical PDFs, JSON/MD reports, and `.pageturner.json` files.
+2. **Persistent analysis cache (`cache.py`, `cli.py`):** Saves all detected systems, barlines, bar numbers, rests, and chosen turns to `<stem>.pageturner.json` in `out/` (gitignored). Reruns load the cache and skip re-analysis completely; any source PDF SHA-256 change invalidates the cache and triggers re-analysis.
+3. **Strict fixes files (`fixes.py`, `turns.py`, `cli.py`, `report.py`):** Supports `--fixes PATH` or auto-discovered `<stem>.fixes.txt` with exact directives `turn after <bar>`, `no turn after <bar>`, `keep pages <a>-<b>`, `ok to shrink page <n>`, and `no shrink` (`#` comments supported). Any unrecognized syntax or conflicting rule fails loudly (`FixesError`, exit code `5`) with zero PDFs written. Reports include `## Applied Fixes` and `## Changes vs Last Run`.
+4. **Tests (`tests/`):** Added `tests/test_fixes_and_cache.py` plus Round 3 synthetic & manual tests — **35/35 passing (0 failed, 0 skipped)**.
 
 ## Bar-Count & Continuity Check per Movement (Both Runs)
 | Movement | Original Span | Original Bars | Output Bars (Auto) | Output Bars (Manual) | Status |
@@ -155,10 +160,10 @@
 | 8 | Staff x alignment (`<= 0.01 in`) | PASS | Tolerance `0.72 px` at `72.0 dpi`; max observed deviation `0.0 px` |
 | 9 | 100% scale preference, `>= 90%` floor & footer | PASS | All 21 Auto and 22 Manual pages at `100.0%`; `< 4`-line scaling exception tested; `"p. N · XX%"` footer on every page |
 | 10 | Half lines unstretched / standalone | PASS | All mid-line fragments stay standalone left-aligned short lines registered to `staff_x0` |
-| 11 | Loud failure on continuity/header/manual errors | PASS | `BarCountMismatchError` (OCR conflict, deleted/duplicate lines, mutated rests; exit 2), `MissingClefKeyHeaderError` (exit 3), `ManualTurnError` (exit 4) all write zero PDFs |
-| 12 | Synthetic `.mscx` & regression suite | PASS | 23/23 tests pass (0 failed, 0 skipped) across 72/150/300 dpi, prefer-100%, `< 4`-line exception, manual valid/impossible turns, OCR conflict, fake pencil, chrome drop, skew, mid-line cuts |
-| 13 | Complete report | PASS | JSON & MD include `mode`, `requested_turns`, per-page `scale` + `scale_reason`, turns, bar counts, alignment tolerance, and flagged crossings |
-| 14 | Determinism & privacy | PASS | Byte-identical Auto JSON/MD across runs; `git status`/`git ls-files` clean of PDFs/images/`out/` |
+| 11 | Loud failure on continuity/header/manual/fixes errors | PASS | `BarCountMismatchError` (exit 2), `MissingClefKeyHeaderError` (exit 3), `ManualTurnError` (exit 4), and `FixesError` (exit 5) all fail loudly with zero PDFs written |
+| 12 | Synthetic `.mscx` & regression suite | PASS | **35/35 tests pass (0 failed, 0 skipped)** across 72/150/300 dpi, determinism, `.pageturner.json` cache hit/invalidation, all 5 `.fixes.txt` directives + strict syntax rejection, prefer-100%, `< 4`-line exception, manual turns, OCR conflict |
+| 13 | Complete report | PASS | JSON & MD include `mode`, `requested_turns`, `cache_used`, `applied_fixes`, `changes_vs_last_run`, per-page `scale` + `scale_reason`, turns, bar counts, and flagged crossings |
+| 14 | Determinism & privacy | PASS | Byte-identical PDF, JSON, MD, and `.pageturner.json` across repeated runs; `git status`/`git ls-files` clean of PDFs/images/`out/`/`.pageturner.json`/`.fixes.txt` |
 
 ## Install & Run Commands
 ```powershell
@@ -166,13 +171,16 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install pymupdf opencv-python-headless numpy scipy pytest setuptools
 .venv\Scripts\python.exe -m pip install --no-build-isolation --no-deps -e .
 
-# Run on private Brahms PDF (auto mode — default, prefers 100% scale)
+# Run on private Brahms PDF (auto mode — saves <stem>.pageturner.json cache; reruns reuse it)
 $env:PAGE_TURNER_PRIVATE_DIR = "<path-to-private-dir>"
 .venv\Scripts\pageturner.exe --out-dir out/brahms_auto
+
+# Apply optional fixes file (<stem>.fixes.txt in out-dir or --fixes path)
+.venv\Scripts\pageturner.exe --out-dir out/brahms_auto --fixes path\to\brahms_op25_violin.fixes.txt
 
 # Run with manual page-start bar turns (supports optional movement prefix like "II:51")
 .venv\Scripts\pageturner.exe --out-dir out/brahms_manual --turns "51,78,132,185,236,289,335"
 
-# Run full test suite (23 tests)
+# Run full test suite (35 tests)
 .venv\Scripts\pytest.exe -p no:cacheprovider -v
 ```
