@@ -32,6 +32,8 @@ env/
 # Output
 output/
 out/
+*.pageturner.json
+*.fixes.txt
 
 # Secrets
 .env

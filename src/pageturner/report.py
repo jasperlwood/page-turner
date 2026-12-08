@@ -17,6 +17,74 @@ from pageturner.models import (
 )
 
 
+def _compute_changes_vs_last_run(
+    previous_run: dict | None,
+    current_turns: list[dict],
+    current_pages: list[dict],
+    mvt_label_map: dict[int, str],
+) -> dict | None:
+    """Compute a concise structured diff of turns and page scales versus the previous run."""
+    if previous_run is None:
+        return None
+
+    prev_turns = previous_run.get("turns", [])
+    prev_pages = previous_run.get("pages", [])
+
+    def _turn_key(t: dict) -> tuple[int, int]:
+        return (int(t["movement_index"]), int(t["cut_after_bar"]))
+
+    def _turn_summary(t: dict) -> dict:
+        m_idx = int(t["movement_index"])
+        lbl = t.get("movement_label") or mvt_label_map.get(m_idx, str(m_idx))
+        return {
+            "movement_index": m_idx,
+            "movement_label": lbl,
+            "cut_after_bar": int(t["cut_after_bar"]),
+            "orig_page": int(t["orig_page"]),
+            "orig_system": int(t["orig_system"]),
+            "mid_line": bool(t["mid_line"]),
+            "output_page": int(t["output_page"]),
+        }
+
+    prev_map = {_turn_key(t): _turn_summary(t) for t in prev_turns}
+    curr_map = {_turn_key(t): _turn_summary(t) for t in current_turns}
+
+    turns_removed = [prev_map[k] for k in sorted(set(prev_map) - set(curr_map))]
+    turns_added = [curr_map[k] for k in sorted(set(curr_map) - set(prev_map))]
+    turns_unchanged_count = len(set(prev_map) & set(curr_map))
+
+    scale_changes: list[dict] = []
+    for i in range(min(len(prev_pages), len(current_pages))):
+        p_old = prev_pages[i]
+        p_new = current_pages[i]
+        old_pct = round(float(p_old.get("scale_pct", 100.0)), 2)
+        new_pct = round(float(p_new.get("scale_pct", 100.0)), 2)
+        if abs(old_pct - new_pct) > 1e-4:
+            scale_changes.append(
+                {
+                    "output_page": int(p_new["output_page"]),
+                    "previous_scale_pct": old_pct,
+                    "current_scale_pct": new_pct,
+                    "bar_span": p_new.get("bar_span", ""),
+                }
+            )
+
+    prev_n_pages = len(prev_pages)
+    curr_n_pages = len(current_pages)
+    has_changes = bool(
+        turns_removed or turns_added or scale_changes or (prev_n_pages != curr_n_pages)
+    )
+    return {
+        "previous_output_pages": prev_n_pages,
+        "current_output_pages": curr_n_pages,
+        "turns_removed": turns_removed,
+        "turns_added": turns_added,
+        "turns_unchanged_count": turns_unchanged_count,
+        "scale_changes": scale_changes,
+        "has_changes": has_changes,
+    }
+
+
 def build_report_data(
     source_name: str,
     pages: list[PageImage],
@@ -30,6 +98,11 @@ def build_report_data(
     cfg: Config,
     mode: str = "auto",
     requested_turns: str | None = None,
+    cache_used: bool = False,
+    cache_file: str | None = None,
+    fixes_file: str | None = None,
+    applied_fixes: list[str] | None = None,
+    previous_run: dict | None = None,
 ) -> dict:
     """Build deterministic report dictionary (facts, coordinates, scales, counts)."""
     music_pages = [p for p in pages if not p.is_title_page]
@@ -96,10 +169,22 @@ def build_report_data(
             }
         )
 
+    changes_vs_last_run = _compute_changes_vs_last_run(
+        previous_run=previous_run,
+        current_turns=turns_list,
+        current_pages=page_scales,
+        mvt_label_map=mvt_label_map,
+    )
+
     return {
         "source_file": source_name,
         "mode": mode,
         "requested_turns": requested_turns,
+        "cache_used": bool(cache_used),
+        "cache_file": cache_file,
+        "fixes_file": fixes_file,
+        "applied_fixes": list(applied_fixes) if applied_fixes is not None else [],
+        "changes_vs_last_run": changes_vs_last_run,
         "input_pdf_pages": len(pages),
         "title_pages": [p.page_number for p in pages if p.is_title_page],
         "original_music_pages": len(music_pages),
@@ -140,6 +225,8 @@ def format_report_markdown(data: dict) -> str:
         "## Summary",
         f"- **Mode:** {data.get('mode', 'auto')}"
         + (f" (`--turns \"{data['requested_turns']}\"`)" if data.get("requested_turns") else ""),
+        f"- **Analysis cache:** {'reused' if data.get('cache_used') else 'fresh analysis'} (`{data.get('cache_file') or 'none'}`)",
+        f"- **Fixes file:** {data.get('fixes_file') or 'none'} ({len(data.get('applied_fixes') or [])} directive(s))",
         f"- **Input PDF pages:** {data['input_pdf_pages']} (title pages: {data['title_pages']}, music pages: {data['original_music_pages']})",
         f"- **Detected systems:** {data['detected_systems']}",
         f"- **Output iPad pages:** {data['output_pages']} ({data['turn_count']} turns)",
@@ -205,6 +292,46 @@ def format_report_markdown(data: dict) -> str:
                 f"- Output p.{p['output_page']} ({p['scale_pct']:.1f}%): "
                 f"{p.get('scale_reason') or 'scaled to fit'}"
             )
+
+    lines.extend(["", "## Applied Fixes"])
+    applied_list = data.get("applied_fixes") or []
+    if not applied_list:
+        lines.append("- None.")
+    else:
+        for fx in applied_list:
+            lines.append(f"- `{fx}`")
+
+    changes = data.get("changes_vs_last_run")
+    lines.extend(["", "## Changes vs Last Run"])
+    if changes is None:
+        lines.append("- Initial run (no prior cached run to compare).")
+    elif not changes.get("has_changes"):
+        lines.append(
+            f"- No changes versus last run ({changes['current_output_pages']} pages, "
+            f"{changes['turns_unchanged_count']} unchanged turns)."
+        )
+    else:
+        lines.append(
+            f"- **Output pages:** {changes['previous_output_pages']} -> {changes['current_output_pages']}"
+        )
+        if changes.get("turns_removed"):
+            rem_str = ", ".join(
+                f"{t['movement_label']}:{t['cut_after_bar']} (was p.{t['output_page']})"
+                for t in changes["turns_removed"]
+            )
+            lines.append(f"- **Turns removed:** {rem_str}")
+        if changes.get("turns_added"):
+            add_str = ", ".join(
+                f"{t['movement_label']}:{t['cut_after_bar']} (now p.{t['output_page']})"
+                for t in changes["turns_added"]
+            )
+            lines.append(f"- **Turns added:** {add_str}")
+        if changes.get("scale_changes"):
+            sc_str = ", ".join(
+                f"p.{sc['output_page']} {sc['previous_scale_pct']:.1f}% -> {sc['current_scale_pct']:.1f}%"
+                for sc in changes["scale_changes"]
+            )
+            lines.append(f"- **Scale changes:** {sc_str}")
 
     lines.extend(["", "## Flagged Markings Crossing a Cut"])
     if not data["flagged_crossings"]:

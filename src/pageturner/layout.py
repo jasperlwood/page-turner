@@ -478,6 +478,14 @@ def compose_output_pdf(
         )
 
     out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    out_doc.save(str(out_pdf_path), deflate=True, garbage=3)
+    out_doc.set_metadata(
+        {
+            "producer": "Page Turner",
+            "creator": "Page Turner",
+            "creationDate": "",
+            "modDate": "",
+        }
+    )
+    out_doc.save(str(out_pdf_path), deflate=True, garbage=3, no_new_id=True)
     out_doc.close()
     return (rendered_metrics, flagged_crossings, float(max_x_dev_px))

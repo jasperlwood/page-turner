@@ -11,8 +11,20 @@ from pageturner.barlines import (
     detect_system_barlines,
     reconcile_movements_and_bar_numbers,
 )
+from pageturner.cache import (
+    cache_path_for,
+    compute_file_sha256,
+    load_analysis_cache,
+    save_analysis_cache,
+)
 from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.config import Config
+from pageturner.fixes import (
+    FixesError,
+    parse_fixes_file,
+    resolve_fixes,
+    resolve_fixes_path,
+)
 from pageturner.layout import MissingClefKeyHeaderError, compose_output_pdf
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
@@ -28,9 +40,10 @@ def run_pipeline(
     min_scale: float = 0.90,
     private_dir: str | Path | None = None,
     turns: str | None = None,
+    fixes: str | Path | None = None,
     cfg: Config | None = None,
 ) -> dict:
-    """Execute pipeline Steps 1-6 end-to-end and return report dictionary."""
+    """Execute pipeline Steps 1-6 end-to-end (reusing analysis cache when source PDF is unchanged)."""
     base_cfg = cfg or Config()
     active_cfg = Config(
         **{
@@ -45,36 +58,75 @@ def run_pipeline(
     out_path.mkdir(parents=True, exist_ok=True)
     stem = pdf_path.stem
 
-    # Step 1: Render and detect systems / title page
+    is_manual = turns is not None and turns.strip() != ""
+    if is_manual and fixes is not None:
+        raise FixesError("Cannot combine --turns with --fixes; use either --turns or a fixes file.")
+
+    fixes_path = None if is_manual else resolve_fixes_path(out_path, pdf_path, fixes)
+    parsed_fixes = parse_fixes_file(fixes_path) if fixes_path is not None else None
+
+    source_sha256 = compute_file_sha256(pdf_path)
+    c_path = cache_path_for(out_path, stem)
+    cached = load_analysis_cache(
+        c_path,
+        source_sha256=source_sha256,
+        dpi_arg=str(active_cfg.dpi),
+    )
+
+    # Step 1a: Render source PDF pages (needed for image crops even on cache hit)
     pages = render_pdf(pdf_path, dpi=active_cfg.dpi, cfg=active_cfg)
-    systems = detect_all_systems(pages, cfg=active_cfg)
-    if not systems:
-        raise RuntimeError(f"No musical systems detected in {pdf_path.name}")
 
-    # Step 2a: Detect barlines and printed system-start bar numbers
-    page_map = {p.page_number: p for p in pages}
-    for sys in systems:
-        page = page_map[sys.orig_page]
-        sys.barlines = detect_system_barlines(page, sys, cfg=active_cfg)
-        pnum, _, p_bbox = detect_printed_system_bar_number(page, sys, cfg=active_cfg)
-        sys.printed_bar_number = pnum
-        sys.printed_bar_number_bbox = p_bbox
+    if cached is not None:
+        cache_used = True
+        title_page_set = cached["title_pages"]
+        for page in pages:
+            page.is_title_page = page.page_number in title_page_set
+        systems = cached["systems"]
+        movements = cached["movements"]
+        previous_run = cached["previous_run"]
+        header_library = {}
+    else:
+        cache_used = False
+        previous_run = None
+        # Step 1b: Detect systems / title page
+        systems = detect_all_systems(pages, cfg=active_cfg)
+        if not systems:
+            raise RuntimeError(f"No musical systems detected in {pdf_path.name}")
 
-    # Step 3: Detect symbols, rests, holds, beams, clefs, key signatures
-    header_library = analyze_systems_symbols(pages, systems, cfg=active_cfg)
+        # Step 2a: Detect barlines and printed system-start bar numbers
+        page_map = {p.page_number: p for p in pages}
+        for sys in systems:
+            page = page_map[sys.orig_page]
+            sys.barlines = detect_system_barlines(page, sys, cfg=active_cfg)
+            pnum, _, p_bbox = detect_printed_system_bar_number(page, sys, cfg=active_cfg)
+            sys.printed_bar_number = pnum
+            sys.printed_bar_number_bbox = p_bbox
 
-    # Step 2b: Reconcile movements and exact bar numbers
-    movements = reconcile_movements_and_bar_numbers(pages, systems)
+        # Step 3: Detect symbols, rests, holds, beams, clefs, key signatures
+        header_library = analyze_systems_symbols(pages, systems, cfg=active_cfg)
+
+        # Step 2b: Reconcile movements and exact bar numbers
+        movements = reconcile_movements_and_bar_numbers(pages, systems)
+
+    resolved_fixes = (
+        resolve_fixes(parsed_fixes, systems, movements, previous_run, c_path.name)
+        if parsed_fixes is not None
+        else None
+    )
 
     # Step 4: Score barline candidates and plan pages via DP or manual turns
-    is_manual = turns is not None and turns.strip() != ""
     if is_manual:
         assert turns is not None
         page_plans = plan_manual_pages(
             pages, systems, movements, turns_spec=turns, cfg=active_cfg
         )
     else:
-        page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
+        if resolved_fixes is not None:
+            page_plans = plan_pages(
+                pages, systems, movements, cfg=active_cfg, fixes=resolved_fixes
+            )
+        else:
+            page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
 
     # Pre-render bar-count check (fail loudly before writing output PDF)
     verify_bar_counts(systems, page_plans, movements)
@@ -109,11 +161,29 @@ def run_pipeline(
         cfg=active_cfg,
         mode="manual" if is_manual else "auto",
         requested_turns=turns if is_manual else None,
+        cache_used=cache_used,
+        cache_file=c_path.name,
+        fixes_file=fixes_path.name if fixes_path is not None else None,
+        applied_fixes=resolved_fixes.applied_lines if resolved_fixes is not None else None,
+        previous_run=previous_run,
     )
     json_path, md_path = write_reports(out_path, stem, report_data)
+    save_analysis_cache(
+        cache_path=c_path,
+        source_path=pdf_path,
+        source_sha256=source_sha256,
+        dpi_arg=str(active_cfg.dpi),
+        dpi_used=report_data["dpi_used"],
+        pages=pages,
+        systems=systems,
+        movements=movements,
+        page_plans=page_plans,
+        report_data=report_data,
+    )
     report_data["output_pdf"] = str(out_pdf_path)
     report_data["report_json"] = str(json_path)
     report_data["report_md"] = str(md_path)
+    report_data["cache_path"] = str(c_path)
     return report_data
 
 
@@ -159,6 +229,11 @@ def main(argv: list[str] | None = None) -> int:
             "(e.g. '51,78,132' or 'II:51,104')."
         ),
     )
+    parser.add_argument(
+        "--fixes",
+        default=None,
+        help="Path to optional fixes file (<name>.fixes.txt).",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -169,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             dpi=dpi_val,
             min_scale=args.min_scale,
             turns=args.turns,
+            fixes=args.fixes,
         )
     except BarCountMismatchError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -179,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
     except ManualTurnError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 4
+    except FixesError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 5
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

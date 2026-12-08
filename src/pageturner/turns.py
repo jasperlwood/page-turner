@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from pageturner.config import Config
+from pageturner.fixes import FixesError, ResolvedFixes
 from pageturner.models import (
     LineSlice,
     Measure,
@@ -115,11 +118,13 @@ def build_turn_candidates(
     systems: list[System],
     movements: list[Movement],
     cfg: Config = Config(),
+    required_cuts: set[tuple[int, int]] | None = None,
 ) -> list[TurnCandidate]:
     """Enumerate all candidate cut points (index 0 = start, index N = end of piece)."""
     if not systems:
         return []
 
+    req_cuts = required_cuts or set()
     mvt_last_bar = {m.index: m.bar_count for m in movements}
     last_sys_on_page: dict[int, int] = {}
     for sys in systems:
@@ -149,10 +154,11 @@ def build_turn_candidates(
     for fm_i, (s_idx, m_idx, sys, m) in enumerate(flat_measures):
         is_last_in_sys = m_idx == len(sys.measures) - 1
         mid_line = not is_last_in_sys
+        is_req = (sys.movement_index, m.bar_end) in req_cuts
         staff_w = max(1.0, sys.staff_x1 - sys.staff_x0)
         left_frac = (m.right_barline_x - sys.staff_x0) / staff_w
         right_frac = (sys.staff_x1 - m.right_barline_x) / staff_w
-        if mid_line:
+        if mid_line and not is_req:
             if (
                 left_frac < cfg.min_half_line_width_frac
                 or right_frac < cfg.min_remainder_width_frac
@@ -178,7 +184,7 @@ def build_turn_candidates(
             and prev_m.movement_index == m.movement_index
             and (prev_m.has_multibar_rest or prev_m.has_whole_rest or prev_m.is_cue_rest)
         )
-        is_good_rest_turn = bool(is_piece_end or is_mvt_end or is_gt1_bar_rest)
+        is_good_rest_turn = bool(is_piece_end or is_mvt_end or is_gt1_bar_rest or is_req)
 
         sc, reason, flags = _measure_turn_score(
             m, next_m, sys, is_orig_page_end, is_mvt_end, mid_line, cfg
@@ -410,106 +416,267 @@ def _explain_scaled_page(
     )
 
 
+def _build_fix_constraints(
+    candidates: list[TurnCandidate],
+    fixes: ResolvedFixes | None,
+) -> tuple[list[int], set[int], set[int], dict[int, int]]:
+    """Map resolved fix directives onto candidate indices for DP planning."""
+    n_c = len(candidates)
+    if fixes is None:
+        return ([n_c - 1] * n_c, set(), set(), {})
+
+    key_to_idx: dict[tuple[int, int], int] = {
+        (c.movement_index, c.cut_after_bar): c.index for c in candidates[1:]
+    }
+    req_set: set[int] = {key_to_idx[k] for k in fixes.forced_cuts if k in key_to_idx}
+    forbidden_set: set[int] = {
+        key_to_idx[k] for k in fixes.forbidden_cuts if k in key_to_idx
+    }
+
+    locked_jump: dict[int, int] = {}
+    for start_cut, end_cut, _ in fixes.locked_pages:
+        if start_cut is None:
+            si = 0
+        elif start_cut in key_to_idx:
+            si = key_to_idx[start_cut]
+        else:
+            continue
+        if end_cut is None:
+            ei = n_c - 1
+        elif end_cut in key_to_idx:
+            ei = key_to_idx[end_cut]
+        else:
+            continue
+        locked_jump[si] = ei
+
+    req_sorted = sorted(req_set)
+    next_req_after = [n_c - 1] * n_c
+    r_ptr = 0
+    for i in range(n_c - 1):
+        while r_ptr < len(req_sorted) and req_sorted[r_ptr] <= i:
+            r_ptr += 1
+        if r_ptr < len(req_sorted):
+            next_req_after[i] = req_sorted[r_ptr]
+
+    return (next_req_after, req_set, forbidden_set, locked_jump)
+
+
 def _run_dp_pass(
     all_systems: list[System],
     candidates: list[TurnCandidate],
     page_h: float,
     cfg: Config,
     strict_100: bool,
-) -> tuple[list[int], list[float], list[float]] | None:
+    fixes: ResolvedFixes | None = None,
+) -> tuple[list[int], dict[int, float], dict[int, float]] | None:
     """Execute one DP pass over candidates; returns (path, scale_at, gap_at) or None."""
     n_c = len(candidates)
-    neg_inf = -1e18
-    dp = [neg_inf] * n_c
-    prev = [-1] * n_c
-    best_scale_at = [1.0] * n_c
-    best_gap_at = [0.0] * n_c
-    dp[0] = 0.0
+    next_req_after, req_set, forbidden_set, locked_jump = _build_fix_constraints(
+        candidates, fixes
+    )
+    no_shrink = bool(fixes and fixes.no_shrink)
+    ok_shrink_pages = fixes.ok_to_shrink_pages if fixes is not None else set()
 
-    for i in range(n_c - 1):
-        if dp[i] <= neg_inf / 2:
-            continue
-        c_start = candidates[i]
-        for j in range(i + 1, n_c):
-            c_end = candidates[j]
-            if c_end.global_system_index - c_start.global_system_index > 17:
-                break
-            slices = _slice_system_span(all_systems, c_start, c_end)
-            if not slices:
-                continue
-            fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
-            if not fits:
-                if len(slices) > 15:
-                    break
-                continue
+    def _score_transition(
+        i: int,
+        j: int,
+        next_page_num: int,
+        slices: list[LineSlice],
+        scale: float,
+    ) -> float | None:
+        c_end = candidates[j]
+        n_lines = len(slices)
+        is_single_span = (i == 0) and c_end.is_piece_end
+        is_forced = (i in req_set) or (j in req_set) or (i in locked_jump)
 
-            n_lines = len(slices)
-            is_single_span = (i == 0) and c_end.is_piece_end
+        if no_shrink and scale < 1.0 - 1e-6:
+            return None
 
-            if strict_100:
-                if scale < 1.0 - 1e-6:
-                    continue
-                if not c_end.is_good_rest_turn:
-                    continue
-                if n_lines < cfg.min_lines_without_scaling and not is_single_span:
-                    continue
-                short_pen = 0.0
-                if (
-                    not c_end.is_piece_end
-                    and not c_end.is_movement_end
-                    and n_lines < cfg.min_lines_normal_page
-                ):
-                    short_pen = cfg.penalty_short_page_per_line * (
-                        cfg.min_lines_normal_page - n_lines
-                    )
-                scale_pen = 0.0
-            else:
-                is_sub4 = (n_lines < cfg.min_lines_without_scaling) and not is_single_span
-                short_pen = 0.0
-                if is_sub4:
-                    short_pen = cfg.penalty_sub4_page
-                elif (
-                    not c_end.is_piece_end
-                    and not c_end.is_movement_end
-                    and n_lines < cfg.min_lines_normal_page
-                ):
-                    short_pen = cfg.penalty_short_page_per_line * (
-                        cfg.min_lines_normal_page - n_lines
-                    )
-                if scale < 1.0 - 1e-6:
+        page_ok_shrink = next_page_num in ok_shrink_pages
+        if strict_100:
+            if scale < 1.0 - 1e-6 and not page_ok_shrink:
+                return None
+            if not c_end.is_good_rest_turn and not is_forced:
+                return None
+            if n_lines < cfg.min_lines_without_scaling and not is_single_span and not is_forced:
+                return None
+            short_pen = 0.0
+            if (
+                not c_end.is_piece_end
+                and not c_end.is_movement_end
+                and not is_forced
+                and n_lines < cfg.min_lines_normal_page
+            ):
+                short_pen = cfg.penalty_short_page_per_line * (
+                    cfg.min_lines_normal_page - n_lines
+                )
+            scale_pen = -10.0 * max(0.0, 1.0 - scale) if page_ok_shrink else 0.0
+        else:
+            is_sub4 = (
+                (n_lines < cfg.min_lines_without_scaling)
+                and not is_single_span
+                and not is_forced
+            )
+            short_pen = 0.0
+            if is_sub4:
+                short_pen = cfg.penalty_sub4_page
+            elif (
+                not c_end.is_piece_end
+                and not c_end.is_movement_end
+                and not is_forced
+                and n_lines < cfg.min_lines_normal_page
+            ):
+                short_pen = cfg.penalty_short_page_per_line * (
+                    cfg.min_lines_normal_page - n_lines
+                )
+            if scale < 1.0 - 1e-6:
+                if page_ok_shrink:
+                    scale_pen = -10.0 * (1.0 - scale)
+                else:
                     scale_pen = cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * (
                         1.0 - scale
                     )
-                else:
-                    scale_pen = 0.0
+            else:
+                scale_pen = 0.0
 
-            fill_bonus = 0.6 * min(n_lines, cfg.target_lines_per_page)
-            turn_reward = 0.0 if c_end.is_piece_end else c_end.score
-            cand_val = (
-                dp[i]
-                + turn_reward
-                + short_pen
-                + scale_pen
-                + fill_bonus
-                + cfg.penalty_page_count
-            )
-            if cand_val > dp[j]:
-                dp[j] = cand_val
-                prev[j] = i
-                best_scale_at[j] = scale
-                best_gap_at[j] = gap_px
+        fill_bonus = 0.6 * min(n_lines, cfg.target_lines_per_page)
+        turn_reward = 0.0 if c_end.is_piece_end else c_end.score
+        return (
+            turn_reward
+            + short_pen
+            + scale_pen
+            + fill_bonus
+            + cfg.penalty_page_count
+        )
+
+    # Fast 1D DP when page-number-specific `ok to shrink page <n>` is absent
+    if not ok_shrink_pages:
+        neg_inf = -1e18
+        dp = [neg_inf] * n_c
+        prev = [-1] * n_c
+        best_scale_at: dict[int, float] = {}
+        best_gap_at: dict[int, float] = {}
+        dp[0] = 0.0
+
+        for i in range(n_c - 1):
+            if dp[i] <= neg_inf / 2:
+                continue
+            c_start = candidates[i]
+            if i in locked_jump:
+                j_targets: Iterable[int] = (locked_jump[i],)
+            else:
+                j_max = min(n_c - 1, next_req_after[i])
+                j_targets = range(i + 1, j_max + 1)
+
+            for j in j_targets:
+                c_end = candidates[j]
+                if j != n_c - 1 and j in forbidden_set and j != locked_jump.get(i, -1):
+                    continue
+                if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
+                    break
+                slices = _slice_system_span(all_systems, c_start, c_end)
+                if not slices:
+                    continue
+                fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
+                if not fits:
+                    if i not in locked_jump and len(slices) > 15:
+                        break
+                    continue
+
+                trans = _score_transition(i, j, 0, slices, scale)
+                if trans is None:
+                    continue
+                cand_val = dp[i] + trans
+                if cand_val > dp[j]:
+                    dp[j] = cand_val
+                    prev[j] = i
+                    best_scale_at[j] = scale
+                    best_gap_at[j] = gap_px
+
+        end_idx = n_c - 1
+        if prev[end_idx] == -1:
+            return None
+
+        path: list[int] = []
+        cur = end_idx
+        while cur != -1:
+            path.append(cur)
+            cur = prev[cur]
+        path.reverse()
+        return (path, best_scale_at, best_gap_at)
+
+    # Sparse 2D DP keyed by `(page_count_so_far, cand_idx)` so `ok to shrink page <n>` targets exact page `<n>`
+    max_pages = max(max(ok_shrink_pages) + 4, len(all_systems) + 4)
+    layers: list[dict[int, float]] = [{} for _ in range(max_pages + 1)]
+    parent: dict[tuple[int, int], tuple[int, int, float, float]] = {}
+    layers[0][0] = 0.0
+
+    for p_cnt in range(max_pages):
+        layer = layers[p_cnt]
+        if not layer:
+            continue
+        next_page_num = p_cnt + 1
+        for i, base_val in layer.items():
+            if i >= n_c - 1:
+                continue
+            c_start = candidates[i]
+            if i in locked_jump:
+                j_targets = (locked_jump[i],)
+            else:
+                j_max = min(n_c - 1, next_req_after[i])
+                j_targets = range(i + 1, j_max + 1)
+
+            for j in j_targets:
+                c_end = candidates[j]
+                if j != n_c - 1 and j in forbidden_set and j != locked_jump.get(i, -1):
+                    continue
+                if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
+                    break
+                slices = _slice_system_span(all_systems, c_start, c_end)
+                if not slices:
+                    continue
+                fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
+                if not fits:
+                    if i not in locked_jump and len(slices) > 15:
+                        break
+                    continue
+
+                trans = _score_transition(i, j, next_page_num, slices, scale)
+                if trans is None:
+                    continue
+                cand_val = base_val + trans
+                nxt_layer = layers[next_page_num]
+                if j not in nxt_layer or cand_val > nxt_layer[j]:
+                    nxt_layer[j] = cand_val
+                    parent[(next_page_num, j)] = (p_cnt, i, scale, gap_px)
 
     end_idx = n_c - 1
-    if prev[end_idx] == -1:
+    best_end_p = -1
+    best_end_score = -1e18
+    for p_cnt in range(1, max_pages + 1):
+        val = layers[p_cnt].get(end_idx)
+        if val is not None and val > best_end_score:
+            best_end_score = val
+            best_end_p = p_cnt
+
+    if best_end_p == -1:
         return None
 
-    path: list[int] = []
-    cur = end_idx
-    while cur != -1:
-        path.append(cur)
-        cur = prev[cur]
+    path = []
+    scale_by_end: dict[int, float] = {}
+    gap_by_end: dict[int, float] = {}
+    cur_state = (best_end_p, end_idx)
+    while True:
+        cur_p, cur_i = cur_state
+        path.append(cur_i)
+        if cur_p == 0:
+            break
+        prev_p, prev_i, sc, gp = parent[cur_state]
+        scale_by_end[cur_i] = sc
+        gap_by_end[cur_i] = gp
+        cur_state = (prev_p, prev_i)
     path.reverse()
-    return (path, best_scale_at, best_gap_at)
+    return (path, scale_by_end, gap_by_end)
 
 
 def _plan_auto_segment(
@@ -518,20 +685,33 @@ def _plan_auto_segment(
     movements: list[Movement],
     page_h: float,
     cfg: Config,
+    fixes: ResolvedFixes | None = None,
 ) -> list[PagePlan]:
     """Plan pages for `sub_systems`, strongly preferring 100%-scale solutions."""
     if not sub_systems:
         return []
-    candidates = build_turn_candidates(sub_systems, movements, cfg)
+    req_cuts = fixes.forced_cuts if fixes is not None else None
+    candidates = build_turn_candidates(sub_systems, movements, cfg, required_cuts=req_cuts)
     if len(candidates) < 2:
         return []
 
-    # Pass 1: Strict 100%-scale DP using good >1-bar rest turns and >= min_lines_without_scaling
-    dp_res = _run_dp_pass(all_systems, candidates, page_h, cfg, strict_100=True)
-    # Pass 2: Fall back to 100%-preferred DP allowing >= 90% scaling only to avoid < 4-line pages
+    dp_res = None
+    # Pass 1: Strict 100%-scale DP unless user explicitly authorized `ok to shrink page <n>`
+    if fixes is None or not fixes.ok_to_shrink_pages:
+        dp_res = _run_dp_pass(
+            all_systems, candidates, page_h, cfg, strict_100=True, fixes=fixes
+        )
+    # Pass 2: Fall back to 100%-preferred DP allowing >= 90% scaling where permitted/needed
     if dp_res is None:
-        dp_res = _run_dp_pass(all_systems, candidates, page_h, cfg, strict_100=False)
+        dp_res = _run_dp_pass(
+            all_systems, candidates, page_h, cfg, strict_100=False, fixes=fixes
+        )
     if dp_res is None:
+        if fixes is not None:
+            raise FixesError(
+                f"Unable to find a valid page-turn layout satisfying fixes in {fixes.source_name} "
+                f"(min_scale={cfg.min_scale:.2f}, no_shrink={fixes.no_shrink})."
+            )
         raise RuntimeError(
             "Unable to find a valid page-turn layout respecting min_scale="
             f"{cfg.min_scale:.2f}."
@@ -546,24 +726,39 @@ def _plan_auto_segment(
         cj = candidates[i_end]
         slices = _slice_system_span(all_systems, ci, cj)
         scale_val = round(best_scale_at[i_end], 4)
-        reason_str = _explain_scaled_page(
-            all_systems,
-            candidates,
-            i_start,
-            i_end,
-            best_scale_at[i_end],
-            len(slices),
-            page_h,
-            cfg,
-        )
+        out_p_no = p_idx + 1
+        if scale_val < 1.0 - 1e-6 and fixes is not None and out_p_no in fixes.ok_to_shrink_pages:
+            reason_str = (
+                f"permitted by fix 'ok to shrink page {out_p_no}'; "
+                f"scaled {len(slices)} lines to {int(round(best_scale_at[i_end] * 100))}%"
+            )
+        else:
+            reason_str = _explain_scaled_page(
+                all_systems,
+                candidates,
+                i_start,
+                i_end,
+                best_scale_at[i_end],
+                len(slices),
+                page_h,
+                cfg,
+            )
+        turn_obj: TurnCandidate | None = None
+        if not cj.is_piece_end:
+            turn_obj = cj
+            if fixes is not None:
+                f_reason = fixes.forced_reasons.get((cj.movement_index, cj.cut_after_bar))
+                if f_reason:
+                    new_reason = f"{cj.reason}; {f_reason}" if cj.reason else f_reason
+                    turn_obj = replace(cj, reason=new_reason)
         plans.append(
             PagePlan(
-                output_page=p_idx + 1,
+                output_page=out_p_no,
                 include_title=False,
                 scale=scale_val,
                 system_gap_px=round(best_gap_at[i_end], 2),
                 lines=slices,
-                turn_after=None if cj.is_piece_end else cj,
+                turn_after=turn_obj,
                 scale_reason=reason_str,
             )
         )
@@ -575,6 +770,7 @@ def plan_pages(
     systems: list[System],
     movements: list[Movement],
     cfg: Config = Config(),
+    fixes: ResolvedFixes | None = None,
 ) -> list[PagePlan]:
     """Run deterministic DP over turn candidates to produce optimal output pages."""
     if not systems:
@@ -583,7 +779,7 @@ def plan_pages(
     music_pages = [p for p in pages if not p.is_title_page]
     ref_page = music_pages[0] if music_pages else pages[0]
     page_h = float(ref_page.height)
-    return _plan_auto_segment(systems, systems, movements, page_h, cfg)
+    return _plan_auto_segment(systems, systems, movements, page_h, cfg, fixes=fixes)
 
 
 def parse_manual_turns(turns_spec: str, movements: list[Movement]) -> list[tuple[int, int]]:
