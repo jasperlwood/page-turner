@@ -514,9 +514,17 @@ def reconcile_movements_and_bar_numbers(
         sub[0].starts_new_movement = True
 
         sys_bar_counts = [max(1, sum(m.bar_span for m in sys.measures)) for sys in sub]
+        min_sys_spans = [
+            max(
+                1,
+                sum(m.detected_multibar_count for m in sys.measures if m.has_multibar_rest)
+                + (1 if any(not m.has_multibar_rest for m in sys.measures) else 0),
+            )
+            for sys in sub
+        ]
 
         # Build a trusted monotonic anchor chain of printed bar numbers via DP:
-        # filter out OCR outliers (e.g. a lone 127 between 321 and 335, or 46 before 39).
+        # filter out OCR outliers (e.g. a lone 127 between 321 and 335, or 136 between 127 and 144).
         n_sub = len(sub)
         raw_pnums = [s.printed_bar_number for s in sub]
         # Candidate anchors: (sys_idx, val) where val > 1 and compatible with cumulative bar count
@@ -531,7 +539,7 @@ def reconcile_movements_and_bar_numbers(
             pv = raw_pnums[k]
             if pv is None or pv <= 1:
                 continue
-            # Plausibility: printed bar number cannot be vastly smaller than k*2 or > raw_cum[k]*1.8 + 30
+            # Plausibility: printed bar number cannot be vastly smaller than min_sys_spans or > raw_cum[k]*1.8 + 40
             if pv < max(2, k * 2) or pv > int(raw_cum[k] * 1.8) + 40:
                 continue
             valid_pts.append((k, pv))
@@ -547,13 +555,18 @@ def reconcile_movements_and_bar_numbers(
                     if vj <= vi:
                         continue
                     est_span = sum(sys_bar_counts[ki:kj])
-                    min_possible = sum(max(1, len(sub[x].measures)) for x in range(ki, kj))
-                    if (vj - vi) < min_possible - max(1, (kj - ki) // 2):
+                    min_possible = sum(min_sys_spans[ki:kj])
+                    if (vj - vi) < min_possible:
+                        continue
+                    half_floor = sum(
+                        max(1, len(sub[x].measures) // 2) for x in range(ki, kj)
+                    )
+                    if (vj - vi) < half_floor:
                         continue
                     diff = abs((vj - vi) - est_span)
-                    if diff <= max(8, 4 * (kj - ki)):
+                    if diff <= max(10, 4 * (kj - ki)):
                         # Strongly prefer chains that agree closely with structural bar counts
-                        cand = dp_score[i] + 1.0 - 0.12 * diff
+                        cand = dp_score[i] + 2.0 - 0.20 * diff
                         if cand > dp_score[j]:
                             dp_score[j] = cand
                             dp_prev[j] = i
@@ -565,21 +578,59 @@ def reconcile_movements_and_bar_numbers(
                 cur_p = dp_prev[cur_p]
 
         # Interpolate/accumulate bar starts cleanly between trusted anchors
-        # Enforce strict non-overlapping monotonic bar ranges across systems.
+        # distributing any anchor delta proportionally across intermediate systems
+        # so no single system overflows or overlaps its successor.
         cum_starts = [1] * n_sub
         sorted_ak = sorted(anchors.keys())
         for idx_a, ak in enumerate(sorted_ak):
             cum_starts[ak] = anchors[ak]
             next_ak = sorted_ak[idx_a + 1] if idx_a + 1 < len(sorted_ak) else n_sub
-            for k in range(ak, next_ak - 1):
-                cum_starts[k + 1] = cum_starts[k] + sys_bar_counts[k]
             if next_ak < n_sub:
+                target_span = anchors[next_ak] - anchors[ak]
+                adj_spans = list(sys_bar_counts[ak:next_ak])
+                while sum(adj_spans) > target_span:
+                    reducible = [
+                        r for r in range(len(adj_spans))
+                        if adj_spans[r] > min_sys_spans[ak + r]
+                    ]
+                    if not reducible:
+                        break
+                    best_r = max(
+                        reducible,
+                        key=lambda r: (
+                            adj_spans[r] - min_sys_spans[ak + r],
+                            sum(1 for m in sub[ak + r].measures if not m.has_multibar_rest),
+                        ),
+                    )
+                    adj_spans[best_r] -= 1
+                while sum(adj_spans) < target_span:
+                    best_r = max(
+                        range(len(adj_spans)),
+                        key=lambda r: (
+                            max(
+                                (m.bbox.width for m in sub[ak + r].measures if not m.has_multibar_rest),
+                                default=0.0,
+                            ),
+                            len(sub[ak + r].measures),
+                        ),
+                    )
+                    adj_spans[best_r] += 1
+                for r in range(len(adj_spans) - 1):
+                    cum_starts[ak + r + 1] = cum_starts[ak + r] + adj_spans[r]
                 cum_starts[next_ak] = anchors[next_ak]
+            else:
+                for k in range(ak, n_sub - 1):
+                    cum_starts[k + 1] = cum_starts[k] + sys_bar_counts[k]
+
+        # Record trusted printed bar-number anchors accepted from monotonic chain
+        for ak, av in anchors.items():
+            if ak > 0 and sub[ak].printed_bar_number == av:
+                sub[ak].trusted_printed_bar_number = av
 
         # Enforce strictly increasing cum_starts so no system overlaps the next
         for k in range(n_sub - 1):
             if cum_starts[k + 1] <= cum_starts[k]:
-                cum_starts[k + 1] = cum_starts[k] + max(1, len(sub[k].measures))
+                cum_starts[k + 1] = cum_starts[k] + min_sys_spans[k]
 
         for k, sys in enumerate(sub):
             sys.movement_index = m_idx
@@ -590,37 +641,27 @@ def reconcile_movements_and_bar_numbers(
                 actual_total = target_end - b_cur + 1
                 cur_total = sum(m.bar_span for m in sys.measures)
                 if actual_total != cur_total and len(sys.measures) > 0:
-                    mb_measures = [m for m in sys.measures if m.has_multibar_rest]
                     delta = actual_total - cur_total
-                    if len(mb_measures) == 1 and 2 <= (mb_measures[0].bar_span + delta) <= 30:
-                        new_span = mb_measures[0].bar_span + delta
-                        mb_measures[0].bar_span = new_span
-                        mb_measures[0].multibar_count = new_span
-                    elif actual_total > cur_total:
+                    if actual_total > cur_total:
+                        non_mb = [m for m in sys.measures if not m.has_multibar_rest]
                         cands = [
                             m
-                            for m in sys.measures
+                            for m in non_mb
                             if m.has_whole_rest or m.is_cue_rest or m.has_trailing_rest
                         ]
-                        target_m = (
-                            max(cands, key=lambda x: x.bbox.width)
-                            if cands
-                            else max(sys.measures, key=lambda x: x.bbox.width)
-                        )
+                        pool = cands if cands else (non_mb if non_mb else sys.measures)
+                        target_m = max(pool, key=lambda x: x.bbox.width)
                         target_m.bar_span += delta
-                    elif actual_total < cur_total and actual_total == len(sys.measures):
-                        for m in sys.measures:
-                            m.bar_span = 1
-                            m.has_multibar_rest = False
-                            m.multibar_count = 1
-                    elif actual_total < len(sys.measures) and len(sys.measures) >= 2:
-                        # Merge narrowest interior bar split when an extra stem/split occurred
-                        while len(sys.measures) > actual_total and len(sys.measures) >= 2:
-                            narrow_i = min(
-                                range(len(sys.measures)),
-                                key=lambda idx_m: sys.measures[idx_m].bbox.width,
-                            )
-                            if narrow_i + 1 < len(sys.measures):
+                    elif actual_total < cur_total and len(sys.measures) >= 2:
+                        # Merge narrowest non-multibar interior bar split when an extra stem/split occurred
+                        while sum(m.bar_span for m in sys.measures) > actual_total and len(sys.measures) >= 2:
+                            mergeable = [
+                                idx_m for idx_m, mm in enumerate(sys.measures) if not mm.has_multibar_rest
+                            ]
+                            if not mergeable:
+                                break
+                            narrow_i = min(mergeable, key=lambda idx_m: sys.measures[idx_m].bbox.width)
+                            if narrow_i + 1 < len(sys.measures) and not sys.measures[narrow_i + 1].has_multibar_rest:
                                 nxt = sys.measures[narrow_i + 1]
                                 cur_m = sys.measures[narrow_i]
                                 sys.measures[narrow_i + 1] = Measure(
@@ -646,7 +687,7 @@ def reconcile_movements_and_bar_numbers(
                                     key_after=nxt.key_after,
                                 )
                                 sys.measures.pop(narrow_i)
-                            else:
+                            elif narrow_i > 0 and not sys.measures[narrow_i - 1].has_multibar_rest:
                                 prev_m = sys.measures[narrow_i - 1]
                                 cur_m = sys.measures[narrow_i]
                                 sys.measures[narrow_i - 1] = Measure(
@@ -672,6 +713,8 @@ def reconcile_movements_and_bar_numbers(
                                     key_after=cur_m.key_after,
                                 )
                                 sys.measures.pop(narrow_i)
+                            else:
+                                break
                         kept_xs = {round(m.right_barline_x, 2) for m in sys.measures}
                         sys.barlines = [
                             b for b in sys.barlines if b.is_system_start or round(b.x, 2) in kept_xs

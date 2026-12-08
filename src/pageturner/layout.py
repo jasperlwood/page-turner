@@ -455,6 +455,28 @@ def compose_output_pdf(
             style=bar_num_style,
         )
 
+        # Small light-grey per-page footer strictly inside the bottom margin below music
+        scale_pct_int = int(round(scale * 100.0))
+        footer_text = f"p. {plan.output_page} \u00b7 {scale_pct_int}%"
+        footer_font_pt = max(6.5, 0.0115 * page_h_pt)
+        text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
+        footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
+        last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
+        footer_y_px = min(
+            ref_page.height * 0.985,
+            max(
+                last_music_bot_px + max(10.0, 0.022 * ref_page.height),
+                ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac),
+            ),
+        )
+        out_page.insert_text(
+            pymupdf.Point(footer_x_pt, footer_y_px / px_per_pt_y),
+            footer_text,
+            fontname="helv",
+            fontsize=footer_font_pt,
+            color=(0.58, 0.58, 0.58),
+        )
+
     out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
     out_doc.save(str(out_pdf_path), deflate=True, garbage=3)
     out_doc.close()

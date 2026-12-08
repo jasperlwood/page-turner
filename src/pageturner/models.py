@@ -112,6 +112,7 @@ class Measure:
     right_barline_x: float
     has_multibar_rest: bool = False
     multibar_count: int = 1
+    detected_multibar_count: int = 1
     has_whole_rest: bool = False
     has_half_rest: bool = False
     has_trailing_rest: bool = False
@@ -142,6 +143,7 @@ class System:
     staff_slope: float = 0.0
     printed_bar_number: Optional[int] = None
     printed_bar_number_bbox: Optional[BBox] = None
+    trusted_printed_bar_number: Optional[int] = None
     opening_clef: str = "treble"
     opening_key: int = 0
     header_bbox: Optional[BBox] = None

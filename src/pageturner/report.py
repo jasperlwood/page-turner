@@ -122,6 +122,10 @@ def format_report_markdown(data: dict) -> str:
         f"- **Render DPI:** {data['dpi_used']} dpi",
         f"- **Staff x-alignment tolerance:** {data['alignment_tolerance_inches']} in = {data['alignment_tolerance_px']} px at {data['dpi_used']} dpi (max observed deviation: {data['max_staff_x0_deviation_px']} px)",
         f"- **Minimum staff scale:** {round(data['min_observed_scale'] * 100.0, 1)}% (floor: {round(data['min_scale_floor'] * 100.0, 0)}%)",
+        "- **Per-page scales:** " + ", ".join(
+            f"p.{p['output_page']} {int(round(p['scale_pct']))}%"
+            for p in data["pages"]
+        ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
         "",
         "## Bar-Count Check per Movement",

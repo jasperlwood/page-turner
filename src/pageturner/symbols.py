@@ -501,6 +501,38 @@ def _analyze_measure_contents(
                     has_multibar_rest = True
                     multibar_count = cnt
 
+    # Style C (Henle/classical vertical breve/longa rest blocks instead of wide H-bars):
+    # Isolated tall numeral above staff centered over a low-density measure whose ink sits
+    # predominantly in the middle band [y1..y3] rather than top/bottom staff edges.
+    if (
+        not has_multibar_rest
+        and tall_cnt is not None
+        and 2 <= tall_cnt <= 99
+        and tall_conf >= 0.45
+        and tall_bb is not None
+        and _is_isolated_multibar_numeral(tall_bb)
+    ):
+        st0 = max(0, int(round(rel_ys[0])))
+        st1 = min(clean.shape[0], int(round(rel_ys[1])))
+        st3 = min(clean.shape[0], int(round(rel_ys[3])))
+        st4 = min(clean.shape[0], int(round(rel_ys[4])) + 1)
+        top_band = clean[st0:st1, :]
+        mid_band = clean[st1:st3, :]
+        bot_band = clean[st3:st4, :]
+        top_dens = float((top_band > 0).mean()) if top_band.size > 0 else 1.0
+        mid_dens = float((mid_band > 0).mean()) if mid_band.size > 0 else 0.0
+        bot_dens = float((bot_band > 0).mean()) if bot_band.size > 0 else 1.0
+        tot_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 1.0
+        if (
+            top_dens < 0.085
+            and bot_dens < 0.075
+            and tot_dens < 0.125
+            and mid_dens >= 0.025
+            and mid_dens >= 1.45 * max(top_dens, bot_dens, 0.01)
+        ):
+            has_multibar_rest = True
+            multibar_count = tall_cnt
+
     # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2)
     has_whole_rest = False
     has_half_rest = False
@@ -698,6 +730,7 @@ def analyze_systems_symbols(
                 right_barline_x=right_x,
                 has_multibar_rest=info["has_multibar_rest"],
                 multibar_count=info["multibar_count"],
+                detected_multibar_count=info["multibar_count"] if info["has_multibar_rest"] else 1,
                 has_whole_rest=info["has_whole_rest"],
                 has_half_rest=info["has_half_rest"],
                 has_trailing_rest=info["has_trailing_rest"],
