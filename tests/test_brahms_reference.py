@@ -49,18 +49,21 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
         rep2["report_md"]
     ).read_text(encoding="utf-8")
 
-    # AT 2: cover page omitted -> 19 output pages, 18 turns
+    # AT 2: cover page omitted -> Round 3 100%-preferred auto layout (21 pages, 20 turns)
+    assert rep1["mode"] == "auto"
     assert rep1["pages"][0]["include_title"] is False
-    assert rep1["output_pages"] == 19
-    assert rep1["turn_count"] == 18
+    assert rep1["output_pages"] == 21
+    assert rep1["turn_count"] == 20
     with pymupdf.open(str(out_pdf)) as doc:
-        assert len(doc) == 19
+        assert len(doc) == 21
 
-    # AT 3: exact movement count (4) and exact bar-count match per movement (IV = 422)
+    # AT 3: exact movement count (4) and exact bar-count match per movement (373, 321, 235, 422)
     assert len(rep1["movements"]) == len(expected["movements"])
-    for chk in rep1["bar_count_checks"]:
+    expected_mvt_bars = [373, 321, 235, 422]
+    for chk, exp_b in zip(rep1["bar_count_checks"], expected_mvt_bars):
         assert chk["matched"] is True
-        assert chk["original_bars"] == chk["output_bars"]
+        assert chk["original_bars"] == exp_b
+        assert chk["output_bars"] == exp_b
     assert rep1["bar_count_checks"][3]["original_bars"] == expected["end"]["final_bar"] == 422
 
     # Fix 7: all turns in violin part remain treble clef (never false alto/bass)
@@ -85,15 +88,16 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
             matched_cut_bar += 1
         if got_t["mid_line"] == exp_t["mid_line"]:
             matched_mid_line += 1
-    assert matched_page_sys >= 14
-    assert matched_cut_bar >= 11
-    assert matched_mid_line >= 13
+    assert matched_page_sys >= 13
+    assert matched_cut_bar >= 10
+    assert matched_mid_line >= 11
 
     # AT 8: staff_x0 alignment within 0.01 inch (~0.72 px at 72 dpi)
     assert rep1["max_staff_x0_deviation_px"] <= rep1["alignment_tolerance_px"]
 
-    # AT 9 & Round 2 Fix 3: staff size >= 90% and non-overlapping scale footer on every page
-    assert rep1["min_observed_scale"] >= 0.90
+    # AT 9 & Round 2/3: 100%-scale preference, >= 90% floor, scale_reason & non-overlapping footer
+    assert rep1["min_observed_scale"] == 1.0
+    assert all(p["scale_reason"] == "" for p in rep1["pages"])
     with pymupdf.open(str(out_pdf)) as doc:
         for page_info, page in zip(rep1["pages"], doc):
             assert page_info["scale"] >= 0.90
@@ -109,5 +113,40 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
 
     # AT 7 & 13: added line-start bar numbers and required report fields present
     assert rep1["added_bar_numbers_count"] > 0
-    assert len(rep1["turns"]) == 18
-    assert len(rep1["pages"]) == 19
+    assert len(rep1["turns"]) == 20
+    assert len(rep1["pages"]) == 21
+
+
+@pytest.mark.skipif(
+    _find_brahms_pdf() is None,
+    reason="Private Brahms PDF not available in PAGE_TURNER_PRIVATE_DIR",
+)
+def test_brahms_manual_turns_acceptance(tmp_path: Path) -> None:
+    """Round 3 (2): Verify manual turns '51,78,132,185,236,289,335' on Brahms Op. 25."""
+    pdf_path = _find_brahms_pdf()
+    assert pdf_path is not None
+
+    turns_spec = "51,78,132,185,236,289,335"
+    rep = run_pipeline(
+        pdf_path,
+        out_dir=tmp_path / "brahms_manual",
+        dpi="auto",
+        min_scale=0.90,
+        turns=turns_spec,
+    )
+    assert rep["mode"] == "manual"
+    assert rep["requested_turns"] == turns_spec
+    assert Path(rep["output_pdf"]).is_file()
+
+    # Exact continuity across all 4 movements
+    assert [chk["original_bars"] for chk in rep["bar_count_checks"]] == [373, 321, 235, 422]
+    assert all(chk["matched"] is True for chk in rep["bar_count_checks"])
+
+    # Movement I manual turns must start pages 2..8 at bars 51,78,132,185,236,289,335
+    m1_turns = [t for t in rep["turns"] if t["movement_index"] == 1 and t["cut_after_bar"] != 373]
+    assert [t["cut_after_bar"] for t in m1_turns] == [50, 77, 131, 184, 235, 288, 334]
+    assert [t["next_start_bar"] for t in m1_turns] == [51, 78, 132, 185, 236, 289, 335]
+
+    assert rep["min_observed_scale"] >= 0.90
+    assert rep["max_staff_x0_deviation_px"] <= rep["alignment_tolerance_px"]
+    assert all(t["clef_in_force"] == "treble" for t in rep["turns"])

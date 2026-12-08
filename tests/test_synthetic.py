@@ -7,15 +7,17 @@ from pathlib import Path
 
 import numpy as np
 import pymupdf
+import pytest
 
 from pageturner.barlines import detect_system_barlines, reconcile_movements_and_bar_numbers
-from pageturner.cli import run_pipeline
+from pageturner.check import BarCountMismatchError
+from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
 from pageturner.layout import compose_output_pdf
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import analyze_systems_symbols
-from pageturner.turns import plan_pages
+from pageturner.turns import ManualTurnError, plan_pages
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
 SYNTH_DIR = Path(__file__).parent / "synthetic"
@@ -171,10 +173,10 @@ def test_midline_fragments_standalone_aligned_with_engraved_clef_key(tmp_path: P
     header_library = analyze_systems_symbols(pages, systems, cfg=cfg)
     movements = reconcile_movements_and_bar_numbers(pages, systems)
 
-    # Halve usable page height via tighter top/bottom margins to split across 2+ pages
+    # Halve usable page height via tighter top/bottom margins to split across 2+ pages at 100% scale
     split_cfg = Config(
-        top_margin_frac=0.25,
-        bottom_margin_frac=0.25,
+        top_margin_frac=0.20,
+        bottom_margin_frac=0.20,
         min_lines_normal_page=4,
         target_lines_per_page=5,
         penalty_mid_line_cut=25.0,
@@ -244,3 +246,188 @@ def test_output_pages_have_non_overlapping_scale_footer(tmp_path: Path) -> None:
             assert img_rects
             max_music_y1 = max(r.y1 for r in img_rects)
             assert rects[0].y0 > max_music_y1
+
+
+def _write_custom_mscx(
+    dest: Path,
+    system_specs: list[list[tuple[str, int]]],
+    title: str = "Round 3 Test Study",
+) -> Path:
+    """Write a minimal valid single-movement .mscx file for custom layout tests.
+
+    Each measure item in a system is `(kind, count)` where `kind` is:
+      - `"busy"`: 4 sixteenth notes
+      - `"normal"`: quarter, quarter, half
+      - `"multibar"`: multi-bar rest of `count` bars
+      - `"whole"`: 1 whole rest bar
+    """
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<museScore version="4.00">',
+        "  <Score>",
+        f"    <metaTag name=\"workTitle\">{title}</metaTag>",
+        '    <metaTag name="composer">Page Turner Synthetic Suite (CC0)</metaTag>',
+        '    <Part><Staff id="1"><StaffType group="pitched"><name>stdNormal</name></StaffType></Staff>'
+        "<Instrument><trackName>Violin</trackName></Instrument></Part>",
+        '    <Staff id="1">',
+    ]
+    for s_idx, sys_spec in enumerate(system_specs):
+        is_last_sys = s_idx == len(system_specs) - 1
+        for m_idx, (kind, count) in enumerate(sys_spec):
+            is_first_overall = s_idx == 0 and m_idx == 0
+            is_last_in_sys = m_idx == len(sys_spec) - 1
+            is_final_bar = is_last_sys and is_last_in_sys
+            attrs = []
+            if is_last_in_sys and not is_final_bar:
+                if (s_idx + 1) % 8 == 0:
+                    attrs.append("<LayoutBreak><subtype>page</subtype></LayoutBreak>")
+                else:
+                    attrs.append("<LayoutBreak><subtype>line</subtype></LayoutBreak>")
+            voice_parts: list[str] = []
+            if is_first_overall:
+                voice_parts.append(
+                    "<Clef><concertClefType>G</concertClefType></Clef>"
+                    "<KeySig><accidental>1</accidental></KeySig>"
+                    "<TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>"
+                )
+            if kind == "multibar":
+                voice_parts.append(
+                    f"<Rest><durationType>measure</durationType><multiMeasureRest>{count}</multiMeasureRest></Rest>"
+                )
+            elif kind == "whole":
+                voice_parts.append("<Rest><durationType>measure</durationType></Rest>")
+            elif kind == "busy":
+                voice_parts.append(
+                    "<Chord><durationType>16th</durationType></Chord>" * 4
+                )
+            else:
+                voice_parts.append(
+                    "<Chord><durationType>quarter</durationType></Chord>"
+                    "<Chord><durationType>quarter</durationType></Chord>"
+                    "<Chord><durationType>half</durationType></Chord>"
+                )
+            if is_final_bar:
+                voice_parts.append("<BarLine><subtype>end</subtype></BarLine>")
+            lines.append(f"      <Measure>{''.join(attrs)}<voice>{''.join(voice_parts)}</voice></Measure>")
+    lines.extend(["    </Staff>", "  </Score>", "</museScore>"])
+    dest.write_text("\n".join(lines), encoding="utf-8")
+    return dest
+
+
+def test_auto_mode_prefers_100_percent_when_good_turn_exists(tmp_path: Path) -> None:
+    """Round 3 (1): Auto mode chooses a 2-page 100%-scale layout over shrinking to 1 page."""
+    # 11 systems fit on 1 page around ~94% under default Config(), while splitting after system 6
+    # (which ends with a 3-bar rest) yields 6 + 5 = two 100.0% pages (>= 4 lines each).
+    specs: list[list[tuple[str, int]]] = []
+    for i in range(11):
+        if i == 5:
+            specs.append([("normal", 1), ("normal", 1), ("normal", 1), ("multibar", 3)])
+        else:
+            specs.append([("normal", 1)] * 4)
+    mscx = _write_custom_mscx(tmp_path / "prefer100.mscx", specs)
+    pdf_path = tmp_path / "prefer100.pdf"
+    engrave_mscx_to_pdf(mscx, pdf_path, target_dpi=150)
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_pref100", dpi="auto")
+    assert rep["mode"] == "auto"
+    assert len(rep["pages"]) == 2
+    assert all(p["scale"] == 1.0 for p in rep["pages"])
+    assert all(p["scale_reason"] == "" for p in rep["pages"])
+    # Cut lands right after system 6's 3-bar rest (bars 1..20 + 6 bars = 26)
+    assert rep["turns"][0]["cut_after_bar"] == 26
+    assert rep["turns"][0]["mid_line"] is False
+    assert rep["bar_count_checks"][0]["matched"] is True
+
+
+def test_auto_mode_scales_down_for_sub4_line_exception(tmp_path: Path) -> None:
+    """Round 3 (1): Auto scales down (< 100%, >= 90%) only to avoid a < 4-line page."""
+    # 11 systems fit on 1 page around ~94% under default Config(); only rest turn is at system 8,
+    # leaving only 3 lines (< 4) after it -> auto scales 11 lines down instead of creating a 3-line page.
+    specs: list[list[tuple[str, int]]] = []
+    for i in range(11):
+        if i == 7:
+            specs.append([("busy", 1), ("busy", 1), ("busy", 1), ("multibar", 3)])
+        else:
+            specs.append([("busy", 1)] * 4)
+    mscx = _write_custom_mscx(tmp_path / "sub4.mscx", specs)
+    pdf_path = tmp_path / "sub4.pdf"
+    engrave_mscx_to_pdf(mscx, pdf_path, target_dpi=150)
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_sub4", dpi="auto")
+    assert len(rep["pages"]) == 1
+    p0 = rep["pages"][0]
+    assert 0.90 <= p0["scale"] < 1.0
+    assert "< 4" in p0["scale_reason"]
+    md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
+    assert "## Scaled Pages (< 100%)" in md_text
+    assert p0["scale_reason"] in md_text
+    assert rep["bar_count_checks"][0]["matched"] is True
+
+
+def test_manual_mode_valid_turns_and_movement_prefix(tmp_path: Path) -> None:
+    """Round 3 (2): Manual mode obeys `--turns` page-start bars & movement prefixes."""
+    expected = json.loads((SYNTH_DIR / "part3_two_movements.json").read_text(encoding="utf-8"))
+    pdf_path = tmp_path / "part3_manual.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part3_two_movements.mscx", pdf_path, target_dpi=150)
+
+    # Mvt I has 12 bars (bar 6 is mid-line inside system 2), Mvt II has 8 bars (bar 5 starts S2).
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_manual", dpi="auto", turns="6,II:5")
+    assert rep["mode"] == "manual"
+    assert rep["requested_turns"] == "6,II:5"
+    assert rep["output_pages"] == 4
+    assert [t["cut_after_bar"] for t in rep["turns"]] == [5, 12, 4]
+    assert [t["next_start_bar"] for t in rep["turns"]] == [6, 1, 5]
+    assert rep["turns"][0]["mid_line"] is True
+    assert len(rep["movements"]) == len(expected["movements"]) == 2
+    assert all(chk["matched"] is True for chk in rep["bar_count_checks"])
+    assert rep["max_staff_x0_deviation_px"] <= rep["alignment_tolerance_px"]
+
+    # Footer present on every page and no overlap with music
+    with pymupdf.open(rep["output_pdf"]) as out_doc:
+        assert len(out_doc) == 4
+        for p_info, page in zip(rep["pages"], out_doc):
+            expected_footer = f"p. {p_info['output_page']} \u00b7 {int(round(p_info['scale_pct']))}%"
+            assert page.search_for(expected_footer)
+
+
+def test_manual_mode_impossible_turn_fails_loudly_no_pdf(tmp_path: Path) -> None:
+    """Round 3 (2): Impossible manual turn fails with ManualTurnError (exit 4) and no PDF."""
+    specs = [[("normal", 1)] * 4 for _ in range(15)]
+    mscx = _write_custom_mscx(tmp_path / "impossible.mscx", specs)
+    pdf_path = tmp_path / "impossible.pdf"
+    engrave_mscx_to_pdf(mscx, pdf_path, target_dpi=150)
+
+    # Putting bar 57 as the first turn leaves 14 lines (56 bars) on page 1 -> exceeds capacity even at 90%
+    out_api = tmp_path / "out_api"
+    with pytest.raises(ManualTurnError) as exc_info:
+        run_pipeline(pdf_path, out_dir=out_api, dpi="auto", turns="57")
+    msg = str(exc_info.value)
+    assert "90%" in msg
+    assert "1-56" in msg
+    assert list(out_api.glob("*.pdf")) == []
+
+    out_cli = tmp_path / "out_cli"
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_cli), "--turns", "57"])
+    assert rc == 4
+    assert list(out_cli.glob("*.pdf")) == []
+
+
+def test_ocr_bar_number_conflict_fails_loudly_no_pdf(tmp_path: Path) -> None:
+    """Round 3 (3): Unexplained printed bar-number conflict fails loudly naming system & bars, no PDF."""
+    pdf_path = tmp_path / "ocr_conflict.pdf"
+    # On part1, system 3 (0-based index 2) starts at counted bar 12; print conflicting bar 99 instead.
+    engrave_mscx_to_pdf(
+        SYNTH_DIR / "part1_rests_and_turns.mscx",
+        pdf_path,
+        target_dpi=150,
+        override_bar_numbers={2: 99},
+    )
+
+    out_dir = tmp_path / "out_conflict"
+    with pytest.raises(BarCountMismatchError) as exc_info:
+        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    msg = str(exc_info.value)
+    assert "S3" in msg
+    assert "99" in msg
+    assert "12" in msg
+    assert list(out_dir.glob("*.pdf")) == []

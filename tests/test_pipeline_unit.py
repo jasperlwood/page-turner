@@ -13,7 +13,7 @@ from pageturner.config import Config
 from pageturner.layout import MissingClefKeyHeaderError, find_recent_clef_key_header
 from pageturner.models import BBox, LineSlice, Measure, Movement, PageImage, PagePlan, System
 from pageturner.render import resolve_input_pdf
-from pageturner.turns import compute_page_fit
+from pageturner.turns import ManualTurnError, compute_page_fit, parse_manual_turns
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
 
@@ -337,3 +337,17 @@ def test_duplicate_line_and_mutated_multibar_rest_fail_continuity() -> None:
     with pytest.raises(BarCountMismatchError) as exc_mbr:
         verify_bar_counts([sys1], full_plan, [mvt1])
     assert "3-bar rest" in str(exc_mbr.value)
+
+
+def test_parse_manual_turns_movement_prefixes_and_validation() -> None:
+    """Round 3: parse_manual_turns supports prefixes, inheritance, and rejects bad specs."""
+    mvts = [
+        Movement(index=1, label="I", name="Mvt I", start_page=2, start_system=1, end_page=3, end_system=5, bar_count=100),
+        Movement(index=2, label="II", name="Mvt II", start_page=4, start_system=1, end_page=5, end_system=5, bar_count=60),
+    ]
+    assert parse_manual_turns("51,78,II:15,40", mvts) == [(1, 51), (1, 78), (2, 15), (2, 40)]
+    assert parse_manual_turns("2:1,30", mvts) == [(2, 1), (2, 30)]
+
+    for bad_spec in ("", "1", "50,50", "80,70", "105", "II:1,1", "III:10", "II:bad"):
+        with pytest.raises(ManualTurnError):
+            parse_manual_turns(bad_spec, mvts)

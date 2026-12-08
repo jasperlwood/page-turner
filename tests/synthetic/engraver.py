@@ -212,7 +212,7 @@ def _draw_measure_contents(
             pymupdf.Point(0.5 * (x0 + x1) - 0.45 * s, y0 - 0.75 * s),
             str(m.multibar_count),
             fontname="tibo",
-            fontsize=2.1 * s,
+            fontsize=2.45 * s,
             color=(0, 0, 0),
         )
         return
@@ -343,6 +343,7 @@ def engrave_mscx_to_pdf(
     add_cover_page: bool = False,
     add_page_chrome: bool = False,
     skew_deg: float = 0.0,
+    override_bar_numbers: dict[int, int] | None = None,
 ) -> Path:
     """Engrave an `.mscx` file into a PDF at `out_pdf_path`.
 
@@ -359,6 +360,7 @@ def engrave_mscx_to_pdf(
         and not add_page_chrome
         and skew_deg == 0.0
         and target_dpi is None
+        and override_bar_numbers is None
     ):
         res = subprocess.run(
             [mscore, "-o", str(out_pdf_path), str(mscx_path)],
@@ -400,6 +402,7 @@ def engrave_mscx_to_pdf(
     cur_clef = "treble"
     cur_key = 0
     mvt_bar = 1
+    global_sys_idx = 0
     staff_x0 = 46.0
     staff_x1 = page_w - 46.0
 
@@ -494,15 +497,19 @@ def engrave_mscx_to_pdf(
                     color=(0, 0, 0),
                 )
 
-            # Printed bar number at system start (if mvt_bar > 1)
-            if mvt_bar > 1:
+            # Printed bar number at system start (if mvt_bar > 1 or overridden)
+            printed_bn: int | None = mvt_bar if mvt_bar > 1 else None
+            if override_bar_numbers is not None and global_sys_idx in override_bar_numbers:
+                printed_bn = override_bar_numbers[global_sys_idx]
+            if printed_bn is not None:
                 page.insert_text(
-                    pymupdf.Point(staff_x0, y0 - 1.3 * s),
-                    str(mvt_bar),
+                    pymupdf.Point(staff_x0, y0 - 1.85 * s),
+                    str(printed_bn),
                     fontname="tiit",
                     fontsize=1.35 * s,
                     color=(0, 0, 0),
                 )
+            global_sys_idx += 1
 
             # Opening clef + key sig + optional time sig
             cx = staff_x0 + 0.4 * s
