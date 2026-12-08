@@ -1,0 +1,255 @@
+"""Tests for deterministic reruns, `.pageturner.json` caching, and strict `.fixes.txt` rules."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+import pageturner.cli as cli_mod
+from pageturner.cli import main as cli_main, run_pipeline
+from pageturner.fixes import FixesError
+from tests.synthetic.engraver import engrave_mscx_to_pdf
+from tests.test_synthetic import SYNTH_DIR, _write_custom_mscx
+
+
+def test_deterministic_same_pdf_and_fixes_identical_output(tmp_path: Path) -> None:
+    """Running twice on same PDF + same fixes produces byte-identical PDF, JSON, MD, and cache."""
+    pdf_path = tmp_path / "study.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+
+    fixes_path = tmp_path / "study.fixes.txt"
+    fixes_path.write_text(
+        "# User turn overrides\n"
+        "turn after 16  # force cut mid-movement\n"
+        "no turn after 38\n",
+        encoding="utf-8",
+    )
+
+    out1 = tmp_path / "run1"
+    out2 = tmp_path / "run2"
+    r1 = run_pipeline(pdf_path, out_dir=out1, dpi="auto", fixes=fixes_path)
+    time.sleep(1.1)  # ensure wall-clock timestamps differ across runs
+    r2 = run_pipeline(pdf_path, out_dir=out2, dpi="auto", fixes=fixes_path)
+
+    assert Path(r1["output_pdf"]).read_bytes() == Path(r2["output_pdf"]).read_bytes()
+    assert Path(r1["report_json"]).read_bytes() == Path(r2["report_json"]).read_bytes()
+    assert Path(r1["report_md"]).read_bytes() == Path(r2["report_md"]).read_bytes()
+    assert Path(r1["cache_path"]).read_bytes() == Path(r2["cache_path"]).read_bytes()
+
+
+def test_analysis_cache_saved_reused_and_invalidated_on_pdf_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cache `<stem>.pageturner.json` skips re-analysis on rerun and invalidates if PDF changes."""
+    pdf_path = tmp_path / "part1.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+
+    out_dir = tmp_path / "out_cache"
+    rep1 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep1["cache_used"] is False
+    cache_file = Path(rep1["cache_path"])
+    assert cache_file.name == "part1.pageturner.json"
+    assert cache_file.is_file()
+
+    cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert len(cache_data["systems"]) == 12
+    assert cache_data["systems"][0]["barlines"]
+    assert cache_data["systems"][0]["measures"][2]["has_multibar_rest"] is True
+    assert cache_data["chosen_turns"]
+    first_sha = cache_data["source_sha256"]
+
+    # Rerun with analysis functions poisoned: cache hit must skip all detection steps
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("Detection ran despite valid analysis cache!")
+
+    monkeypatch.setattr(cli_mod, "detect_all_systems", _must_not_run)
+    monkeypatch.setattr(cli_mod, "detect_system_barlines", _must_not_run)
+    monkeypatch.setattr(cli_mod, "analyze_systems_symbols", _must_not_run)
+    rep2 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep2["cache_used"] is True
+    assert Path(rep2["output_pdf"]).read_bytes() == Path(rep1["output_pdf"]).read_bytes()
+    assert rep2["changes_vs_last_run"]["has_changes"] is False
+
+    # Restore detection and append harmless comment byte to PDF -> cache must invalidate & re-analyse
+    monkeypatch.undo()
+    pdf_path.write_bytes(pdf_path.read_bytes() + b"\n% touched\n")
+    rep3 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep3["cache_used"] is False
+    new_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert new_cache["source_sha256"] != first_sha
+
+
+def test_fixes_force_turn_and_movement_prefix(tmp_path: Path) -> None:
+    """`turn after <bar>` works on first run, rerun via auto-discovered fixes, and with `II:<bar>`."""
+    pdf1 = tmp_path / "part1.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf1, target_dpi=150)
+
+    # 1. Baseline run, then add `part1.fixes.txt` next to output for rerun
+    out_dir = tmp_path / "out_force"
+    base_rep = run_pipeline(pdf1, out_dir=out_dir, dpi="auto")
+    assert 16 not in [t["cut_after_bar"] for t in base_rep["turns"]]
+
+    fixes_file = out_dir / "part1.fixes.txt"
+    fixes_file.write_text("# Force page break after bar 16\nturn after 16\n", encoding="utf-8")
+
+    rerun_rep = run_pipeline(pdf1, out_dir=out_dir, dpi="auto")
+    assert rerun_rep["cache_used"] is True
+    assert rerun_rep["applied_fixes"] == ["turn after 16"]
+    assert 16 in [t["cut_after_bar"] for t in rerun_rep["turns"]]
+    changes = rerun_rep["changes_vs_last_run"]
+    assert changes["has_changes"] is True
+    assert any(t["cut_after_bar"] == 16 for t in changes["turns_added"])
+    md_text = Path(rerun_rep["report_md"]).read_text(encoding="utf-8")
+    assert "## Applied Fixes" in md_text
+    assert "## Changes vs Last Run" in md_text
+    assert "`turn after 16`" in md_text
+
+    # 2. Movement prefix on first run (`part3_two_movements.mscx`: Mvt II has 8 bars)
+    pdf3 = tmp_path / "part3.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part3_two_movements.mscx", pdf3, target_dpi=150)
+    fixes3 = tmp_path / "part3.fixes.txt"
+    fixes3.write_text("turn after II:4\n", encoding="utf-8")
+    rep3 = run_pipeline(pdf3, out_dir=tmp_path / "out_mvt_fix", dpi="auto", fixes=fixes3)
+    assert rep3["applied_fixes"] == ["turn after II:4"]
+    assert any(t["movement_index"] == 2 and t["cut_after_bar"] == 4 for t in rep3["turns"])
+    assert all(c["matched"] is True for c in rep3["bar_count_checks"])
+
+
+def test_fixes_no_turn_moves_turn(tmp_path: Path) -> None:
+    """`no turn after <bar>` forbids the baseline turn and moves the page break."""
+    specs: list[list[tuple[str, int]]] = []
+    for i in range(11):
+        if i == 5:
+            specs.append([("normal", 1), ("normal", 1), ("normal", 1), ("multibar", 3)])
+        else:
+            specs.append([("normal", 1)] * 4)
+    mscx = _write_custom_mscx(tmp_path / "move_turn.mscx", specs)
+    pdf_path = tmp_path / "move_turn.pdf"
+    engrave_mscx_to_pdf(mscx, pdf_path, target_dpi=150)
+
+    out_dir = tmp_path / "out_noturn"
+    base = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert [t["cut_after_bar"] for t in base["turns"]] == [26]
+
+    (out_dir / "move_turn.fixes.txt").write_text("no turn after 26\n", encoding="utf-8")
+    rerun = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rerun["cache_used"] is True
+    new_cuts = [t["cut_after_bar"] for t in rerun["turns"]]
+    assert 26 not in new_cuts
+    assert len(new_cuts) >= 1
+    assert rerun["bar_count_checks"][0]["matched"] is True
+    changes = rerun["changes_vs_last_run"]
+    assert [t["cut_after_bar"] for t in changes["turns_removed"]] == [26]
+    assert changes["turns_added"]
+
+
+def test_fixes_keep_pages_locks_previous_turns(tmp_path: Path) -> None:
+    """`keep pages <a>-<b>` locks exact previous turn boundaries across reruns."""
+    # 21 systems with multi-bar rests at systems 7 and 14 guarantees a 3-page (2-turn) 100% baseline.
+    specs: list[list[tuple[str, int]]] = []
+    for i in range(21):
+        if i in (6, 13):
+            specs.append([("normal", 1), ("normal", 1), ("normal", 1), ("multibar", 3)])
+        else:
+            specs.append([("normal", 1)] * 4)
+    mscx = _write_custom_mscx(tmp_path / "keep_pages.mscx", specs)
+    pdf_path = tmp_path / "keep_pages.pdf"
+    engrave_mscx_to_pdf(mscx, pdf_path, target_dpi=150)
+
+    # Cannot use keep pages without a prior cached run
+    bad_fixes = tmp_path / "no_cache.fixes.txt"
+    bad_fixes.write_text("keep pages 1-1\n", encoding="utf-8")
+    out_fresh = tmp_path / "out_fresh_err"
+    with pytest.raises(FixesError) as exc_nocache:
+        run_pipeline(pdf_path, out_dir=out_fresh, dpi="auto", fixes=bad_fixes)
+    assert "keep pages 1-1" in str(exc_nocache.value)
+    assert list(out_fresh.glob("*.pdf")) == []
+
+    # Baseline 3-page run -> lock page 1 and forbid page 2's cut
+    out_dir = tmp_path / "out_keep"
+    base = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert len(base["turns"]) == 2
+    t1_bar = base["turns"][0]["cut_after_bar"]
+    t2_bar = base["turns"][1]["cut_after_bar"]
+
+    (out_dir / "keep_pages.fixes.txt").write_text(
+        f"keep pages 1-1\nno turn after {t2_bar}\n", encoding="utf-8"
+    )
+    rerun = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rerun["turns"][0]["cut_after_bar"] == t1_bar
+    assert t2_bar not in [t["cut_after_bar"] for t in rerun["turns"]]
+    assert rerun["bar_count_checks"][0]["matched"] is True
+
+
+def test_fixes_ok_to_shrink_and_no_shrink(tmp_path: Path) -> None:
+    """`ok to shrink page <n>` permits shrinking page n; `no shrink` forbids scaling < 100%."""
+    # Part A: 11 systems where baseline picks 2 pages @ 100% -> `ok to shrink page 1` shrinks to 1 page
+    specs_pref = []
+    for i in range(11):
+        if i == 5:
+            specs_pref.append([("normal", 1), ("normal", 1), ("normal", 1), ("multibar", 3)])
+        else:
+            specs_pref.append([("normal", 1)] * 4)
+    pdf_pref = tmp_path / "pref100.pdf"
+    engrave_mscx_to_pdf(
+        _write_custom_mscx(tmp_path / "pref100.mscx", specs_pref), pdf_pref, target_dpi=150
+    )
+    fixes_ok = tmp_path / "ok_shrink.fixes.txt"
+    fixes_ok.write_text("ok to shrink page 1\n", encoding="utf-8")
+    rep_ok = run_pipeline(pdf_pref, out_dir=tmp_path / "out_ok_shrink", dpi="auto", fixes=fixes_ok)
+    assert len(rep_ok["pages"]) == 1
+    assert 0.90 <= rep_ok["pages"][0]["scale"] < 1.0
+    assert "ok to shrink page 1" in rep_ok["pages"][0]["scale_reason"]
+
+    # Part B: 11 busy systems where baseline scales 1 page to ~94% -> `no shrink` forces 100%
+    specs_sub4 = []
+    for i in range(11):
+        if i == 7:
+            specs_sub4.append([("busy", 1), ("busy", 1), ("busy", 1), ("multibar", 3)])
+        else:
+            specs_sub4.append([("busy", 1)] * 4)
+    pdf_sub4 = tmp_path / "sub4_noshrink.pdf"
+    engrave_mscx_to_pdf(
+        _write_custom_mscx(tmp_path / "sub4_noshrink.mscx", specs_sub4), pdf_sub4, target_dpi=150
+    )
+    fixes_no = tmp_path / "no_shrink.fixes.txt"
+    fixes_no.write_text("no shrink\n", encoding="utf-8")
+    rep_no = run_pipeline(pdf_sub4, out_dir=tmp_path / "out_no_shrink", dpi="auto", fixes=fixes_no)
+    assert rep_no["min_observed_scale"] == 1.0
+    assert len(rep_no["pages"]) >= 2
+
+
+@pytest.mark.parametrize(
+    ("bad_text", "expected_snippet"),
+    [
+        ("# ok\n\nturn at 20\n", "line 3"),
+        ("keep page 1-2\n", "line 1"),
+        ("dont turn after 20\n", "line 1"),
+        ("turn after 999\n", "does not exist"),
+        ("turn after 20\nno turn after 20\n", "Conflicting"),
+        ("no shrink\nok to shrink page 1\n", "Conflicting"),
+    ],
+)
+def test_fixes_invalid_syntax_and_conflicts_fail_loudly_no_pdf(
+    tmp_path: Path, bad_text: str, expected_snippet: str
+) -> None:
+    """Malformed or contradictory `.fixes.txt` stops cleanly naming line/cause and writes no PDF."""
+    pdf_path = tmp_path / "part1_err.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+
+    bad_file = tmp_path / "bad.fixes.txt"
+    bad_file.write_text(bad_text, encoding="utf-8")
+
+    out_api = tmp_path / "out_err_api"
+    with pytest.raises(FixesError) as exc_info:
+        run_pipeline(pdf_path, out_dir=out_api, dpi="auto", fixes=bad_file)
+    assert expected_snippet.lower() in str(exc_info.value).lower()
+    assert list(out_api.glob("*.pdf")) == []
+
+    out_cli = tmp_path / "out_err_cli"
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_cli), "--fixes", str(bad_file)])
+    assert rc == 5
+    assert list(out_cli.glob("*.pdf")) == []
