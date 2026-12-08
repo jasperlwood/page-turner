@@ -51,6 +51,7 @@ class _PreparedCrop:
     music_x_offset: int
     foreign_mask: np.ndarray
     printed_bn_bbox_orig: tuple[float, float, float, float] | None
+    music_y_offset: int = 0
     hdr_orig_page: int | None = None
     hdr_orig_system: int | None = None
     hdr_local_system_index: int | None = None
@@ -64,6 +65,8 @@ class _PreparedCrop:
     bridge_w: int = 0
     hdr_clear_top_y: int = 0
     hdr_foreign_mask: np.ndarray | None = None
+    hdr_clear_mask: np.ndarray | None = None
+    bridge_line_ys_rel: tuple[float, ...] | None = None
 
 
 def _detect_cut_crossings(
@@ -169,52 +172,131 @@ def _locate_local_staff_ys(
     nominal_ys: tuple[float, ...],
     s: float,
 ) -> tuple[float, ...]:
-    """Refine the 5 staff line rows inside a narrow horizontal strip."""
+    """Refine the 5 staff line rows to sub-pixel precision on clean horizontal staff columns."""
     if strip.shape[1] < 2 or strip.shape[0] < 5:
         return nominal_ys
     r_search = max(2, int(round(0.35 * s)))
-    dark = (strip < 200).astype(np.float32)
+    # Filter out columns heavily occupied by stems/accidentals between staff lines
+    y_st0 = max(0, int(round(nominal_ys[0])))
+    y_st4 = min(strip.shape[0], int(round(nominal_ys[4])) + 1)
+    if y_st4 > y_st0 + 4:
+        col_dark_frac = (strip[y_st0:y_st4, :] < 200).mean(axis=0)
+        clean_cols = np.where(col_dark_frac <= 0.42)[0]
+    else:
+        clean_cols = np.arange(strip.shape[1])
+    sub_strip = strip[:, clean_cols] if len(clean_cols) >= 2 else strip
+
+    darkness = np.maximum(0.0, 255.0 - sub_strip.astype(np.float64)).mean(axis=1)
     refined: list[float] = []
     for ly in nominal_ys:
         nom = int(round(ly))
         r0 = max(0, nom - r_search)
         r1 = min(strip.shape[0] - 1, nom + r_search)
         if r1 >= r0:
-            scores = dark[r0 : r1 + 1, :].mean(axis=1)
-            best_i = int(np.argmax(scores))
-            if scores[best_i] >= 0.40:
-                refined.append(float(r0 + best_i))
+            win = darkness[r0 : r1 + 1]
+            best_i = int(np.argmax(win))
+            if win[best_i] >= 35.0:
+                p_row = r0 + best_i
+                w0 = max(0, p_row - 1)
+                w1 = min(strip.shape[0] - 1, p_row + 1)
+                rows = np.arange(w0, w1 + 1, dtype=np.float64)
+                wts = darkness[w0 : w1 + 1]
+                tot_w = float(wts.sum())
+                if tot_w > 0.0:
+                    refined.append(float((rows * wts).sum() / tot_w))
+                    continue
+                refined.append(float(p_row))
                 continue
         refined.append(float(ly))
     return tuple(refined)
+
+
+def _sample_staff_line_profile(
+    ref_patch: np.ndarray,
+    line_ys_rel: tuple[float, ...],
+    s: float,
+) -> tuple[np.ndarray, int]:
+    """Sample empirical anti-aliased grayscale vertical profile across clean staff columns."""
+    r = max(2, int(round(0.22 * s)))
+    prof_len = 2 * r + 1
+    h, w = ref_patch.shape
+    # Find clean staff-line columns where inter-line spaces have almost no ink
+    space_rows: list[int] = []
+    for k in range(4):
+        mid = int(round(0.5 * (line_ys_rel[k] + line_ys_rel[k + 1])))
+        if 0 <= mid < h:
+            space_rows.append(mid)
+    if space_rows and w > 0:
+        sp_dark = (ref_patch[space_rows, :] < 225).sum(axis=0)
+        clean_cols = np.where(sp_dark == 0)[0]
+    else:
+        clean_cols = np.array([], dtype=np.int64)
+    if len(clean_cols) < 3:
+        # Fallback: take columns with lowest vertical density in [y0..y4]
+        y0_i = max(0, int(round(line_ys_rel[0])))
+        y4_i = min(h, int(round(line_ys_rel[4])) + 1)
+        if y4_i > y0_i and w > 0:
+            col_dark = (ref_patch[y0_i:y4_i, :] < 210).sum(axis=0)
+            n_pick = max(1, min(16, w // 4))
+            clean_cols = np.argsort(col_dark)[:n_pick]
+
+    samples: list[np.ndarray] = []
+    offsets = np.arange(-r, r + 1, dtype=np.float64)
+    if len(clean_cols) > 0:
+        med_col = np.median(ref_patch[:, clean_cols], axis=1)
+        col_rows = np.arange(h, dtype=np.float64)
+        for ly in line_ys_rel:
+            if 1 <= int(round(ly)) < h - 1:
+                samples.append(np.interp(ly + offsets, col_rows, med_col, left=255.0, right=255.0))
+    if samples:
+        profile = np.median(np.vstack(samples), axis=0)
+        profile = np.clip(profile, 0.0, 255.0)
+        if float(profile.min()) < 175.0:
+            return (profile, r)
+
+    # Fallback profile matching realistic thickness ~0.10 * s
+    sigma = max(0.45, 0.055 * s)
+    profile = 255.0 - 210.0 * np.exp(-0.5 * (offsets / sigma) ** 2)
+    return (profile, r)
 
 
 def _draw_continuous_staff_bridge(
     canvas: np.ndarray,
     x_start: int,
     x_end: int,
-    line_ys_rel: tuple[float, ...],
+    hdr_ys_rel: tuple[float, ...],
+    music_ys_rel: tuple[float, ...],
     s: float,
     ref_patch: np.ndarray,
-) -> None:
-    """Bridge the small gap between continuation header and first bar with matching staff lines."""
+    ref_y_offset: int,
+) -> tuple[float, ...]:
+    """Bridge the gap between continuation header and music with matching empirical staff lines."""
     if x_end <= x_start:
-        return
+        return music_ys_rel
     h = canvas.shape[0]
-    thickness = max(1, int(round(0.085 * s)))
-    # Sample median ink intensity of staff lines from ref_patch
-    line_vals: list[int] = []
-    for ly in line_ys_rel:
-        ri = max(0, min(ref_patch.shape[0] - 1, int(round(ly))))
-        row_min = int(np.percentile(ref_patch[ri, :], 15))
-        line_vals.append(min(110, max(10, row_min)))
-    ink_val = int(np.median(line_vals)) if line_vals else 35
+    ref_ys_local = tuple(ly - ref_y_offset for ly in music_ys_rel)
+    profile, r = _sample_staff_line_profile(ref_patch, ref_ys_local, s)
+    offsets = np.arange(-r, r + 1, dtype=np.float64)
+    peak_val = min(float(profile.min()), 165.0)
 
-    for ly in line_ys_rel:
-        yc = int(round(ly))
-        y0 = max(0, yc - thickness // 2)
-        y1 = min(h, y0 + thickness)
-        canvas[y0:y1, x_start:x_end] = ink_val
+    bridge_w = x_end - x_start
+    for col_off in range(bridge_w):
+        cx = x_start + col_off
+        alpha = (col_off + 0.5) / float(bridge_w)
+        for k in range(5):
+            yc = (1.0 - alpha) * hdr_ys_rel[k] + alpha * music_ys_rel[k]
+            y_lo = max(0, int(np.floor(yc - r)) - 1)
+            y_hi = min(h, int(np.ceil(yc + r)) + 2)
+            if y_hi <= y_lo:
+                continue
+            ys_grid = np.arange(y_lo, y_hi, dtype=np.float64)
+            vals = np.interp(ys_grid - yc, offsets, profile, left=255.0, right=255.0)
+            best_idx = int(np.argmin(np.abs(ys_grid - yc)))
+            vals[best_idx] = min(float(vals[best_idx]), peak_val)
+            vals_u8 = np.clip(np.round(vals), 0, 255).astype(np.uint8)
+            canvas[y_lo:y_hi, cx] = np.minimum(canvas[y_lo:y_hi, cx], vals_u8)
+
+    return tuple(0.5 * (hdr_ys_rel[k] + music_ys_rel[k]) for k in range(5))
 
 
 def _compose_line_crop(
@@ -291,8 +373,8 @@ def _compose_line_crop(
             printed_bn_bbox_orig=printed_bn_tuple,
         )
 
-    # Mid-line continuation: crop music strictly right of the cut barline
-    # and prepend an engraved clef + key signature found <= 1 full line back.
+    # Mid-line continuation: crop music cleanly right of the cut barline (skipping any 1-2px
+    # vertical barline anti-alias sliver) and prepend an unclipped engraved clef+key header.
     cut_xr = ln.start_barline_x_right if ln.start_barline_x_right > 0.0 else (ln.x_start + max(1.0, 0.15 * s))
     music_xa = max(0, int(np.ceil(cut_xr)) + 1)
     if ln.is_half_left:
@@ -301,6 +383,23 @@ def _compose_line_crop(
     else:
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         music_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
+
+    # Strip up to 3 columns of residual vertical cut-barline ink across inter-line spaces
+    space_ys = [
+        int(round(0.5 * (ln.line_ys[k] + ln.line_ys[k + 1])))
+        for k in range(4)
+        if 0 <= int(round(0.5 * (ln.line_ys[k] + ln.line_ys[k + 1]))) < src_page.height
+    ]
+    if space_ys:
+        for _ in range(3):
+            if music_xa + 4 >= music_xb:
+                break
+            col_sp_dark = (src_page.gray[space_ys, music_xa] < 225).mean()
+            if col_sp_dark >= 0.70:
+                music_xa += 1
+            else:
+                break
+
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
     rel_y4 = ln.line_ys[4] - ya
@@ -315,57 +414,88 @@ def _compose_line_crop(
     assert hb is not None
 
     nom_rel_lines = tuple(ly - ya for ly in ln.line_ys)
-    seam_strip_w = min(28, music_crop.shape[1])
+    seam_strip_w = min(36, music_crop.shape[1])
     seam_lines = _locate_local_staff_ys(music_crop[:, :seam_strip_w], nom_rel_lines, s)
 
-    pad_left = max(3, int(round(1.1 * s)))
+    pad_left = max(4, int(round(1.15 * s)))
     hxa = max(0, int(round(hdr_sys.staff_x0 - pad_left)))
     hxb = min(hdr_page.width, int(np.ceil(hb.x1)) + 1)
 
-    hdr_end_strip_x0 = max(hxa, hxb - min(20, max(2, hxb - hxa)))
+    hdr_end_strip_x0 = max(hxa, int(round(hxb - min(2.0 * s, max(4.0, hxb - hxa)))))
+    hdr_end_strip_x1 = min(hdr_page.width, hxb + max(4, int(round(0.45 * s))))
     hdr_end_ys = _locate_local_staff_ys(
-        hdr_page.gray[:, hdr_end_strip_x0:hxb], hdr_sys.line_ys, s
+        hdr_page.gray[:, hdr_end_strip_x0:hdr_end_strip_x1], hdr_sys.line_ys, s
     )
-    hya = int(round(hdr_end_ys[0] - seam_lines[0]))
-    hyb = hya + music_crop.shape[0]
+    dy_hdr = int(round(float(np.median([hdr_end_ys[k] - seam_lines[k] for k in range(5)]))))
+
+    # Expand vertical bounds if needed so the prepended clef is NEVER clipped at top or bottom
+    hdr_min_y = max(0, int(np.floor(hdr_end_ys[0] - 2.35 * s)))
+    hdr_max_y = min(hdr_page.height, int(np.ceil(hdr_end_ys[4] + 2.35 * s)))
+    mh = music_crop.shape[0]
+    rel_comb_top = min(0, hdr_min_y - dy_hdr)
+    rel_comb_bot = max(mh, hdr_max_y - dy_hdr)
+    comb_h = rel_comb_bot - rel_comb_top
+    music_y_offset = -rel_comb_top
 
     hdr_w = max(1, hxb - hxa)
-    hdr_patch = np.full((music_crop.shape[0], hdr_w), 255, dtype=np.uint8)
-    src_y0 = max(0, hya)
-    src_y1 = min(hdr_page.height, hyb)
-    dst_y0 = src_y0 - hya
+    src_y0 = max(0, hdr_min_y)
+    src_y1 = min(hdr_page.height, hdr_max_y)
+    dst_y0 = src_y0 - dy_hdr - rel_comb_top
     dst_y1 = dst_y0 + max(0, src_y1 - src_y0)
-    hdr_f_sub = np.zeros((max(0, dst_y1 - dst_y0), hdr_w), dtype=bool)
-    if src_y1 > src_y0 and hxb > hxa:
-        hdr_patch[dst_y0:dst_y1, :] = hdr_page.gray[src_y0:src_y1, hxa:hxb]
-        hdr_f_sub = build_foreign_mask(hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k)
-        hdr_patch[dst_y0:dst_y1, :][hdr_f_sub] = 255
 
-    # Clear printed bar number / label above y0 inside hdr_patch (replaced by continuation bar number)
-    hdr_clear_top_y = max(0, int(round(seam_lines[0] - 1.2 * s)))
-    hdr_patch[:hdr_clear_top_y, :] = 255
+    hdr_patch_raw = hdr_page.gray[src_y0:src_y1, hxa:hxb].copy()
+    hdr_f_sub = build_foreign_mask(hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k)
+    hdr_patch_raw[hdr_f_sub] = 255
+
+    # Erase ONLY hdr_sys's printed bar number / disconnected above-staff text (never touch connected clef curl)
+    hdr_clear_mask = np.zeros(hdr_patch_raw.shape, dtype=bool)
+    if hdr_sys.printed_bar_number_bbox is not None:
+        pbb = hdr_sys.printed_bar_number_bbox
+        bx0 = max(0, int(np.floor(pbb.x0)) - 2 - hxa)
+        bx1 = min(hdr_w, int(np.ceil(pbb.x1)) + 2 - hxa)
+        by0 = max(0, int(np.floor(pbb.y0)) - 2 - src_y0)
+        by1 = min(hdr_patch_raw.shape[0], int(np.ceil(pbb.y1)) + 2 - src_y0)
+        if bx1 > bx0 and by1 > by0:
+            hdr_clear_mask[by0:by1, bx0:bx1] = True
+    rel_hdr_y0 = hdr_end_ys[0] - src_y0
+    ab_bw = (hdr_patch_raw < 225).astype(np.uint8)
+    n_hl, h_lbls, h_stats, _ = cv2.connectedComponentsWithStats(ab_bw, connectivity=8)
+    clear_extra = np.zeros(hdr_patch_raw.shape, dtype=np.uint8)
+    for lbl in range(1, n_hl):
+        _, cy, _, ch, _ = [int(v) for v in h_stats[lbl]]
+        # Strictly disconnected from staff line 0 (clef curl descends into y0; bar numbers sit above)
+        if (cy + ch) <= rel_hdr_y0 - max(2, int(round(0.45 * s))):
+            clear_extra[h_lbls == lbl] = 1
+    if clear_extra.any():
+        hdr_clear_mask |= cv2.dilate(clear_extra, np.ones((3, 3), np.uint8)) > 0
+    hdr_patch_raw[hdr_clear_mask] = 255
 
     bridge_w = max(4, int(round(cfg.continuation_gap_after_key_s * s)))
-    total_w = hdr_patch.shape[1] + bridge_w + music_crop.shape[1]
-    combined = np.full((music_crop.shape[0], total_w), 255, dtype=np.uint8)
-    combined[:, : hdr_patch.shape[1]] = hdr_patch
-    combined[:, hdr_patch.shape[1] + bridge_w :] = music_crop
+    total_w = hdr_w + bridge_w + music_crop.shape[1]
+    combined = np.full((comb_h, total_w), 255, dtype=np.uint8)
+    if dst_y1 > dst_y0:
+        combined[dst_y0:dst_y1, :hdr_w] = hdr_patch_raw
+    combined[music_y_offset : music_y_offset + mh, hdr_w + bridge_w :] = music_crop
 
-    _draw_continuous_staff_bridge(
+    hdr_ys_comb = tuple(hdr_end_ys[k] - dy_hdr - rel_comb_top for k in range(5))
+    music_ys_comb = tuple(seam_lines[k] + music_y_offset for k in range(5))
+    bridge_ys_comb = _draw_continuous_staff_bridge(
         combined,
-        hdr_patch.shape[1],
-        hdr_patch.shape[1] + bridge_w,
-        seam_lines,
+        hdr_w,
+        hdr_w + bridge_w,
+        hdr_ys_comb,
+        music_ys_comb,
         s,
         music_crop,
+        music_y_offset,
     )
     staff_x0_in_crop = hdr_sys.staff_x0 - hxa
     return _PreparedCrop(
         ln=ln,
         crop=combined,
         sx0_in_crop=float(staff_x0_in_crop),
-        rel_y0=float(seam_lines[0]),
-        rel_y4=float(seam_lines[4]),
+        rel_y0=float(music_ys_comb[0]),
+        rel_y4=float(music_ys_comb[4]),
         src_ya=ya,
         src_yb=yb,
         src_xa=music_xa,
@@ -374,6 +504,7 @@ def _compose_line_crop(
         music_x_offset=hdr_w + bridge_w,
         foreign_mask=music_f_mask,
         printed_bn_bbox_orig=None,
+        music_y_offset=music_y_offset,
         hdr_orig_page=hdr_sys.orig_page,
         hdr_orig_system=hdr_sys.orig_system,
         hdr_local_system_index=hdr_local_k,
@@ -385,8 +516,10 @@ def _compose_line_crop(
         hdr_dst_y1=dst_y1,
         hdr_w=hdr_w,
         bridge_w=bridge_w,
-        hdr_clear_top_y=hdr_clear_top_y,
+        hdr_clear_top_y=0,
         hdr_foreign_mask=hdr_f_sub,
+        hdr_clear_mask=hdr_clear_mask,
+        bridge_line_ys_rel=bridge_ys_comb,
     )
 
 
@@ -405,26 +538,37 @@ def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
     if y_bot <= y_top + 4 or (y_top == 0 and y_bot == prep.crop.shape[0]):
         return prep
 
+    pre_m0 = prep.music_y_offset
+    pre_m1 = pre_m0 + (prep.src_yb - prep.src_ya)
+    keep_m0 = max(y_top, pre_m0)
+    keep_m1 = min(y_bot, pre_m1)
+    delta_m0 = max(0, keep_m0 - pre_m0)
+    delta_m1 = max(delta_m0, keep_m1 - pre_m0)
+
     prep.crop = prep.crop[y_top:y_bot, :]
     prep.rel_y0 -= y_top
     prep.rel_y4 -= y_top
-    prep.src_ya += y_top
-    prep.src_yb = prep.src_ya + (y_bot - y_top)
-    prep.foreign_mask = prep.foreign_mask[y_top:y_bot, :]
+    prep.src_ya = prep.src_ya + delta_m0
+    prep.src_yb = prep.src_ya + (delta_m1 - delta_m0)
+    prep.foreign_mask = prep.foreign_mask[delta_m0:delta_m1, :]
+    prep.music_y_offset = keep_m0 - y_top
 
     if prep.hdr_orig_page is not None:
         new_dst_y0 = max(0, prep.hdr_dst_y0 - y_top)
         new_dst_y1 = max(new_dst_y0, min(y_bot, prep.hdr_dst_y1) - y_top)
         delta_start = (new_dst_y0 + y_top) - prep.hdr_dst_y0
+        keep_len = new_dst_y1 - new_dst_y0
         prep.hdr_src_ya = prep.hdr_src_ya + delta_start
-        prep.hdr_src_yb = prep.hdr_src_ya + (new_dst_y1 - new_dst_y0)
+        prep.hdr_src_yb = prep.hdr_src_ya + keep_len
         if prep.hdr_foreign_mask is not None and prep.hdr_foreign_mask.size > 0:
-            prep.hdr_foreign_mask = prep.hdr_foreign_mask[
-                delta_start : delta_start + (new_dst_y1 - new_dst_y0), :
-            ]
+            prep.hdr_foreign_mask = prep.hdr_foreign_mask[delta_start : delta_start + keep_len, :]
+        if prep.hdr_clear_mask is not None and prep.hdr_clear_mask.size > 0:
+            prep.hdr_clear_mask = prep.hdr_clear_mask[delta_start : delta_start + keep_len, :]
         prep.hdr_dst_y0 = new_dst_y0
         prep.hdr_dst_y1 = new_dst_y1
         prep.hdr_clear_top_y = max(0, prep.hdr_clear_top_y - y_top)
+        if prep.bridge_line_ys_rel is not None:
+            prep.bridge_line_ys_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_rel)
 
     return prep
 
@@ -576,6 +720,7 @@ def compose_output_pdf(
                     src_xb=prep.src_xb,
                     crop_shape=(int(prep.crop.shape[0]), int(prep.crop.shape[1])),
                     music_x_offset=prep.music_x_offset,
+                    music_y_offset=prep.music_y_offset,
                     foreign_mask=prep.foreign_mask,
                     needs_bar_number=ln.needs_bar_number,
                     printed_bn_bbox_orig=prep.printed_bn_bbox_orig,
@@ -592,6 +737,8 @@ def compose_output_pdf(
                     bridge_w=prep.bridge_w,
                     hdr_clear_top_y=prep.hdr_clear_top_y,
                     hdr_foreign_mask=prep.hdr_foreign_mask,
+                    hdr_clear_mask=prep.hdr_clear_mask,
+                    bridge_line_ys_rel=prep.bridge_line_ys_rel,
                 )
             )
 

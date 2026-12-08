@@ -39,6 +39,7 @@ class PastedLineRecord:
     music_x_offset: int
     foreign_mask: np.ndarray  # bool mask (src_yb - src_ya, src_xb - src_xa)
     needs_bar_number: bool
+    music_y_offset: int = 0
     bn_point_pt: tuple[float, float] | None = None
     printed_bn_bbox_orig: tuple[float, float, float, float] | None = None
     # Continuation header provenance (when is_continuation=True)
@@ -55,6 +56,8 @@ class PastedLineRecord:
     bridge_w: int = 0
     hdr_clear_top_y: int = 0
     hdr_foreign_mask: np.ndarray | None = None
+    hdr_clear_mask: np.ndarray | None = None
+    bridge_line_ys_rel: tuple[float, ...] | None = None
 
 
 def _verify_page_geometry_and_overlaps(
@@ -179,8 +182,48 @@ def _verify_single_line_pixels(
                 f"bottom crop y={rec.src_yb} enters next staff y0={next_sys.line_ys[0]:.1f}."
             )
 
-    emb_music = emb[:, rec.music_x_offset :]
-    exp_shape = (rec.src_yb - rec.src_ya, rec.src_xb - rec.src_xa)
+    # Verify zero dark pixels touch top, bottom, or left crop edges (no clipped notes, slurs, or clefs)
+    top_clip = int((emb[0, :] < 200).sum())
+    bot_clip = int((emb[-1, :] < 200).sum())
+    left_clip = int((emb[:, 0] < 200).sum())
+    if top_clip > 0 or bot_clip > 0 or left_clip > 0:
+        edges = []
+        if top_clip > 0:
+            edges.append(f"top={top_clip}px")
+        if bot_clip > 0:
+            edges.append(f"bottom={bot_clip}px")
+        if left_clip > 0:
+            edges.append(f"left={left_clip}px")
+        raise ImageIntegrityError(
+            f"Crop edge clipping detected on output p{out_pg} line {rec.line_index} "
+            f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
+            f"dark pixels touch {', '.join(edges)}."
+        )
+
+    src_h = rec.src_yb - rec.src_ya
+    src_w = rec.src_xb - rec.src_xa
+    if (
+        rec.music_y_offset < 0
+        or rec.music_y_offset + src_h > emb.shape[0]
+        or rec.music_x_offset + src_w != emb.shape[1]
+    ):
+        raise ImageIntegrityError(
+            f"Output p{out_pg} line {rec.line_index}: invalid music offset ({rec.music_y_offset}, {rec.music_x_offset}) "
+            f"for source shape ({src_h}, {src_w}) inside {emb.shape}."
+        )
+    if rec.music_y_offset > 0 and (emb[: rec.music_y_offset, rec.music_x_offset :] < 254).any():
+        raise ImageIntegrityError(
+            f"Output p{out_pg} line {rec.line_index}: non-white ink in top padding above music slice."
+        )
+    if (rec.music_y_offset + src_h < emb.shape[0]) and (
+        emb[rec.music_y_offset + src_h :, rec.music_x_offset :] < 254
+    ).any():
+        raise ImageIntegrityError(
+            f"Output p{out_pg} line {rec.line_index}: non-white ink in bottom padding below music slice."
+        )
+
+    emb_music = emb[rec.music_y_offset : rec.music_y_offset + src_h, rec.music_x_offset :]
+    exp_shape = (src_h, src_w)
     if emb_music.shape != exp_shape or rec.foreign_mask.shape != exp_shape:
         raise ImageIntegrityError(
             f"Output p{out_pg} line {rec.line_index}: source-slice shape mismatch "
@@ -244,8 +287,10 @@ def _verify_single_line_pixels(
         hdr_keep = np.ones(emb_hdr.shape, dtype=bool)
         if rec.hdr_foreign_mask is not None:
             hdr_keep &= ~rec.hdr_foreign_mask
-        clear_rel = max(0, min(emb_hdr.shape[0], rec.hdr_clear_top_y - rec.hdr_dst_y0))
-        if clear_rel > 0:
+        if rec.hdr_clear_mask is not None and rec.hdr_clear_mask.shape == emb_hdr.shape:
+            hdr_keep &= ~rec.hdr_clear_mask
+        elif rec.hdr_clear_top_y > rec.hdr_dst_y0:
+            clear_rel = max(0, min(emb_hdr.shape[0], rec.hdr_clear_top_y - rec.hdr_dst_y0))
             hdr_keep[:clear_rel, :] = False
         hdr_diff = emb_hdr[hdr_keep] != hdr_src[hdr_keep]
         if hdr_diff.any():
@@ -254,12 +299,25 @@ def _verify_single_line_pixels(
                 f"(bars {rec.bar_start}-{rec.bar_end}): {int(hdr_diff.sum())} pixels differ."
             )
         hdr_foreign = (hdr_own_sub != rec.hdr_local_system_index) & (hdr_own_sub != -2)
-        if clear_rel > 0:
+        if rec.hdr_clear_mask is not None and rec.hdr_clear_mask.shape == emb_hdr.shape:
+            hdr_foreign &= ~rec.hdr_clear_mask
+        elif rec.hdr_clear_top_y > rec.hdr_dst_y0:
+            clear_rel = max(0, min(emb_hdr.shape[0], rec.hdr_clear_top_y - rec.hdr_dst_y0))
             hdr_foreign[:clear_rel, :] = False
         if hdr_foreign.any() and (emb_hdr[hdr_foreign] < 250).any():
             raise ImageIntegrityError(
                 f"Foreign ink leaked into continuation header on output p{out_pg} line {rec.line_index}."
             )
+        if rec.bridge_w > 0 and rec.bridge_line_ys_rel is not None:
+            bridge = emb[:, rec.hdr_w : rec.hdr_w + rec.bridge_w]
+            for ly in rec.bridge_line_ys_rel:
+                r0 = max(0, int(np.floor(ly)) - 2)
+                r1 = min(emb.shape[0], int(np.ceil(ly)) + 3)
+                if r1 <= r0 or not (bridge[r0:r1, :].min(axis=0) < 190).all():
+                    raise ImageIntegrityError(
+                        f"Discontinuous staff-line bridge on output p{out_pg} line {rec.line_index} "
+                        f"(bars {rec.bar_start}-{rec.bar_end})."
+                    )
 
     return emb_music
 
@@ -379,5 +437,10 @@ def verify_image_integrity(
         "pixel_exact": True,
         "zero_overlaps": True,
         "zero_foreign_ink": True,
+        "clipping_free": True,
+        "edge_clipped_lines": 0,
+        "overlapping_pairs": 0,
+        "clipping_violations": [],
+        "overlap_violations": [],
         "all_lines_numbered": True,
     }

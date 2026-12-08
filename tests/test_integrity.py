@@ -375,3 +375,105 @@ def test_cli_integrity_failure_writes_no_pdf(tmp_path: Path, monkeypatch: pytest
     assert rc == 6
     assert "Simulated pixel mismatch" in captured.err
     assert not (out_dir / "cli_fail_ipad.pdf").exists()
+
+
+def test_integrity_fails_on_cropped_dark_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """Crop edge clipping check: dark pixels touching top, bottom, or left edges fail integrity and CLI."""
+    pdf_path = tmp_path / "edge_clip.pdf"
+    _build_tight_synthetic_part_pdf(pdf_path, dpi=150, num_systems=2, bars_per_system=4)
+    pages, systems, _, own_map = _setup_pipeline_objects(pdf_path)
+    p1 = pages[0]
+    px_pt = 150.0 / 72.0
+    s0 = systems[0]
+
+    # Deliberately cut tightly right through the top ledger note on s1 (or draw dark ink onto edge)
+    ya0, yb0 = int(round(s0.crop_y0)), int(round(s0.crop_y1))
+    xa0, xb0 = int(round(s0.staff_x0 - 15)), int(round(s0.staff_x1 + 5))
+
+    for edge_name in ("top", "bottom", "left"):
+        crop = p1.gray[ya0:yb0, xa0:xb0].copy()
+        if edge_name == "top":
+            crop[0, 30:36] = 20
+        elif edge_name == "bottom":
+            crop[-1, 30:36] = 20
+        else:
+            crop[crop.shape[0] // 2 - 2 : crop.shape[0] // 2 + 2, 0] = 20
+
+        ok, buf = cv2.imencode(".png", crop)
+        assert ok
+        doc = pymupdf.open()
+        out_p = doc.new_page(width=p1.page_width_pt, height=p1.page_height_pt)
+        rect = (50.0, 50.0, 50.0 + crop.shape[1] / px_pt, 50.0 + crop.shape[0] / px_pt)
+        out_p.insert_image(pymupdf.Rect(*rect), stream=buf.tobytes(), keep_proportion=True)
+        out_p.insert_text(pymupdf.Point(55.0, 46.0), "1", fontname="tiro", fontsize=8.0, color=(0.05, 0.05, 0.05))
+        pdf_bytes = doc.tobytes(deflate=True, no_new_id=True)
+        doc.close()
+
+        rec = PastedLineRecord(
+            output_page=1, line_index=1, orig_page=1, orig_system=1,
+            local_system_index=0, global_system_index=0, bar_start=1, bar_end=4,
+            scale=1.0, is_continuation=False, dest_rect_pt=rect,
+            src_ya=ya0, src_yb=yb0, src_xa=xa0, src_xb=xb0, crop_shape=crop.shape,
+            music_x_offset=0, foreign_mask=np.zeros(crop.shape, dtype=bool),
+            needs_bar_number=True, bn_point_pt=(55.0, 46.0),
+        )
+        with pytest.raises(ImageIntegrityError, match=f"Crop edge clipping detected.*{edge_name}="):
+            verify_image_integrity(
+                pdf_bytes=pdf_bytes, pages=pages, systems=systems,
+                ownership_by_page=own_map, pasted_records=[rec],
+                footer_rects_by_page={}, px_per_pt_x=px_pt, px_per_pt_y=px_pt,
+            )
+
+    # Verify real CLI path returns exit code 6 and writes no PDF on clipping failure
+    def _clip_err(*args, **kwargs):
+        raise ImageIntegrityError("Crop edge clipping detected on output p1 line 1: dark pixels touch top=3px.")
+
+    out_dir = tmp_path / "out_clip_fail"
+    monkeypatch.setattr("pageturner.layout.verify_image_integrity", _clip_err)
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_dir)])
+    err = capsys.readouterr().err
+    assert rc == 6
+    assert "Crop edge clipping detected" in err
+    assert not (out_dir / "edge_clip_ipad.pdf").exists()
+
+
+def test_midline_continuation_unclipped_clef_continuous_bridge_and_numbered(tmp_path: Path) -> None:
+    """Mid-line continuations keep unclipped clefs, continuous staff-line bridges, and bar numbers."""
+    pdf_path = tmp_path / "part2_cont.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part2_midline_and_clefs.mscx", pdf_path, target_dpi=150)
+    out_dir = tmp_path / "out_cont"
+    rep = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", turns="6")
+
+    integ = rep["image_integrity"]
+    assert integ["pixel_exact"] is True
+    assert integ["clipping_free"] is True
+    assert integ["edge_clipped_lines"] == 0
+    assert integ["overlapping_pairs"] == 0
+    assert integ["all_lines_numbered"] is True
+
+    # Inspect embedded crops for every page directly inside the output PDF
+    assert any(t["mid_line"] is True for t in rep["turns"])
+    with pymupdf.open(rep["output_pdf"]) as doc:
+        assert len(doc) == len(rep["pages"])
+        for p_info, page in zip(rep["pages"], doc):
+            img_infos = page.get_image_info(xrefs=True)
+            assert len(img_infos) == p_info["line_count"]
+            for info in img_infos:
+                raw = doc.extract_image(int(info["xref"]))["image"]
+                crop = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
+                assert int((crop[0, :] < 200).sum()) == 0
+                assert int((crop[-1, :] < 200).sum()) == 0
+                assert int((crop[:, 0] < 200).sum()) == 0
+            # Continuation line on page 2 receives vector bar number '6'; all other lines keep printed raster numbers
+            words = page.get_text("words")
+            if p_info["output_page"] == 2:
+                assert any(str(w[4]).strip() == "6" for w in words)
+                cont_crop = cv2.imdecode(
+                    np.frombuffer(doc.extract_image(int(img_infos[0]["xref"]))["image"], np.uint8),
+                    cv2.IMREAD_GRAYSCALE,
+                )
+                # Unclipped continuation clef ink on the left and continuous staff-line pixels across bridge
+                assert int((cont_crop[:, 2:45] < 180).sum()) >= 40
+                dark_rows = (cont_crop[:, 15:60] < 180).all(axis=1)
+                assert int(dark_rows.sum()) >= 5
+

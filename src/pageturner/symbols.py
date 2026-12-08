@@ -348,8 +348,8 @@ def _analyze_measure_contents(
 
     xa = max(0, int(round(m_x0 + 0.15 * s)))
     xb = min(w, int(round(m_x1 - 0.15 * s)))
-    ya = max(0, int(round(y0 - 2.6 * s)))
-    yb = min(h, int(round(y4 + 1.8 * s)))
+    ya = max(0, int(round(y0 - 2.8 * s)))
+    yb = min(h, int(round(y4 + 2.8 * s)))
     if xb <= xa + 2 or yb <= ya + 4:
         return {
             "has_multibar_rest": False,
@@ -361,6 +361,10 @@ def _analyze_measure_contents(
             "has_held_note": False,
             "has_fermata": False,
             "is_busy_running": False,
+            "trailing_rest_beats": 0.0,
+            "leading_rest_beats": 0.0,
+            "has_pickup_in_last_beat": False,
+            "note_count": 0,
         }
 
     sub_bw = bw[ya:yb, xa:xb]
@@ -628,6 +632,123 @@ def _analyze_measure_contents(
         and (has_beam_in_tail or final_dens >= 0.10 or (trail_dens >= 0.14 and not has_half_rest))
     )
 
+    # 7. Beat-level trailing rest, leading rest, last-beat pickup, and note-count estimation
+    trailing_rest_beats = 0.0
+    leading_rest_beats = 0.0
+    has_pickup_in_last_beat = False
+    note_count = 0
+
+    if has_multibar_rest:
+        trailing_rest_beats = float(4.0 * multibar_count)
+        leading_rest_beats = float(4.0 * multibar_count)
+    elif has_whole_rest or is_cue_rest:
+        trailing_rest_beats = 4.0
+        leading_rest_beats = 4.0
+    else:
+        pitch_y0 = max(0, int(round(rel_ys[0] - 2.2 * s)))
+        pitch_y1 = min(clean.shape[0], int(round(rel_ys[4] + 2.2 * s)))
+        pitch_clean = clean[pitch_y0:pitch_y1, :]
+        n_pc, _, st_pc, _ = cv2.connectedComponentsWithStats(pitch_clean, connectivity=8)
+
+        note_events: list[tuple[int, int]] = []  # (x0, x1) inside pitch band
+        rest_glyphs: list[tuple[int, int, float]] = []  # (x0, x1, beats)
+        min_comp_area = max(3, int(round(0.05 * s * s)))
+        note_band_top = rel_ys[0] - 1.45 * s
+        note_band_bot = rel_ys[4] + 1.35 * s
+
+        for lbl in range(1, n_pc):
+            cx, cy, cw, ch, area = [int(v) for v in st_pc[lbl]]
+            if area < min_comp_area:
+                continue
+            abs_cy0 = pitch_y0 + cy
+            abs_cy1 = abs_cy0 + ch
+            abs_mid_y = abs_cy0 + 0.5 * ch
+            fill = area / float(max(1, cw * ch))
+
+            # Skip whole/half rest bars already handled
+            is_bar_rest = (
+                cfg.whole_half_rest_min_width_s * s <= cw <= cfg.whole_half_rest_max_width_s * s
+                and cfg.whole_half_rest_min_height_s * s <= ch <= max_rest_h
+                and fill >= 0.55
+                and (
+                    abs(abs_mid_y - (rel_ys[1] + 0.30 * s)) <= 0.40 * s
+                    or abs(abs_mid_y - (rel_ys[2] - 0.30 * s)) <= 0.40 * s
+                )
+            )
+            if is_bar_rest:
+                if abs(abs_mid_y - (rel_ys[2] - 0.30 * s)) <= 0.40 * s:
+                    rest_glyphs.append((cx, cx + cw, 2.0))
+                continue
+
+            # Check standalone quarter or eighth rest strictly inside the staff
+            if (
+                abs_cy0 >= rel_ys[0] - 0.25 * s
+                and abs_cy1 <= rel_ys[4] + 0.25 * s
+                and 0.30 * s <= cw <= 1.35 * s
+                and 0.95 * s <= ch <= 3.30 * s
+            ):
+                comp_sub = pitch_clean[cy : cy + ch, cx : cx + cw]
+                max_col_fill = float((comp_sub > 0).sum(axis=0).max()) / float(max(1, ch))
+                if max_col_fill < 0.70 and fill <= 0.58:
+                    beats = 1.0 if ch >= 1.65 * s else 0.5
+                    rest_glyphs.append((cx, cx + cw, beats))
+                    continue
+
+            # Ignore isolated thin wide slur/hairpin arcs
+            if cw >= 1.40 * s and ch <= 0.95 * s and fill <= 0.42:
+                continue
+            # Ignore out-of-band text/dynamics (above or below the ledger note zone)
+            if abs_cy1 < note_band_top or abs_cy0 > note_band_bot:
+                continue
+            # Ignore wide cursive words sitting low below y4 (e.g. "cresc.", "dolce")
+            if abs_cy0 > rel_ys[4] + 0.50 * s and cw >= 1.50 * s and ch <= 1.25 * s:
+                continue
+            note_events.append((cx, cx + cw))
+
+        if not note_events:
+            if has_half_rest or rest_glyphs:
+                tot_r = min(4.0, sum(b for _, _, b in rest_glyphs))
+                trailing_rest_beats = float(max(2.0 if has_half_rest else 0.0, tot_r))
+                leading_rest_beats = trailing_rest_beats
+            elif staff_ink_dens < 0.03:
+                trailing_rest_beats = 4.0
+                leading_rest_beats = 4.0
+        else:
+            note_events.sort(key=lambda iv: iv[0])
+            merged_x: list[tuple[int, int]] = []
+            merge_gap = max(2, int(round(0.55 * s)))
+            for x_a, x_b in note_events:
+                if not merged_x or x_a - merged_x[-1][1] > merge_gap:
+                    merged_x.append((x_a, x_b))
+                else:
+                    merged_x[-1] = (merged_x[-1][0], max(merged_x[-1][1], x_b))
+            note_count = len(merged_x)
+            first_note_x = merged_x[0][0]
+            last_note_x = merged_x[-1][1]
+
+            last_beat_cutoff = mw - max(1.55 * s, 0.25 * mw)
+            if last_note_x >= last_beat_cutoff or (has_beam_in_tail and final_dens >= 0.08):
+                has_pickup_in_last_beat = True
+                trailing_rest_beats = 0.0
+            else:
+                trail_glyph_beats = sum(b for rx0, _, b in rest_glyphs if rx0 >= last_note_x - 2)
+                if has_half_rest and last_note_x <= 0.65 * mw and trail_glyph_beats < 2.0:
+                    trail_glyph_beats = max(trail_glyph_beats, 2.0)
+                trail_frac = max(0.0, (mw - last_note_x) / float(max(1, mw)))
+                if trail_glyph_beats > 0.0 or trail_frac >= 0.24:
+                    trailing_rest_beats = round(
+                        min(3.75, max(trail_glyph_beats, trail_frac * 4.0)), 2
+                    )
+
+            lead_glyph_beats = sum(b for _, rx1, b in rest_glyphs if rx1 <= first_note_x + 2)
+            if has_half_rest and first_note_x >= 0.35 * mw and lead_glyph_beats < 2.0:
+                lead_glyph_beats = max(lead_glyph_beats, 2.0)
+            lead_frac = max(0.0, first_note_x / float(max(1, mw)))
+            if lead_glyph_beats > 0.0 or lead_frac >= 0.28:
+                leading_rest_beats = round(
+                    min(3.75, max(lead_glyph_beats, lead_frac * 4.0)), 2
+                )
+
     return {
         "has_multibar_rest": has_multibar_rest,
         "multibar_count": multibar_count,
@@ -638,7 +759,90 @@ def _analyze_measure_contents(
         "has_held_note": has_held_note,
         "has_fermata": has_fermata,
         "is_busy_running": is_busy_running,
+        "trailing_rest_beats": float(trailing_rest_beats),
+        "leading_rest_beats": float(leading_rest_beats),
+        "has_pickup_in_last_beat": has_pickup_in_last_beat,
+        "note_count": int(note_count),
     }
+
+
+def _detect_barline_slur_crossing(
+    gray: np.ndarray,
+    system: System,
+    cut_x: float,
+    is_system_end: bool,
+) -> bool:
+    """Detect slurs or ties crossing a barline (interior) or hanging open at system end."""
+    h, w = gray.shape
+    s = system.staff_space
+    ya = max(0, int(round(system.crop_y0)))
+    yb = min(h, int(round(system.crop_y1)))
+    if yb <= ya + 4:
+        return False
+
+    if not is_system_end:
+        xa = max(0, int(round(cut_x - 0.90 * s)))
+        xb = min(w, int(round(cut_x + 0.90 * s)))
+        if xb <= xa + 3:
+            return False
+        patch = gray[ya:yb, xa:xb]
+        bw = (patch < 210).astype(np.uint8) * 255
+        # Erase 5 horizontal staff lines and vertical barline stroke at cut_x
+        line_half = max(1, int(round(0.18 * s)))
+        for ly in system.line_ys:
+            ry = int(round(ly - ya))
+            bw[max(0, ry - line_half) : min(bw.shape[0], ry + line_half + 1), :] = 0
+        rel_cut = int(round(cut_x - xa))
+        bx0 = max(0, rel_cut - max(2, int(round(0.28 * s))))
+        bx1 = min(bw.shape[1], rel_cut + max(2, int(round(0.28 * s))) + 1)
+        st0 = max(0, int(round(system.line_ys[0] - ya - 0.25 * s)))
+        st1 = min(bw.shape[0], int(round(system.line_ys[4] - ya + 0.25 * s)))
+        bw[st0:st1, bx0:bx1] = 0
+
+        min_area = max(4, int(round(0.08 * s * s)))
+        min_span = max(4, int(round(0.45 * s)))
+        n_l, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+        for lbl in range(1, n_l):
+            cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+            # Exclude horizontal text / word fragments strictly above/below normal slur band
+            if cw >= min_span and cx < rel_cut - 1 and (cx + cw) > rel_cut + 1 and area >= min_area:
+                if ch <= 1.6 * s and area <= 0.65 * cw * ch:
+                    return True
+        return False
+
+    # System-end barline: check for a tie/slur arc overhanging right edge near staff_x1
+    xa = max(0, int(round(cut_x - 2.2 * s)))
+    xb = min(w, int(round(cut_x + 0.65 * s)))
+    if xb <= xa + 3:
+        return False
+    patch = gray[ya:yb, xa:xb]
+    bw = (patch < 210).astype(np.uint8) * 255
+    for ly in system.line_ys:
+        ry = int(round(ly - ya))
+        line_half = max(1, int(round(0.18 * s)))
+        bw[max(0, ry - line_half) : min(bw.shape[0], ry + line_half + 1), :] = 0
+    rel_cut = int(round(cut_x - xa))
+    st0 = max(0, int(round(system.line_ys[0] - ya - 0.25 * s)))
+    st1 = min(bw.shape[0], int(round(system.line_ys[4] - ya + 0.25 * s)))
+    bw[st0:st1, max(0, rel_cut - max(2, int(round(0.30 * s)))) :] = 0
+
+    n_l, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    for lbl in range(1, n_l):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        abs_y_mid = ya + cy + 0.5 * ch
+        in_slur_band = (
+            (system.line_ys[0] - 2.6 * s <= abs_y_mid <= system.line_ys[0] - 0.15 * s)
+            or (system.line_ys[4] + 0.15 * s <= abs_y_mid <= system.line_ys[4] + 2.6 * s)
+        )
+        if (
+            in_slur_band
+            and cw >= max(5, int(round(0.75 * s)))
+            and ch <= 1.15 * s
+            and area <= 0.48 * cw * ch
+            and (cx + cw) >= rel_cut - max(1, int(round(0.15 * s)))
+        ):
+            return True
+    return False
 
 
 def analyze_systems_symbols(
@@ -730,6 +934,8 @@ def analyze_systems_symbols(
             if bar.kind == "repeat_end":
                 inside_repeat = False
 
+            is_sys_end_bar = bool(bar.is_system_end) or (idx == len(non_start_bars) - 1)
+            slur_cross = _detect_barline_slur_crossing(page.gray, sys, right_x, is_sys_end_bar)
             m = Measure(
                 orig_page=sys.orig_page,
                 orig_system=sys.orig_system,
@@ -754,6 +960,11 @@ def analyze_systems_symbols(
                 ends_with_kind=bar.kind,
                 clef_after=cur_clef,
                 key_after=cur_key,
+                trailing_rest_beats=info["trailing_rest_beats"],
+                leading_rest_beats=info["leading_rest_beats"],
+                has_pickup_in_last_beat=info["has_pickup_in_last_beat"],
+                has_slur_crossing_barline=slur_cross,
+                note_count=info["note_count"],
             )
             measures.append(m)
             left_x = right_x

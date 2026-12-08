@@ -111,32 +111,75 @@ def build_report_data(
     dpi_used = round(0.5 * (ref_page.dpi_x + ref_page.dpi_y), 2)
     align_tol_px = round(cfg.alignment_tolerance_inches * dpi_used, 3)
 
+    mvt_label_map = {m.index: m.label for m in movements}
+
+    def _alt_to_dict(c) -> dict:
+        m_lbl = mvt_label_map.get(c.movement_index, str(c.movement_index))
+        return {
+            "movement_index": c.movement_index,
+            "movement_label": m_lbl,
+            "orig_page": c.orig_page,
+            "orig_system": c.orig_system,
+            "cut_after_bar": c.cut_after_bar,
+            "next_start_bar": c.cut_after_bar + 1 if not c.is_movement_end else 1,
+            "mid_line": bool(c.mid_line),
+            "combined_rest_beats": round(float(c.combined_rest_beats), 2),
+            "score": round(float(c.score), 2),
+            "reason": c.reason,
+            "fix_directive": f"turn after {m_lbl}:{c.cut_after_bar}",
+        }
+
     turns_list: list[dict] = []
+    needs_decision: list[dict] = []
     for p_idx, plan in enumerate(page_plans):
         t = plan.turn_after
         if t is None:
             continue
         next_plan = page_plans[p_idx + 1] if p_idx + 1 < len(page_plans) else None
         next_first = next_plan.lines[0] if next_plan and next_plan.lines else None
-        turns_list.append(
-            {
-                "turn": len(turns_list) + 1,
-                "output_page": plan.output_page,
-                "movement_index": t.movement_index,
-                "orig_page": t.orig_page,
-                "orig_system": t.orig_system,
-                "cut_after_bar": t.cut_after_bar,
-                "next_start_movement": next_first.movement_index if next_first else t.movement_index,
-                "next_start_bar": next_first.bar_start if next_first else (t.cut_after_bar + 1),
-                "mid_line": bool(t.mid_line),
-                "score": round(t.score, 2),
-                "reason": t.reason,
-                "clef_in_force": t.clef_in_force,
-                "key_in_force": t.key_in_force,
-            }
-        )
+        runner_up_dict = _alt_to_dict(plan.runner_up) if plan.runner_up is not None else None
+        alts_dicts = [_alt_to_dict(a) for a in plan.alternatives[:2]]
+        m_lbl = mvt_label_map.get(t.movement_index, str(t.movement_index))
+        t_dict = {
+            "turn": len(turns_list) + 1,
+            "output_page": plan.output_page,
+            "movement_index": t.movement_index,
+            "movement_label": m_lbl,
+            "orig_page": t.orig_page,
+            "orig_system": t.orig_system,
+            "cut_after_bar": t.cut_after_bar,
+            "next_start_movement": next_first.movement_index if next_first else t.movement_index,
+            "next_start_bar": next_first.bar_start if next_first else (t.cut_after_bar + 1),
+            "mid_line": bool(t.mid_line),
+            "score": round(t.score, 2),
+            "combined_rest_beats": round(float(t.combined_rest_beats), 2),
+            "trailing_rest_beats": round(float(t.trailing_rest_beats), 2),
+            "leading_rest_beats": round(float(t.leading_rest_beats), 2),
+            "has_pickup": bool(t.has_pickup),
+            "has_slur_crossing": bool(t.has_slur_crossing),
+            "is_hard_turn": bool(t.is_hard_turn),
+            "reason": t.reason,
+            "clef_in_force": t.clef_in_force,
+            "key_in_force": t.key_in_force,
+            "runner_up": runner_up_dict,
+            "alternatives": alts_dicts,
+        }
+        turns_list.append(t_dict)
+        if t.is_hard_turn:
+            needs_decision.append(
+                {
+                    "turn": t_dict["turn"],
+                    "output_page": plan.output_page,
+                    "movement_label": m_lbl,
+                    "cut_after_bar": t.cut_after_bar,
+                    "orig_page": t.orig_page,
+                    "orig_system": t.orig_system,
+                    "combined_rest_beats": t_dict["combined_rest_beats"],
+                    "why_chosen": t.reason,
+                    "alternatives": alts_dicts,
+                }
+            )
 
-    mvt_label_map = {m.index: m.label for m in movements}
     page_scales: list[dict] = []
     for plan in page_plans:
         first_ln = plan.lines[0] if plan.lines else None
@@ -210,6 +253,7 @@ def build_report_data(
         ],
         "bar_count_checks": [c.to_dict() for c in bar_checks],
         "turns": turns_list,
+        "needs_decision": needs_decision,
         "pages": page_scales,
         "flagged_crossings": [fc.to_dict() for fc in flagged_crossings],
         "added_bar_numbers_count": sum(
@@ -221,6 +265,9 @@ def build_report_data(
             "pixel_exact": True,
             "zero_overlaps": True,
             "zero_foreign_ink": True,
+            "clipping_free": True,
+            "edge_clipped_lines": 0,
+            "overlapping_pairs": 0,
             "all_lines_numbered": True,
         },
     }
@@ -247,7 +294,7 @@ def format_report_markdown(data: dict) -> str:
             for p in data["pages"]
         ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
-        f"- **Image integrity check:** PASS ({data.get('image_integrity', {}).get('verified_lines', 0)}/{data.get('image_integrity', {}).get('verified_lines', 0)} lines pixel-exact, 0 overlaps, 0 foreign ink, all lines numbered)",
+        f"- **Image integrity check:** PASS ({data.get('image_integrity', {}).get('verified_lines', 0)}/{data.get('image_integrity', {}).get('verified_lines', 0)} lines pixel-exact, 0 clipped edges, 0 overlaps, 0 foreign ink, all lines numbered)",
         "",
         "## Bar-Count Check per Movement",
         "| Movement | Start | End | Original Bars | Output Bars | Status |",
@@ -266,15 +313,23 @@ def format_report_markdown(data: dict) -> str:
         [
             "",
             "## Turn List",
-            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Reason |",
-            "|---:|---:|---|---|---:|---|---|",
+            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Combined Rest | Runner-Up | Reason |",
+            "|---:|---:|---|---|---:|---|---:|---|---|",
         ]
     )
     for t in data["turns"]:
         mid = "yes" if t["mid_line"] else "no"
+        comb = f"{t.get('combined_rest_beats', 0.0):.1f}b"
+        ru = t.get("runner_up")
+        ru_str = (
+            f"{ru['movement_label']}:{ru['cut_after_bar']} ({ru['combined_rest_beats']:.1f}b)"
+            if ru is not None
+            else "—"
+        )
         lines.append(
             f"| {t['turn']} | {t['output_page']} | {t['movement_index']} | "
-            f"p{t['orig_page']} S{t['orig_system']} | {t['cut_after_bar']} | {mid} | {t['reason']} |"
+            f"p{t['orig_page']} S{t['orig_system']} | {t['cut_after_bar']} | {mid} | "
+            f"{comb} | {ru_str} | {t['reason']} |"
         )
 
     lines.extend(
@@ -352,6 +407,26 @@ def format_report_markdown(data: dict) -> str:
                 f"- Output p{fc['output_page']} (orig p{fc['orig_page']} S{fc['orig_system']}, "
                 f"bar {fc['cut_after_bar']}): {fc['description']} at x={fc['cut_x']}"
             )
+
+    decisions = data.get("needs_decision") or []
+    lines.extend(["", "## Needs Your Decision"])
+    if not decisions:
+        lines.append("- None — every turn lands cleanly at a rest, fermata, or movement end.")
+    else:
+        for nd in decisions:
+            lines.append(
+                f"- **Turn {nd['turn']} (Output p.{nd['output_page']}, Mvt {nd['movement_label']} "
+                f"bar {nd['cut_after_bar']}, p{nd['orig_page']} S{nd['orig_system']}):** "
+                f"{nd['combined_rest_beats']:.1f} beats rest — chosen because: {nd['why_chosen']}."
+            )
+            alts = nd.get("alternatives") or []
+            if alts:
+                for a in alts[:2]:
+                    lines.append(
+                        f"  - Alternative: `{a['fix_directive']}`  # {a['combined_rest_beats']:.1f} beats rest — {a['reason']}"
+                    )
+            else:
+                lines.append("  - Alternatives: none fitting cleanly within 90%–100% page constraints.")
     lines.append("")
     return "\n".join(lines)
 

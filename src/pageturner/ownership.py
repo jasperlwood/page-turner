@@ -118,12 +118,14 @@ def _assign_outer_margin_band(
     s = sys.staff_space
     n_lbl = len(owner_of_lbl)
     if direction < 0:
-        # Leave running headers/titles untouched -> dropped (-1)
-        floor_y = 0.068 * page_h if sys.line_ys[0] > 0.095 * page_h else 0.0
+        # Reject running headers/page numbers (e.g. p16's "16" or top "Violine") without
+        # clipping tall notes/slurs whose bottom descends below the top running-header band.
+        header_band_ceil = 0.062 * page_h if sys.line_ys[0] > 0.075 * page_h else 0.0
         y_a = 0
         y_b = min(page_h, int(round(sys.line_ys[4] + 0.5 * s)))
         max_dist = 2.2 * s
     else:
+        header_band_ceil = 0.0
         ceil_y = 0.94 * page_h if sys.line_ys[4] < 0.91 * page_h else float(page_h)
         y_a = max(0, int(round(sys.line_ys[0] - 0.5 * s)))
         y_b = page_h
@@ -137,7 +139,7 @@ def _assign_outer_margin_band(
         cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
         cy_mid = cy + 0.5 * ch
         if direction < 0 and cy_mid < sys.line_ys[0]:
-            if cy < floor_y or (cy + ch) < sys.line_ys[0] - 4.8 * s:
+            if (cy + ch) <= header_band_ceil or (cy + ch) < sys.line_ys[0] - 4.8 * s:
                 owner_of_lbl[lbl] = -1
             else:
                 candidates.append(lbl)

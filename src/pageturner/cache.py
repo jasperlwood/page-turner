@@ -9,7 +9,7 @@ from typing import Any
 
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -116,6 +116,11 @@ def _measure_to_dict(m: Measure) -> dict[str, Any]:
         "ends_with_kind": m.ends_with_kind,
         "clef_after": m.clef_after,
         "key_after": int(m.key_after),
+        "trailing_rest_beats": float(m.trailing_rest_beats),
+        "leading_rest_beats": float(m.leading_rest_beats),
+        "has_pickup_in_last_beat": bool(m.has_pickup_in_last_beat),
+        "has_slur_crossing_barline": bool(m.has_slur_crossing_barline),
+        "note_count": int(m.note_count),
     }
 
 
@@ -146,6 +151,11 @@ def _measure_from_dict(d: dict[str, Any]) -> Measure:
         ends_with_kind=str(d["ends_with_kind"]),
         clef_after=str(d["clef_after"]),
         key_after=int(d["key_after"]),
+        trailing_rest_beats=float(d.get("trailing_rest_beats", 0.0)),
+        leading_rest_beats=float(d.get("leading_rest_beats", 0.0)),
+        has_pickup_in_last_beat=bool(d.get("has_pickup_in_last_beat", False)),
+        has_slur_crossing_barline=bool(d.get("has_slur_crossing_barline", False)),
+        note_count=int(d.get("note_count", 0)),
     )
 
 

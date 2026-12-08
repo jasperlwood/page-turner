@@ -124,6 +124,11 @@ class Measure:
     ends_with_kind: str = "single"
     clef_after: str = "treble"
     key_after: int = 0
+    trailing_rest_beats: float = 0.0
+    leading_rest_beats: float = 0.0
+    has_pickup_in_last_beat: bool = False
+    has_slur_crossing_barline: bool = False
+    note_count: int = 0
 
 
 @dataclass
@@ -194,6 +199,12 @@ class TurnCandidate:
     score: float = 0.0
     reason: str = ""
     flags: tuple[str, ...] = ()
+    combined_rest_beats: float = 0.0
+    trailing_rest_beats: float = 0.0
+    leading_rest_beats: float = 0.0
+    has_pickup: bool = False
+    has_slur_crossing: bool = False
+    is_hard_turn: bool = False
 
 
 @dataclass
@@ -235,6 +246,8 @@ class PagePlan:
     lines: list[LineSlice]
     turn_after: Optional[TurnCandidate] = None
     scale_reason: str = ""
+    runner_up: Optional[TurnCandidate] = None
+    alternatives: list[TurnCandidate] = field(default_factory=list)
 
 
 @dataclass
