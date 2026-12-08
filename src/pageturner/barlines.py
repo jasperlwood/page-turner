@@ -271,17 +271,30 @@ def detect_system_barlines(
 
     sx0 = max(0, int(round(system.staff_x0 - 0.5 * s)))
     sx1 = min(w - 1, int(round(system.staff_x1 + 0.5 * s)))
+    x_mid = 0.5 * (system.staff_x0 + system.staff_x1)
+    slope = system.staff_slope
 
-    # Scan columns inside [y0, y4] for vertical ink strokes spanning >= 85% of staff height
-    band = bw[y0 : y4 + 1, sx0 : sx1 + 1] > 0
-    # Allow tiny 1px gap inside vertical barline via 3x1 vertical closing
-    closed = cv2.morphologyEx(
-        band.astype(np.uint8) * 255,
-        cv2.MORPH_CLOSE,
-        np.ones((max(2, int(round(0.18 * s))), 1), dtype=np.uint8),
-    )
-    col_span = (closed > 0).sum(axis=0) / float(staff_h)
-    cand_cols = np.where(col_span >= cfg.barline_min_span_ratio)[0] + sx0
+    # Scan columns inside slope-adjusted [y0(x), y4(x)] for vertical strokes spanning >= 85% of staff
+    close_k = np.ones((max(2, int(round(0.18 * s))), 1), dtype=np.uint8)
+    cand_cols_list: list[int] = []
+    # Vectorize when slope is negligible, or sample locally per column
+    if abs(slope) * (sx1 - sx0) <= 0.8:
+        band = bw[y0 : y4 + 1, sx0 : sx1 + 1] > 0
+        closed = cv2.morphologyEx(band.astype(np.uint8) * 255, cv2.MORPH_CLOSE, close_k)
+        col_span = (closed > 0).sum(axis=0) / float(staff_h)
+        cand_cols_list = [int(c) + sx0 for c in np.where(col_span >= cfg.barline_min_span_ratio)[0]]
+    else:
+        for col in range(sx0, sx1 + 1):
+            dy = int(round(slope * (col - x_mid)))
+            ya = max(0, y0 + dy)
+            yb = min(h - 1, y4 + dy)
+            if yb <= ya + 2:
+                continue
+            col_vec = (bw[ya : yb + 1, col : col + 1] > 0).astype(np.uint8) * 255
+            closed_col = cv2.morphologyEx(col_vec, cv2.MORPH_CLOSE, close_k)
+            if (closed_col > 0).sum() / float(yb - ya + 1) >= cfg.barline_min_span_ratio:
+                cand_cols_list.append(col)
+    cand_cols = np.array(cand_cols_list, dtype=np.int32)
 
     # Group contiguous columns into individual strokes (x_left, x_right)
     strokes: list[tuple[int, int]] = []
@@ -308,10 +321,13 @@ def detect_system_barlines(
             continue
         is_near_end = abs(xc - system.staff_x1) <= 1.0 * s
         is_near_start = abs(xc - system.staff_x0) <= 1.0 * s
+        dy_col = int(round(slope * (xc - x_mid)))
+        y0_c = max(0, y0 + dy_col)
+        y4_c = min(h - 1, y4 + dy_col)
         if not is_near_end and not is_near_start:
-            if not _vertical_overhang_clear(bw, xc, y0, y4, s):
+            if not _vertical_overhang_clear(bw, xc, y0_c, y4_c, s):
                 continue
-            if _has_notehead_attached(bw, xc, y0, y4, s):
+            if _has_notehead_attached(bw, xc, y0_c, y4_c, s):
                 continue
         valid_strokes.append((xl, xr))
 

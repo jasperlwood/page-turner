@@ -139,6 +139,7 @@ class System:
     crop_y0: float
     crop_y1: float
     content_x0: float  # right edge of opening clef/key/time header
+    staff_slope: float = 0.0
     printed_bar_number: Optional[int] = None
     printed_bar_number_bbox: Optional[BBox] = None
     opening_clef: str = "treble"
@@ -179,6 +180,8 @@ class TurnCandidate:
     movement_index: int
     cut_after_bar: int
     mid_line: bool
+    x_left: float = 0.0
+    x_right: float = 0.0
     is_piece_end: bool = False
     is_movement_end: bool = False
     is_original_page_end: bool = False
@@ -207,6 +210,9 @@ class LineSlice:
     staff_space: float
     bar_start: int
     bar_end: int
+    start_barline_x_right: float = 0.0
+    end_barline_x_right: float = 0.0
+    staff_slope: float = 0.0
     is_half_left: bool = False
     is_continuation: bool = False
     needs_bar_number: bool = False

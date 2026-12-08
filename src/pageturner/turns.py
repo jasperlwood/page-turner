@@ -171,6 +171,18 @@ def build_turn_candidates(
         sc, reason, flags = _measure_turn_score(
             m, next_m, sys, is_orig_page_end, is_mvt_end, mid_line, cfg
         )
+        matched_bl = min(
+            sys.barlines,
+            key=lambda b: abs(b.x - m.right_barline_x),
+            default=None,
+        )
+        if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space:
+            bl_xl = float(matched_bl.x_left)
+            bl_xr = float(matched_bl.x_right)
+        else:
+            bl_xl = float(m.right_barline_x)
+            bl_xr = float(m.right_barline_x)
+
         candidates.append(
             TurnCandidate(
                 index=len(candidates),
@@ -178,6 +190,8 @@ def build_turn_candidates(
                 orig_system=sys.orig_system,
                 global_system_index=s_idx,
                 x=m.right_barline_x,
+                x_left=bl_xl,
+                x_right=bl_xr,
                 movement_index=sys.movement_index,
                 cut_after_bar=m.bar_end,
                 mid_line=mid_line,
@@ -217,16 +231,21 @@ def _slice_system_span(
 
         if is_cont:
             x0 = c_start.x
+            start_bl_xr = c_start.x_right if c_start.x_right > 0.0 else c_start.x
             b_start = c_start.cut_after_bar + 1
         else:
             x0 = sys.staff_x0
+            start_bl_xr = sys.staff_x0
             b_start = sys.first_bar
 
         if is_half_l:
             x1 = c_end.x
+            end_bl_xr = c_end.x_right if c_end.x_right > 0.0 else c_end.x
             b_end = c_end.cut_after_bar
         else:
             x1 = sys.staff_x1
+            sys_end_bls = [b.x_right for b in sys.barlines if b.is_system_end]
+            end_bl_xr = max([sys.staff_x1] + sys_end_bls)
             b_end = sys.last_bar
 
         if b_end < b_start:
@@ -249,6 +268,9 @@ def _slice_system_span(
                 staff_space=sys.staff_space,
                 bar_start=b_start,
                 bar_end=b_end,
+                start_barline_x_right=float(start_bl_xr),
+                end_barline_x_right=float(end_bl_xr),
+                staff_slope=float(sys.staff_slope),
                 is_half_left=is_half_l,
                 is_continuation=is_cont,
                 needs_bar_number=needs_bn,
@@ -335,10 +357,7 @@ def plan_pages(
     page_h = float(ref_page.height)
 
     title_h = 0.0
-    has_title = pages[0].is_title_page and pages[0].title_bbox is not None
-    if has_title and pages[0].title_bbox is not None:
-        raw_th = pages[0].title_bbox.height
-        title_h = min(raw_th, cfg.title_block_max_frac * page_h)
+    has_title = False
 
     # DP state for page 1 (start index = 0) vs subsequent pages:
     # We use two-tier or standard DP tracking (best_score[j], prev[j], page_count[j]).

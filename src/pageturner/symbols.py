@@ -36,6 +36,33 @@ def erase_staff_lines(
     return out
 
 
+def _refine_local_line_ys(
+    sub_bw: np.ndarray,
+    nominal_rel_ys: tuple[float, ...],
+    s: float,
+) -> tuple[float, ...]:
+    """Refine nominal 5 staff line y-rows within a horizontal sub-crop."""
+    if sub_bw.shape[0] < 5 or sub_bw.shape[1] < 2:
+        return nominal_rel_ys
+    r = max(2, int(round(0.45 * s)))
+    h_sub, w_sub = sub_bw.shape
+    min_hits = 0.40 * w_sub
+    row_sums = (sub_bw > 0).sum(axis=1)
+    refined: list[float] = []
+    for ly in nominal_rel_ys:
+        nom = int(round(ly))
+        r0 = max(0, nom - r)
+        r1 = min(h_sub - 1, nom + r)
+        if r1 >= r0:
+            window = row_sums[r0 : r1 + 1]
+            best_off = int(np.argmax(window))
+            if window[best_off] >= min_hits:
+                refined.append(float(r0 + best_off))
+                continue
+        refined.append(float(ly))
+    return tuple(refined)
+
+
 def _detect_opening_clef_and_key(
     bw: np.ndarray,
     system: System,
@@ -54,7 +81,10 @@ def _detect_opening_clef_and_key(
     cy_bot = min(h, int(round(y4 + 2.2 * s)))
 
     sub = bw[cy_top:cy_bot, cx_start:cx_end]
-    rel_ys = tuple(ly - cy_top for ly in system.line_ys)
+    x_mid_page = 0.5 * w
+    dx_clef = 0.5 * (cx_start + cx_end) - x_mid_page
+    nom_clef_ys = tuple(ly + system.staff_slope * dx_clef - cy_top for ly in system.line_ys)
+    rel_ys = _refine_local_line_ys(sub, nom_clef_ys, s)
     clean = erase_staff_lines(sub, rel_ys, s)
 
     # Scan columns to find the first glyph (clef)
@@ -116,18 +146,68 @@ def _detect_opening_clef_and_key(
     ks_y0 = max(0, int(round(y0 - 1.45 * s)))
     ks_y1 = min(h, int(round(y4 + 1.05 * s)))
     ks_sub = bw[ks_y0:ks_y1, ks_search_x0:ks_search_x1]
-    ks_clean = erase_staff_lines(ks_sub, tuple(ly - ks_y0 for ly in system.line_ys), s)
+    dx_ks = 0.5 * (ks_search_x0 + ks_search_x1) - x_mid_page
+    nom_ks_ys = tuple(ly + system.staff_slope * dx_ks - ks_y0 for ly in system.line_ys)
+    ks_rel_ys = _refine_local_line_ys(ks_sub, nom_ks_ys, s)
+    ks_clean = erase_staff_lines(ks_sub, ks_rel_ys, s)
 
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(ks_clean, connectivity=8)
-    acc_boxes: list[tuple[int, int, int, int]] = []
+    raw_boxes: list[tuple[int, int, int, int, int]] = []
     for lbl in range(1, num_labels):
         ax, ay, aw, ah, area = [int(v) for v in stats[lbl]]
-        # Accidentals are taller than wide: h in [1.1s, 3.0s], w in [0.25s, 1.1s]
-        if 1.05 * s <= ah <= 3.1 * s and 0.20 * s <= aw <= 1.15 * s and area >= max(4, int(0.12 * aw * ah)):
-            # Must not sit way outside staff vertical bounds
+        if 0.85 * s <= ah <= 3.2 * s and 0.14 * s <= aw <= 1.25 * s and area >= max(4, int(0.12 * aw * ah)):
             abs_ay_mid = ks_y0 + ay + 0.5 * ah
             if (y0 - 0.9 * s) <= abs_ay_mid <= (y4 + 0.7 * s):
-                acc_boxes.append((ax, ay, aw, ah))
+                raw_boxes.append((ax, ay, aw, ah, area))
+
+    # Reject stacked time-signature digits (two boxes sharing roughly the same x column)
+    # and solid wide glyphs (e.g. common-time C).
+    filtered_boxes: list[tuple[int, int, int, int, int]] = []
+    for i, (ax, ay, aw, ah, area) in enumerate(raw_boxes):
+        cx_i = ax + 0.5 * aw
+        cy_i = ay + 0.5 * ah
+        stacked = any(
+            j != i
+            and abs((bx + 0.5 * bw_b) - cx_i) <= 0.45 * s
+            and abs((by + 0.5 * bh_b) - cy_i) >= 1.25 * s
+            for j, (bx, by, bw_b, bh_b, _) in enumerate(raw_boxes)
+        )
+        if stacked:
+            continue
+        if aw >= 0.75 * s and area >= 0.42 * aw * ah and ah <= 2.3 * s:
+            continue
+        filtered_boxes.append((ax, ay, aw, ah, area))
+
+    # Merge split pieces of a single accidental (e.g. a flat's stem erased from its belly loop).
+    # Keep complete accidentals separate from a trailing stem belonging to the next flat.
+    filtered_boxes.sort(key=lambda b: b[0])
+    merged_boxes: list[tuple[int, int, int, int]] = []
+    for ax, ay, aw, ah, _ in filtered_boxes:
+        merged_into_prev = False
+        if merged_boxes:
+            px, py, pw, ph = merged_boxes[-1]
+            prev_is_frag = (pw < 0.42 * s) or (ph < 1.65 * s)
+            inside_prev = ax >= px - 0.05 * s and (ax + aw) <= (px + pw + 0.12 * s)
+            x_gap = ax - (px + pw)
+            y_ov = min(ay + ah, py + ph) - max(ay, py)
+            comb_x1 = max(px + pw, ax + aw)
+            comb_w = comb_x1 - min(px, ax)
+            if (prev_is_frag or inside_prev) and x_gap <= 0.16 * s and y_ov >= 0.45 * s and comb_w <= 1.25 * s:
+                nx0 = min(px, ax)
+                ny0 = min(py, ay)
+                nx1 = comb_x1
+                ny1 = max(py + ph, ay + ah)
+                merged_boxes[-1] = (nx0, ny0, nx1 - nx0, ny1 - ny0)
+                merged_into_prev = True
+        if not merged_into_prev:
+            merged_boxes.append((ax, ay, aw, ah))
+
+    # Require each accidental glyph to span realistic accidental width and height
+    acc_boxes: list[tuple[int, int, int, int]] = [
+        (ax, ay, aw, ah)
+        for (ax, ay, aw, ah) in merged_boxes
+        if aw >= 0.34 * s and ah >= 1.65 * s
+    ]
 
     acc_boxes.sort(key=lambda b: b[0])
     # Keep tight contiguous cluster of accidentals starting near clef
@@ -151,13 +231,14 @@ def _detect_opening_clef_and_key(
         kx0 = float(ks_search_x0 + key_accs[0][0])
         kx1 = float(ks_search_x0 + max(b[0] + b[2] for b in key_accs))
         keysig_bbox: BBox | None = BBox(kx0, y0 - 1.2 * s, kx1, y4 + 0.8 * s)
-        # Estimate sharp (+) vs flat (-) from vertical symmetry of first accidental
-        b0 = key_accs[0]
-        p0 = ks_clean[b0[1] : b0[1] + b0[3], b0[0] : b0[0] + b0[2]]
-        top_half = float((p0[: b0[3] // 2, :] > 0).sum())
-        bot_half = float((p0[b0[3] // 2 :, :] > 0).sum())
-        # Flat has much heavier bottom loop than top stem; sharp is balanced
-        is_flat = bot_half > 1.45 * max(1.0, top_half)
+        # Estimate sharp (+) vs flat (-) from median bottom/top ink ratio across detected accidentals
+        ratios: list[float] = []
+        for bx, by, bw_a, bh_a in key_accs:
+            p0 = ks_clean[by : by + bh_a, bx : bx + bw_a]
+            top_half = float((p0[: bh_a // 2, :] > 0).sum())
+            bot_half = float((p0[bh_a // 2 :, :] > 0).sum())
+            ratios.append(bot_half / max(1.0, top_half))
+        is_flat = float(np.median(ratios)) > 1.35
         key_count = -len(key_accs) if is_flat else len(key_accs)
         content_x0 = kx1 + 0.4 * s
     else:
@@ -174,13 +255,13 @@ def _detect_mid_system_clef_change(
     m_x0: float,
     m_x1: float,
 ) -> str | None:
-    """Detect full-size mid-measure clef changes (ignoring cue-sized clefs)."""
+    """Detect genuine full-size mid-measure clef changes (ignoring cue clefs and chords)."""
     h, w = bw.shape
     s = system.staff_space
     y0, y1, y2, y3, y4 = system.line_ys
-    xa = max(0, int(round(m_x0 + 0.2 * s)))
-    xb = min(w, int(round(m_x1 - 0.2 * s)))
-    if xb - xa < int(round(1.5 * s)):
+    xa = max(0, int(round(m_x0 + 0.25 * s)))
+    xb = min(w, int(round(m_x1 - 0.25 * s)))
+    if xb - xa < int(round(1.6 * s)):
         return None
     ya = max(0, int(round(y0 - 2.0 * s)))
     yb = min(h, int(round(y4 + 2.0 * s)))
@@ -195,26 +276,60 @@ def _detect_mid_system_clef_change(
         abs_top = ya + cy
         abs_bot = ya + cy + ch
         # Full-size treble clef extends way above y0 and below y4 (>= 5.4s tall)
-        if ch >= 5.2 * s and 0.9 * s <= cw <= 2.8 * s and (y0 - abs_top) >= 0.75 * s and (abs_bot - y4) >= 0.65 * s:
+        if (
+            ch >= 5.2 * s
+            and 0.9 * s <= cw <= 2.6 * s
+            and (y0 - abs_top) >= 0.75 * s
+            and (abs_bot - y4) >= 0.65 * s
+        ):
             if cx > best_x:
                 best_x = float(cx)
                 detected_clef = "treble"
-        # Full-size alto clef: thick double vertical bar spanning exactly [y0..y4] (~3.7..4.4s tall)
-        elif 3.6 * s <= ch <= 4.4 * s and 1.1 * s <= cw <= 2.6 * s and abs(abs_top - y0) <= 0.45 * s and abs(abs_bot - y4) <= 0.45 * s:
-            # Distinguish alto clef from a dense chord or double-stop by checking left-side dense vertical bar
+        # Full-size alto clef: double left vertical bar spanning [y0..y4], symmetric C-curves at y2
+        elif (
+            3.65 * s <= ch <= 4.35 * s
+            and 1.15 * s <= cw <= 2.4 * s
+            and abs(abs_top - y0) <= 0.35 * s
+            and abs(abs_bot - y4) <= 0.35 * s
+        ):
             patch = clean[cy : cy + ch, cx : cx + cw]
-            left_bar = float((patch[:, : max(2, int(round(0.4 * s)))] > 0).mean())
-            right_mid = float((patch[int(0.25 * ch) : int(0.75 * ch), int(0.4 * cw) :] > 0).mean())
-            if left_bar >= 0.38 and right_mid >= 0.15 and cx > best_x:
+            # Check vertical symmetry around y2 (alto clef is vertically symmetric!)
+            half_h = ch // 2
+            top_p = (patch[:half_h, :] > 0).astype(np.float32)
+            bot_p = np.flipud((patch[ch - half_h :, :] > 0).astype(np.float32))
+            denom = float(np.sqrt(top_p.sum() * bot_p.sum()))
+            sym = float((top_p * bot_p).sum()) / denom if denom > 0 else 0.0
+            # Left thick double-bar must have high vertical span in >= 2 columns
+            col_fill = (patch > 0).mean(axis=0)
+            tall_left_cols = int((col_fill[: max(2, int(round(0.55 * cw)))] >= 0.78).sum())
+            if sym >= 0.52 and tall_left_cols >= 2 and cx > best_x:
                 best_x = float(cx)
                 detected_clef = "alto"
-        # Full-size bass clef: spans ~2.8..3.6s from y0 down to y3/y4 with solid head at y1
-        elif 2.7 * s <= ch <= 3.7 * s and 1.1 * s <= cw <= 2.5 * s and abs(abs_top - y0) <= 0.45 * s and abs_bot <= y4 + 0.2 * s:
+        # Full-size bass clef: curved head at y0..y3.2 PLUS two distinct isolated dots in spaces 1 & 2
+        elif (
+            2.7 * s <= ch <= 3.6 * s
+            and 1.15 * s <= cw <= 2.4 * s
+            and abs(abs_top - y0) <= 0.35 * s
+            and abs_bot <= y4 + 0.15 * s
+        ):
             patch = clean[cy : cy + ch, cx : cx + cw]
             head_dens = float((patch[: int(0.55 * ch), : int(0.65 * cw)] > 0).mean())
-            if head_dens >= 0.25 and cx > best_x:
-                best_x = float(cx)
-                detected_clef = "bass"
+            # Require two isolated dots to the right of the glyph in spaces 1 & 2, empty below
+            dx0 = min(clean.shape[1], cx + cw + 1)
+            dx1 = min(clean.shape[1], cx + cw + max(3, int(round(0.85 * s))))
+            if head_dens >= 0.28 and dx1 > dx0:
+                sp1_y0 = max(0, int(round(y0 - ya + 0.2 * s)))
+                sp1_y1 = min(clean.shape[0], int(round(y0 - ya + 0.85 * s)))
+                sp2_y0 = max(0, int(round(y0 - ya + 1.15 * s)))
+                sp2_y1 = min(clean.shape[0], int(round(y0 - ya + 1.85 * s)))
+                sp34_y0 = max(0, int(round(y0 - ya + 2.2 * s)))
+                sp34_y1 = min(clean.shape[0], int(round(y4 - ya)))
+                d1 = int((clean[sp1_y0:sp1_y1, dx0:dx1] > 0).sum())
+                d2 = int((clean[sp2_y0:sp2_y1, dx0:dx1] > 0).sum())
+                d34 = int((clean[sp34_y0:sp34_y1, dx0:dx1] > 0).sum())
+                if d1 >= 2 and d2 >= 2 and d34 <= 2 and cx > best_x:
+                    best_x = float(cx)
+                    detected_clef = "bass"
     return detected_clef
 
 
@@ -557,9 +672,11 @@ def analyze_systems_symbols(
             info = _analyze_measure_contents(
                 page.gray, bw, sys, left_x, right_x, cfg
             )
-            mid_clef = _detect_mid_system_clef_change(bw, sys, left_x, right_x)
-            if mid_clef is not None:
-                cur_clef = mid_clef
+            # Never treat cue-clef inside a rest/cue measure as an instrument clef change
+            if not (info["is_cue_rest"] or info["has_whole_rest"] or info["has_multibar_rest"]):
+                mid_clef = _detect_mid_system_clef_change(bw, sys, left_x, right_x)
+                if mid_clef is not None:
+                    cur_clef = mid_clef
 
             if bar.kind == "repeat_start":
                 inside_repeat = True
@@ -614,5 +731,18 @@ def analyze_systems_symbols(
         sys.barlines = [
             b for b in sys.barlines if b.is_system_start or round(b.x, 2) in kept_xs
         ]
+
+    # Cross-system persistence filter: if a mid-system clef change to C != opening_clef
+    # does not persist to the next system's opening clef, revert transient false positives.
+    for i, sys in enumerate(systems):
+        if not sys.measures:
+            continue
+        if sys.measures[-1].clef_after != sys.opening_clef:
+            next_op = systems[i + 1].opening_clef if i + 1 < len(systems) else sys.opening_clef
+            if next_op == sys.opening_clef:
+                for m in sys.measures:
+                    m.clef_after = sys.opening_clef
+                for b in sys.barlines:
+                    b.clef_in_force = sys.opening_clef
 
     return header_library

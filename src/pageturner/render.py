@@ -21,7 +21,7 @@ def resolve_input_pdf(
 
     If `input_path` is omitted, searches `private_dir`, then the environment
     variable `PAGE_TURNER_PRIVATE_DIR`, then `cfg.default_private_dir`.
-    When multiple PDFs exist, prefers the Brahms 20-page part ("0197_1 Violine").
+    Fails loudly if zero or multiple PDFs are present.
     """
     if input_path is not None:
         p = Path(input_path)
@@ -46,21 +46,11 @@ def resolve_input_pdf(
     if len(pdfs) == 1:
         return pdfs[0]
 
-    # Prefer the Brahms 20-page violin part when multiple PDFs are present.
-    for candidate in pdfs:
-        try:
-            with pymupdf.open(str(candidate)) as doc:
-                title = (doc.metadata or {}).get("title", "")
-                if len(doc) == 20 and ("0197_1" in title or "violine" in title.lower()):
-                    return candidate
-        except Exception:
-            continue
-
-    for candidate in pdfs:
-        if "brahms" in candidate.name.lower() or "upload2" in candidate.name.lower():
-            return candidate
-
-    return pdfs[0]
+    names = ", ".join(p.name for p in pdfs)
+    raise ValueError(
+        f"Multiple PDF files found in {search_dir}: {names}. "
+        "Pass the exact INPUT.pdf path explicitly."
+    )
 
 
 def _detect_page_native_dpi(page: pymupdf.Page, cfg: Config) -> int:

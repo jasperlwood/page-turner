@@ -22,6 +22,10 @@ from pageturner.models import (
 )
 
 
+class MissingClefKeyHeaderError(RuntimeError):
+    """Raised when no engraved clef/key header exists within 1 full line back from a cut."""
+
+
 def _clean_stray_neighbor_ink(
     crop: np.ndarray,
     rel_y0: float,
@@ -102,18 +106,74 @@ def _detect_cut_crossings(
     return flagged
 
 
-def _lookup_header(
+def find_recent_clef_key_header(
     ln: LineSlice,
-    header_library: dict[tuple[str, int], ClefKeyState],
-) -> ClefKeyState | None:
-    """Find best matching engraved (clef, key) header from the original score."""
-    key = (ln.continuation_clef, ln.continuation_key)
-    if key in header_library:
-        return header_library[key]
-    for (c, _), st in header_library.items():
-        if c == ln.continuation_clef:
-            return st
-    return next(iter(header_library.values()), None)
+    systems: list[System],
+    page_map: dict[int, PageImage],
+) -> System:
+    """Scan back from the cut at most one full line for an engraved clef+key header.
+
+    Searches the cut's own system start (0 lines back) and the immediately
+    preceding full system (1 line back) within the same movement. Fails loudly
+    with MissingClefKeyHeaderError if no valid engraved header is found.
+    """
+    target_key = (ln.continuation_clef, ln.continuation_key)
+    for idx in (ln.global_system_index, ln.global_system_index - 1):
+        if idx < 0 or idx >= len(systems):
+            continue
+        cand = systems[idx]
+        if cand.movement_index != ln.movement_index:
+            continue
+        if (cand.opening_clef, cand.opening_key) != target_key:
+            continue
+        hb = cand.header_bbox
+        if hb is None or hb.x1 <= cand.staff_x0:
+            continue
+        src_page = page_map.get(cand.orig_page)
+        if src_page is None:
+            continue
+        s = max(4.0, cand.staff_space)
+        hx0 = max(0, int(round(cand.staff_x0)))
+        hx1 = min(src_page.width, int(round(hb.x1)))
+        hy0 = max(0, int(round(cand.line_ys[0] - 2.0 * s)))
+        hy1 = min(src_page.height, int(round(cand.line_ys[4] + 2.0 * s)))
+        if hx1 <= hx0 + 2 or hy1 <= hy0 + 4:
+            continue
+        patch = src_page.gray[hy0:hy1, hx0:hx1]
+        min_ink = max(6, int(round(0.15 * s * s)))
+        if int((patch < 200).sum()) >= min_ink:
+            return cand
+
+    raise MissingClefKeyHeaderError(
+        f"Could not find engraved clef/key header ({ln.continuation_clef}, "
+        f"key={ln.continuation_key}) within 1 full line back from cut on "
+        f"orig page {ln.orig_page} system {ln.orig_system} (bar {ln.bar_start})."
+    )
+
+
+def _locate_local_staff_ys(
+    strip: np.ndarray,
+    nominal_ys: tuple[float, ...],
+    s: float,
+) -> tuple[float, ...]:
+    """Refine the 5 staff line rows inside a narrow horizontal strip."""
+    if strip.shape[1] < 2 or strip.shape[0] < 5:
+        return nominal_ys
+    r_search = max(2, int(round(0.35 * s)))
+    dark = (strip < 200).astype(np.float32)
+    refined: list[float] = []
+    for ly in nominal_ys:
+        nom = int(round(ly))
+        r0 = max(0, nom - r_search)
+        r1 = min(strip.shape[0] - 1, nom + r_search)
+        if r1 >= r0:
+            scores = dark[r0 : r1 + 1, :].mean(axis=1)
+            best_i = int(np.argmax(scores))
+            if scores[best_i] >= 0.40:
+                refined.append(float(r0 + best_i))
+                continue
+        refined.append(float(ly))
+    return tuple(refined)
 
 
 def _draw_continuous_staff_bridge(
@@ -146,8 +206,8 @@ def _draw_continuous_staff_bridge(
 
 def _compose_line_crop(
     ln: LineSlice,
+    systems: list[System],
     page_map: dict[int, PageImage],
-    header_library: dict[tuple[str, int], ClefKeyState],
     cfg: Config,
 ) -> tuple[np.ndarray, float, float, float]:
     """Extract and optionally prepend continuation header for one LineSlice.
@@ -160,42 +220,65 @@ def _compose_line_crop(
     ya = max(0, int(round(ln.crop_y0)))
     yb = min(src_page.height, int(round(ln.crop_y1)))
     if not ln.is_continuation:
-        # Include enough left margin for printed bar numbers, and for instrument labels on bar 1
-        pad_left_s = 7.2 if (ln.bar_start == 1 and not ln.is_continuation) else 1.8
-        pad_left = max(4, int(round(pad_left_s * s)))
-        xa = max(0, int(round(ln.x_start - pad_left)))
-        xb = min(src_page.width, int(round(ln.x_end + max(3, int(round(0.35 * s))))))
+        # Keep tight left pad (for system-start barline and bar number above y0),
+        # dropping any left-margin instrument label such as "Violine".
+        pad_left = max(3, int(round(1.1 * s)))
+        xa = max(0, int(round(ln.staff_x0 - pad_left)))
+        if ln.is_half_left:
+            right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
+            xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
+        else:
+            right_edge = max(ln.x_end, ln.end_barline_x_right)
+            xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
         crop = src_page.gray[ya:yb, xa:xb].copy()
         rel_y0 = ln.line_ys[0] - ya
         rel_y4 = ln.line_ys[4] - ya
         crop = _clean_stray_neighbor_ink(crop, rel_y0, rel_y4, s)
         staff_x0_in_crop = ln.staff_x0 - xa
+        # Mask any stray part-name ink strictly left of the opening barline
+        mask_x = max(0, int(round(staff_x0_in_crop - 0.35 * s)))
+        mask_y = max(0, int(round(rel_y0 - 0.55 * s)))
+        if mask_x > 0 and mask_y < crop.shape[0]:
+            crop[mask_y:, :mask_x] = 255
         return (crop, float(staff_x0_in_crop), float(rel_y0), float(rel_y4))
 
-    # Mid-line continuation: crop music starting just before the first barline content
-    # (right of the cut barline), and prepend original engraved clef + key signature.
-    music_xa = max(0, int(round(ln.x_start + max(1, int(round(0.15 * s))))))
-    music_xb = min(src_page.width, int(round(ln.x_end + max(3, int(round(0.35 * s))))))
+    # Mid-line continuation: crop music strictly right of the cut barline
+    # and prepend an engraved clef + key signature found <= 1 full line back.
+    cut_xr = ln.start_barline_x_right if ln.start_barline_x_right > 0.0 else (ln.x_start + max(1.0, 0.15 * s))
+    music_xa = max(0, int(np.ceil(cut_xr)) + 1)
+    if ln.is_half_left:
+        right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
+        music_xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
+    else:
+        right_edge = max(ln.x_end, ln.end_barline_x_right)
+        music_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
     rel_y4 = ln.line_ys[4] - ya
     music_crop = _clean_stray_neighbor_ink(music_crop, rel_y0, rel_y4, s)
 
-    hdr_state = _lookup_header(ln, header_library)
-    if hdr_state is None or hdr_state.header_bbox is None:
-        return (music_crop, 0.0, float(rel_y0), float(rel_y4))
+    hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
+    hdr_page = page_map[hdr_sys.orig_page]
+    hb = hdr_sys.header_bbox
+    assert hb is not None
 
-    hdr_page = page_map[hdr_state.source_page]
-    hb = hdr_state.header_bbox
-    pad_left = max(4, int(round(1.4 * s)))
-    hxa = max(0, int(round(hb.x0 - pad_left)))
-    hxb = min(hdr_page.width, int(round(hb.x1)))
-    hdr_y0_ref = hdr_state.staff_line_ys[0]
-    # Vertical shift so hdr_state's line_ys[0] aligns exactly to music_crop's rel_y0
-    hya = int(round(hdr_y0_ref - rel_y0))
+    # Locate exact staff-line rows at the cut seam so even tilted systems splice seamlessly
+    nom_rel_lines = tuple(ly - ya for ly in ln.line_ys)
+    seam_strip_w = min(28, music_crop.shape[1])
+    seam_lines = _locate_local_staff_ys(music_crop[:, :seam_strip_w], nom_rel_lines, s)
+
+    pad_left = max(3, int(round(1.1 * s)))
+    hxa = max(0, int(round(hdr_sys.staff_x0 - pad_left)))
+    hxb = min(hdr_page.width, int(np.ceil(hb.x1)) + 1)
+
+    hdr_end_strip_x0 = max(hxa, hxb - min(20, max(2, hxb - hxa)))
+    hdr_end_ys = _locate_local_staff_ys(
+        hdr_page.gray[:, hdr_end_strip_x0:hxb], hdr_sys.line_ys, s
+    )
+    hya = int(round(hdr_end_ys[0] - seam_lines[0]))
     hyb = hya + music_crop.shape[0]
 
-    hdr_patch = np.full((music_crop.shape[0], hxb - hxa), 255, dtype=np.uint8)
+    hdr_patch = np.full((music_crop.shape[0], max(1, hxb - hxa)), 255, dtype=np.uint8)
     src_y0 = max(0, hya)
     src_y1 = min(hdr_page.height, hyb)
     dst_y0 = src_y0 - hya
@@ -203,9 +286,9 @@ def _compose_line_crop(
     if src_y1 > src_y0 and hxb > hxa:
         hdr_patch[dst_y0:dst_y1, :] = hdr_page.gray[src_y0:src_y1, hxa:hxb]
 
-    # Erase any printed bar number inside hdr_patch above y0 (we render the true continuation bar number later)
-    hdr_patch[: max(0, int(round(rel_y0 - 1.3 * s))), :] = 255
-    hdr_patch = _clean_stray_neighbor_ink(hdr_patch, rel_y0, rel_y4, s)
+    # Erase any printed bar number / movement label above y0 inside hdr_patch
+    hdr_patch[: max(0, int(round(seam_lines[0] - 1.2 * s))), :] = 255
+    hdr_patch = _clean_stray_neighbor_ink(hdr_patch, seam_lines[0], seam_lines[4], s)
 
     bridge_w = max(4, int(round(cfg.continuation_gap_after_key_s * s)))
     total_w = hdr_patch.shape[1] + bridge_w + music_crop.shape[1]
@@ -213,17 +296,16 @@ def _compose_line_crop(
     combined[:, : hdr_patch.shape[1]] = hdr_patch
     combined[:, hdr_patch.shape[1] + bridge_w :] = music_crop
 
-    rel_lines = tuple(ly - ya for ly in ln.line_ys)
     _draw_continuous_staff_bridge(
         combined,
         hdr_patch.shape[1] - 1,
         hdr_patch.shape[1] + bridge_w + 1,
-        rel_lines,
+        seam_lines,
         s,
         music_crop,
     )
-    staff_x0_in_crop = hb.x0 - hxa
-    return (combined, float(staff_x0_in_crop), float(rel_y0), float(rel_y4))
+    staff_x0_in_crop = hdr_sys.staff_x0 - hxa
+    return (combined, float(staff_x0_in_crop), float(seam_lines[0]), float(seam_lines[4]))
 
 
 def _trim_vertical_whitespace(
@@ -298,34 +380,12 @@ def compose_output_pdf(
         scale = plan.scale
         cur_y_px = cfg.top_margin_frac * ref_page.height
 
-        # Optional title block on output page 1
-        if plan.include_title and pages[0].is_title_page and pages[0].title_bbox is not None:
-            tb = pages[0].title_bbox
-            title_crop = pages[0].gray[
-                int(round(tb.y0)) : int(round(tb.y1)),
-                int(round(tb.x0)) : int(round(tb.x1)),
-            ]
-            max_th = cfg.title_block_max_frac * ref_page.height
-            t_scale = min(1.0, max_th / max(1.0, float(title_crop.shape[0])))
-            disp_w_px = title_crop.shape[1] * t_scale
-            disp_h_px = title_crop.shape[0] * t_scale
-            x_center_px = 0.5 * (ref_page.width - disp_w_px)
-            rect = pymupdf.Rect(
-                x_center_px / px_per_pt_x,
-                cur_y_px / px_per_pt_y,
-                (x_center_px + disp_w_px) / px_per_pt_x,
-                (cur_y_px + disp_h_px) / px_per_pt_y,
-            )
-            out_page.insert_image(rect, stream=_gray_to_png_bytes(title_crop), keep_proportion=True)
-            s_ref = plan.lines[0].staff_space if plan.lines else 14.0
-            cur_y_px += disp_h_px + cfg.title_to_music_gap_s * s_ref
-
-        # Prepare all cropped lines for this page
+        # Prepare all cropped lines for this page (cover/title pages are omitted)
         prepared: list[tuple[LineSlice, np.ndarray, float, float, float]] = []
         for idx_l, ln in enumerate(plan.lines):
             flagged_crossings.extend(_detect_cut_crossings(page_map[ln.orig_page], ln, plan.output_page))
             crop, sx0_in_crop, rel_y0, rel_y4 = _compose_line_crop(
-                ln, page_map, header_library, cfg
+                ln, systems, page_map, cfg
             )
             keep_top = (idx_l == 0) or (ln.bar_start == 1 and not ln.is_continuation)
             crop, rel_y0, rel_y4 = _trim_vertical_whitespace(

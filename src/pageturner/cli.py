@@ -13,7 +13,7 @@ from pageturner.barlines import (
 )
 from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.config import Config
-from pageturner.layout import compose_output_pdf
+from pageturner.layout import MissingClefKeyHeaderError, compose_output_pdf
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
@@ -154,6 +154,9 @@ def main(argv: list[str] | None = None) -> int:
     except BarCountMismatchError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    except MissingClefKeyHeaderError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
