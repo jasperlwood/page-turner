@@ -110,13 +110,20 @@ def test_cover_page_and_chrome_dropped(tmp_path: Path) -> None:
     assert rep["bar_count_checks"][0]["original_bars"] == expected["total_bars"]
     assert rep["bar_count_checks"][0]["matched"] is True
 
-    # Inspect rendered output page 1 to verify no header, footer, or left-margin 'Violine' ink
+    # Inspect rendered output page 1: no original header, footer, or left-margin 'Violine',
+    # while light-grey scale footer "p. 1 · XX%" appears cleanly below music.
     with pymupdf.open(rep["output_pdf"]) as out_doc:
-        pix = out_doc[0].get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+        page0 = out_doc[0]
+        p1_text = page0.get_text("text")
+        pix = page0.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
         gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
     h, w = gray.shape
+    assert "Edition 123" not in p1_text
+    assert "Violine" not in p1_text
+    assert "p. 1 \u00b7 " in p1_text
     assert int((gray[: int(0.045 * h), :] < 200).sum()) == 0
-    assert int((gray[int(0.96 * h) :, :] < 200).sum()) == 0
+    # Original dark ink (< 90) must not appear in bottom footer band (only light-grey scale footer is present)
+    assert int((gray[int(0.96 * h) :, :] < 90).sum()) == 0
     # Left margin before staff start on a normal 150-dpi page (~46 pt -> ~95 px)
     assert int((gray[int(0.08 * h) :, : int(0.05 * w)] < 200).sum()) == 0
 
@@ -211,3 +218,29 @@ def test_violin_part_reports_treble_only(tmp_path: Path) -> None:
     engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
     rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_treble", dpi="auto")
     assert all(t["clef_in_force"] == "treble" for t in rep["turns"])
+
+
+def test_output_pages_have_non_overlapping_scale_footer(tmp_path: Path) -> None:
+    """Round 2 Fix 3: Every output page has a light-grey footer 'p. N · XX%' below all music."""
+    pdf_path = tmp_path / "part1_footer.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_footer", dpi="auto")
+
+    md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
+    assert "Per-page scales:" in md_text
+
+    with pymupdf.open(rep["output_pdf"]) as out_doc:
+        assert len(out_doc) == len(rep["pages"])
+        for p_info, page in zip(rep["pages"], out_doc):
+            expected_footer = f"p. {p_info['output_page']} \u00b7 {int(round(p_info['scale_pct']))}%"
+            assert f"p.{p_info['output_page']} {int(round(p_info['scale_pct']))}%" in md_text
+            rects = page.search_for(expected_footer)
+            assert rects, f"Missing footer {expected_footer!r} on page {p_info['output_page']}"
+            img_rects = [
+                r
+                for info in page.get_images(full=True)
+                for r in page.get_image_rects(info[0])
+            ]
+            assert img_rects
+            max_music_y1 = max(r.y1 for r in img_rects)
+            assert rects[0].y0 > max_music_y1

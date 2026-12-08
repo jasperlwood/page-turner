@@ -248,3 +248,92 @@ def test_find_recent_clef_key_header_within_one_line_or_fails_loudly() -> None:
     s0.movement_index = 2
     with pytest.raises(MissingClefKeyHeaderError):
         find_recent_clef_key_header(ln_1_back, [s0, s1, s2], page_map)
+
+
+def test_deleted_line_fails_run_and_writes_no_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 Fix 2: Deleting a line fails continuity check with missing bars and writes no PDF."""
+    import pageturner.cli as cli_mod
+
+    pdf_path = tmp_path / "study1.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+
+    real_plan_pages = cli_mod.plan_pages
+    deleted_range: list[tuple[int, int]] = []
+
+    def _tampered_plan_pages(pages, systems, movements, cfg=Config()):
+        plans = real_plan_pages(pages, systems, movements, cfg=cfg)
+        removed = plans[0].lines.pop(1)
+        deleted_range.append((removed.bar_start, removed.bar_end))
+        return plans
+
+    monkeypatch.setattr(cli_mod, "plan_pages", _tampered_plan_pages)
+    out_dir = tmp_path / "out_deleted"
+    with pytest.raises(BarCountMismatchError) as exc_info:
+        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+
+    assert len(deleted_range) == 1
+    bs, be = deleted_range[0]
+    msg = str(exc_info.value)
+    assert str(bs) in msg
+    assert str(be) in msg
+    assert list(out_dir.glob("*.pdf")) == []
+
+
+def test_duplicate_line_and_mutated_multibar_rest_fail_continuity() -> None:
+    """Round 2 Fix 2: Duplicate lines and mutated multi-bar rest spans fail verify_bar_counts."""
+    sys1 = _make_dummy_system(mvt=1, bars=8)
+    sys1.measures[1].has_multibar_rest = True
+    sys1.measures[1].multibar_count = 3
+    sys1.measures[1].detected_multibar_count = 3
+    sys1.measures[1].bar_span = 3
+    # Adjust bar numbering for 3-bar rest at m[1]
+    b_cur = 1
+    for m in sys1.measures:
+        m.bar_start = b_cur
+        m.bar_end = b_cur + m.bar_span - 1
+        b_cur = m.bar_end + 1
+    sys1.last_bar = b_cur - 1
+    mvt1 = Movement(
+        index=1, label="I", name="Movement I",
+        start_page=2, start_system=1, end_page=2, end_system=1, bar_count=sys1.last_bar,
+    )
+
+    # 1. Duplicate slice covering bars 1..5 twice -> raises BarCountMismatchError naming duplicate
+    dup_line = LineSlice(
+        orig_page=2, orig_system=1, global_system_index=0, movement_index=1,
+        x_start=100.0, x_end=300.0, staff_x0=100.0, staff_x1=500.0,
+        crop_y0=80.0, crop_y1=210.0, line_ys=sys1.line_ys, staff_space=14.0,
+        bar_start=1, bar_end=5, is_half_left=True,
+    )
+    rest_line = LineSlice(
+        orig_page=2, orig_system=1, global_system_index=0, movement_index=1,
+        x_start=300.0, x_end=500.0, staff_x0=100.0, staff_x1=500.0,
+        crop_y0=80.0, crop_y1=210.0, line_ys=sys1.line_ys, staff_space=14.0,
+        bar_start=6, bar_end=sys1.last_bar, is_continuation=True,
+    )
+    dup_plan = [PagePlan(output_page=1, include_title=False, scale=1.0, system_gap_px=28.0, lines=[dup_line, dup_line, rest_line])]
+    with pytest.raises(BarCountMismatchError) as exc_dup:
+        verify_bar_counts([sys1], dup_plan, [mvt1])
+    assert "duplicate" in str(exc_dup.value).lower()
+    assert "1-5" in str(exc_dup.value)
+
+    # 2. Mutate 3-bar rest into 8-bar rest while leaving detected_multibar_count=3 -> fails loudly
+    sys1.measures[1].bar_end = sys1.measures[1].bar_start + 7
+    full_plan = [
+        PagePlan(
+            output_page=1, include_title=False, scale=1.0, system_gap_px=28.0,
+            lines=[
+                LineSlice(
+                    orig_page=2, orig_system=1, global_system_index=0, movement_index=1,
+                    x_start=100.0, x_end=500.0, staff_x0=100.0, staff_x1=500.0,
+                    crop_y0=80.0, crop_y1=210.0, line_ys=sys1.line_ys, staff_space=14.0,
+                    bar_start=1, bar_end=sys1.last_bar,
+                )
+            ],
+        )
+    ]
+    with pytest.raises(BarCountMismatchError) as exc_mbr:
+        verify_bar_counts([sys1], full_plan, [mvt1])
+    assert "3-bar rest" in str(exc_mbr.value)

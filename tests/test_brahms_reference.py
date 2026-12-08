@@ -85,17 +85,27 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
             matched_cut_bar += 1
         if got_t["mid_line"] == exp_t["mid_line"]:
             matched_mid_line += 1
-    assert matched_page_sys >= 12
-    assert matched_cut_bar >= 8
-    assert matched_mid_line >= 10
+    assert matched_page_sys >= 14
+    assert matched_cut_bar >= 11
+    assert matched_mid_line >= 13
 
     # AT 8: staff_x0 alignment within 0.01 inch (~0.72 px at 72 dpi)
     assert rep1["max_staff_x0_deviation_px"] <= rep1["alignment_tolerance_px"]
 
-    # AT 9: staff size >= 90% on every output page
+    # AT 9 & Round 2 Fix 3: staff size >= 90% and non-overlapping scale footer on every page
     assert rep1["min_observed_scale"] >= 0.90
-    for page_info in rep1["pages"]:
-        assert page_info["scale"] >= 0.90
+    with pymupdf.open(str(out_pdf)) as doc:
+        for page_info, page in zip(rep1["pages"], doc):
+            assert page_info["scale"] >= 0.90
+            footer_str = f"p. {page_info['output_page']} \u00b7 {int(round(page_info['scale_pct']))}%"
+            f_rects = page.search_for(footer_str)
+            assert f_rects, f"Missing scale footer {footer_str!r}"
+            img_rects = [
+                r
+                for info in page.get_images(full=True)
+                for r in page.get_image_rects(info[0])
+            ]
+            assert f_rects[0].y0 > max(r.y1 for r in img_rects)
 
     # AT 7 & 13: added line-start bar numbers and required report fields present
     assert rep1["added_bar_numbers_count"] > 0
