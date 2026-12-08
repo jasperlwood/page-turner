@@ -13,6 +13,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
+import numpy as np
 import pymupdf
 
 
@@ -338,6 +340,9 @@ def engrave_mscx_to_pdf(
     out_pdf_path: Path,
     target_dpi: int | None = None,
     add_fake_pencil: bool = False,
+    add_cover_page: bool = False,
+    add_page_chrome: bool = False,
+    skew_deg: float = 0.0,
 ) -> Path:
     """Engrave an `.mscx` file into a PDF at `out_pdf_path`.
 
@@ -347,7 +352,14 @@ def engrave_mscx_to_pdf(
     """
     out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
     mscore = find_musescore_cli()
-    if mscore is not None and not add_fake_pencil and target_dpi is None:
+    if (
+        mscore is not None
+        and not add_fake_pencil
+        and not add_cover_page
+        and not add_page_chrome
+        and skew_deg == 0.0
+        and target_dpi is None
+    ):
         res = subprocess.run(
             [mscore, "-o", str(out_pdf_path), str(mscx_path)],
             capture_output=True,
@@ -391,9 +403,49 @@ def engrave_mscx_to_pdf(
     staff_x0 = 46.0
     staff_x1 = page_w - 46.0
 
+    if add_cover_page:
+        cover = vec_doc.new_page(width=page_w, height=page_h)
+        cover.insert_text(
+            pymupdf.Point(0.5 * page_w - 75, 0.35 * page_h),
+            "Violine",
+            fontname="tibo",
+            fontsize=22.0,
+            color=(0, 0, 0),
+        )
+        cover.insert_text(
+            pymupdf.Point(0.5 * page_w - 130, 0.43 * page_h),
+            title,
+            fontname="tiro",
+            fontsize=18.0,
+            color=(0, 0, 0),
+        )
+        cover.insert_text(
+            pymupdf.Point(0.5 * page_w - 80, 0.50 * page_h),
+            "Synthetic Composer",
+            fontname="tiit",
+            fontsize=14.0,
+            color=(0, 0, 0),
+        )
+
     for p_idx, sys_list in enumerate(pages_sys):
         page = vec_doc.new_page(width=page_w, height=page_h)
         y_cursor = 72.0
+        if add_page_chrome:
+            page_num_label = p_idx + (2 if add_cover_page else 1)
+            page.insert_text(
+                pymupdf.Point(0.5 * page_w - 30, 22.0),
+                f"Violine   {page_num_label}",
+                fontname="tiro",
+                fontsize=10.0,
+                color=(0, 0, 0),
+            )
+            page.insert_text(
+                pymupdf.Point(0.5 * page_w - 35, page_h - 18.0),
+                "Edition 123",
+                fontname="tiro",
+                fontsize=9.5,
+                color=(0, 0, 0),
+            )
         if p_idx == 0:
             page.insert_text(
                 pymupdf.Point(0.5 * page_w - 110, 44.0),
@@ -432,6 +484,15 @@ def engrave_mscx_to_pdf(
 
             # Opening barline at staff_x0
             _draw_barline(page, staff_x0, y0, s, "single")
+
+            if add_page_chrome and p_idx == 0 and sys_i == 0:
+                page.insert_text(
+                    pymupdf.Point(8.0, y0 + 2.5 * s),
+                    "Violine",
+                    fontname="tiro",
+                    fontsize=9.5,
+                    color=(0, 0, 0),
+                )
 
             # Printed bar number at system start (if mvt_bar > 1)
             if mvt_bar > 1:
@@ -492,8 +553,25 @@ def engrave_mscx_to_pdf(
     ras_doc = pymupdf.open()
     for page in vec_doc:
         pix = page.get_pixmap(dpi=target_dpi, colorspace=pymupdf.csGRAY)
+        if skew_deg != 0.0:
+            gray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width).copy()
+            mat = cv2.getRotationMatrix2D((pix.width * 0.5, pix.height * 0.5), skew_deg, 1.0)
+            rot = cv2.warpAffine(
+                gray,
+                mat,
+                (pix.width, pix.height),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=255,
+            )
+            ok, buf = cv2.imencode(".png", rot)
+            if not ok:
+                raise RuntimeError("Failed to encode skewed page PNG")
+            stream = buf.tobytes()
+        else:
+            stream = pix.tobytes("png")
         out_p = ras_doc.new_page(width=page.rect.width, height=page.rect.height)
-        out_p.insert_image(out_p.rect, stream=pix.tobytes("png"))
+        out_p.insert_image(out_p.rect, stream=stream)
     vec_doc.close()
     ras_doc.save(str(out_pdf_path))
     ras_doc.close()

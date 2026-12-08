@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.cli import run_pipeline
 from pageturner.config import Config
-from pageturner.models import LineSlice, Measure, Movement, PagePlan, System, BBox
+from pageturner.layout import MissingClefKeyHeaderError, find_recent_clef_key_header
+from pageturner.models import BBox, LineSlice, Measure, Movement, PageImage, PagePlan, System
+from pageturner.render import resolve_input_pdf
 from pageturner.turns import compute_page_fit
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
@@ -142,3 +145,106 @@ def test_deterministic_reports(tmp_path: Path) -> None:
     assert Path(r1["report_md"]).read_text(encoding="utf-8") == Path(
         r2["report_md"]
     ).read_text(encoding="utf-8")
+
+
+def test_resolve_input_pdf_rejects_ambiguous_directory(tmp_path: Path) -> None:
+    """Fix 6: Do not guess filenames like brahms/upload2 when multiple PDFs exist."""
+    (tmp_path / "brahms.pdf").write_bytes(b"%PDF-1.4")
+    (tmp_path / "upload2.pdf").write_bytes(b"%PDF-1.4")
+    with pytest.raises(ValueError) as exc_info:
+        resolve_input_pdf(private_dir=tmp_path)
+    msg = str(exc_info.value)
+    assert "brahms.pdf" in msg
+    assert "upload2.pdf" in msg
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    only_pdf = single_dir / "part.pdf"
+    only_pdf.write_bytes(b"%PDF-1.4")
+    assert resolve_input_pdf(private_dir=single_dir) == only_pdf
+
+
+def test_find_recent_clef_key_header_within_one_line_or_fails_loudly() -> None:
+    """Fix 4: Scan back <= 1 full line for engraved clef+key header, else fail loudly."""
+    gray = np.full((500, 700), 255, dtype=np.uint8)
+    # Paint dark ink inside header region [100..170, 100..190]
+    gray[105:185, 110:160] = 0
+    page_map = {
+        2: PageImage(
+            page_number=2,
+            gray=gray,
+            width=700,
+            height=500,
+            dpi_x=72.0,
+            dpi_y=72.0,
+            page_width_pt=700.0,
+            page_height_pt=500.0,
+        )
+    }
+
+    s0 = _make_dummy_system(mvt=1, bars=4)
+    s0.global_index = 0
+    s0.opening_clef = "treble"
+    s0.opening_key = -2
+    s0.header_bbox = BBox(100.0, 100.0, 170.0, 190.0)
+
+    s1 = _make_dummy_system(mvt=1, bars=4)
+    s1.global_index = 1
+    s1.opening_clef = "treble"
+    s1.opening_key = 0
+    s1.header_bbox = None
+
+    s2 = _make_dummy_system(mvt=1, bars=4)
+    s2.global_index = 2
+    s2.opening_clef = "treble"
+    s2.opening_key = 0
+    s2.header_bbox = None
+
+    ln_1_back = LineSlice(
+        orig_page=2,
+        orig_system=2,
+        global_system_index=1,
+        movement_index=1,
+        x_start=300.0,
+        x_end=500.0,
+        staff_x0=100.0,
+        staff_x1=500.0,
+        crop_y0=80.0,
+        crop_y1=210.0,
+        line_ys=s1.line_ys,
+        staff_space=14.0,
+        bar_start=7,
+        bar_end=8,
+        is_continuation=True,
+        continuation_clef="treble",
+        continuation_key=-2,
+    )
+    assert find_recent_clef_key_header(ln_1_back, [s0, s1, s2], page_map) is s0
+
+    # 2 full lines back (on s2, header only on s0) must fail loudly
+    ln_2_back = LineSlice(
+        orig_page=2,
+        orig_system=3,
+        global_system_index=2,
+        movement_index=1,
+        x_start=300.0,
+        x_end=500.0,
+        staff_x0=100.0,
+        staff_x1=500.0,
+        crop_y0=80.0,
+        crop_y1=210.0,
+        line_ys=s2.line_ys,
+        staff_space=14.0,
+        bar_start=11,
+        bar_end=12,
+        is_continuation=True,
+        continuation_clef="treble",
+        continuation_key=-2,
+    )
+    with pytest.raises(MissingClefKeyHeaderError):
+        find_recent_clef_key_header(ln_2_back, [s0, s1, s2], page_map)
+
+    # Different movement (even 1 line back) must fail loudly
+    s0.movement_index = 2
+    with pytest.raises(MissingClefKeyHeaderError):
+        find_recent_clef_key_header(ln_1_back, [s0, s1, s2], page_map)

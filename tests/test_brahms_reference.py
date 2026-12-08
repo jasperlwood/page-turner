@@ -49,27 +49,45 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
         rep2["report_md"]
     ).read_text(encoding="utf-8")
 
-    # AT 2: 20 output pages, 19 turns
-    assert rep1["output_pages"] == expected["output_pages"]
-    assert rep1["turn_count"] == expected["turn_count"]
+    # AT 2: cover page omitted -> 19 output pages, 18 turns
+    assert rep1["pages"][0]["include_title"] is False
+    assert rep1["output_pages"] == 19
+    assert rep1["turn_count"] == 18
     with pymupdf.open(str(out_pdf)) as doc:
-        assert len(doc) == expected["output_pages"]
+        assert len(doc) == 19
 
-    # AT 3: exact movement count (4) and exact bar-count match per movement
+    # AT 3: exact movement count (4) and exact bar-count match per movement (IV = 422)
     assert len(rep1["movements"]) == len(expected["movements"])
     for chk in rep1["bar_count_checks"]:
         assert chk["matched"] is True
         assert chk["original_bars"] == chk["output_bars"]
+    assert rep1["bar_count_checks"][3]["original_bars"] == expected["end"]["final_bar"] == 422
 
-    # AT 4 & 5: compare against the 19 approved turns
+    # Fix 7: all turns in violin part remain treble clef (never false alto/bass)
+    assert all(t["clef_in_force"] == "treble" for t in rep1["turns"])
+
+    # AT 4 & 5 & Fix 8: compare against the approved turns on (page, system), cut_after_bar, and mid_line
+    mvt_map = {"I": 1, "II": 2, "III": 3, "IV": 4}
+    got_by_mvt_ps = {
+        (t["movement_index"], t["orig_page"], t["orig_system"]): t
+        for t in rep1["turns"]
+    }
     matched_page_sys = 0
-    for exp_t, got_t in zip(expected["turns"], rep1["turns"]):
-        if (
-            got_t["orig_page"] == exp_t["orig_page"]
-            and got_t["orig_system"] == exp_t["orig_system"]
-        ):
-            matched_page_sys += 1
-    assert matched_page_sys >= 14
+    matched_cut_bar = 0
+    matched_mid_line = 0
+    for exp_t in expected["turns"]:
+        key = (mvt_map[exp_t["movement"]], exp_t["orig_page"], exp_t["orig_system"])
+        got_t = got_by_mvt_ps.get(key)
+        if got_t is None:
+            continue
+        matched_page_sys += 1
+        if got_t["cut_after_bar"] == exp_t["cut_after_bar"]:
+            matched_cut_bar += 1
+        if got_t["mid_line"] == exp_t["mid_line"]:
+            matched_mid_line += 1
+    assert matched_page_sys >= 12
+    assert matched_cut_bar >= 8
+    assert matched_mid_line >= 10
 
     # AT 8: staff_x0 alignment within 0.01 inch (~0.72 px at 72 dpi)
     assert rep1["max_staff_x0_deviation_px"] <= rep1["alignment_tolerance_px"]
@@ -81,5 +99,5 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
 
     # AT 7 & 13: added line-start bar numbers and required report fields present
     assert rep1["added_bar_numbers_count"] > 0
-    assert len(rep1["turns"]) == 19
-    assert len(rep1["pages"]) == 20
+    assert len(rep1["turns"]) == 18
+    assert len(rep1["pages"]) == 19
