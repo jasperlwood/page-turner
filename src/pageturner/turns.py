@@ -270,7 +270,12 @@ def _slice_system_span(
         if b_end < b_start:
             continue
 
-        needs_bn = is_cont or (sys.printed_bar_number is None and b_start > 1)
+        has_printed = (
+            sys.has_printed_bar_number
+            or sys.printed_bar_number_bbox is not None
+            or sys.printed_bar_number is not None
+        )
+        needs_bn = is_cont or (not has_printed)
         slices.append(
             LineSlice(
                 orig_page=sys.orig_page,
@@ -321,16 +326,12 @@ def compute_page_fit(
     if usable_h <= 0.0:
         return (False, 0.0, 0.0)
 
-    # Use realistic engraving height (~10.4s) so 14 lines ~ 91% and 15 lines < 90%.
-    line_heights: list[float] = []
-    for idx, ln in enumerate(lines):
-        raw_h = ln.crop_y1 - ln.crop_y0
-        s = ln.staff_space
-        tight_h = min(raw_h, (4.0 + 3.8 + 3.2) * s)
-        # Keep full crop_y0 height when top margin includes a movement heading
-        if idx == 0 or (ln.bar_start == 1 and not ln.is_continuation):
-            tight_h = min(raw_h, (ln.line_ys[4] - ln.crop_y0) + 3.0 * s)
-        line_heights.append(max(4.0 * s, tight_h))
+    # Use honest owned crop height with a resolution-independent optical floor (~10.8s)
+    # so tall staves (e.g. high ledger lines) never overflow compose_output_pdf and bare
+    # staves keep comfortable spacing identically across 72/150/300 dpi.
+    line_heights: list[float] = [
+        max(10.8 * ln.staff_space, ln.crop_y1 - ln.crop_y0) for ln in lines
+    ]
 
     n_lines = len(lines)
     sum_line_h = sum(line_heights)

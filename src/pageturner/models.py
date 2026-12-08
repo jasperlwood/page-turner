@@ -144,6 +144,7 @@ class System:
     printed_bar_number: Optional[int] = None
     printed_bar_number_bbox: Optional[BBox] = None
     trusted_printed_bar_number: Optional[int] = None
+    has_printed_bar_number: bool = False
     opening_clef: str = "treble"
     opening_key: int = 0
     header_bbox: Optional[BBox] = None

@@ -49,13 +49,13 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
         rep2["report_md"]
     ).read_text(encoding="utf-8")
 
-    # AT 2: cover page omitted -> Round 3 100%-preferred auto layout (21 pages, 20 turns)
+    # AT 2: cover page omitted -> 100%-preferred auto layout preserving full tall staves (23 pages, 22 turns)
     assert rep1["mode"] == "auto"
     assert rep1["pages"][0]["include_title"] is False
-    assert rep1["output_pages"] == 21
-    assert rep1["turn_count"] == 20
+    assert rep1["output_pages"] == 23
+    assert rep1["turn_count"] == 22
     with pymupdf.open(str(out_pdf)) as doc:
-        assert len(doc) == 21
+        assert len(doc) == 23
 
     # AT 3: exact movement count (4) and exact bar-count match per movement (373, 321, 235, 422)
     assert len(rep1["movements"]) == len(expected["movements"])
@@ -111,10 +111,14 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
             ]
             assert f_rects[0].y0 > max(r.y1 for r in img_rects)
 
-    # AT 7 & 13: added line-start bar numbers and required report fields present
+    # AT 7 & 13: added line-start bar numbers, integrity check, and required report fields present
     assert rep1["added_bar_numbers_count"] > 0
-    assert len(rep1["turns"]) == 20
-    assert len(rep1["pages"]) == 21
+    assert rep1["image_integrity"]["pixel_exact"] is True
+    assert rep1["image_integrity"]["zero_overlaps"] is True
+    assert rep1["image_integrity"]["zero_foreign_ink"] is True
+    assert rep1["image_integrity"]["all_lines_numbered"] is True
+    assert len(rep1["turns"]) == 22
+    assert len(rep1["pages"]) == 23
 
 
 @pytest.mark.skipif(

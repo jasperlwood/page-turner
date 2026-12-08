@@ -9,7 +9,7 @@ from typing import Any
 
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -165,6 +165,7 @@ def _system_to_dict(s: System) -> dict[str, Any]:
         "printed_bar_number": s.printed_bar_number,
         "printed_bar_number_bbox": _bbox_to_dict(s.printed_bar_number_bbox),
         "trusted_printed_bar_number": s.trusted_printed_bar_number,
+        "has_printed_bar_number": bool(s.has_printed_bar_number),
         "opening_clef": s.opening_clef,
         "opening_key": int(s.opening_key),
         "header_bbox": _bbox_to_dict(s.header_bbox),
@@ -196,6 +197,7 @@ def _system_from_dict(d: dict[str, Any]) -> System:
         printed_bar_number=d["printed_bar_number"],
         printed_bar_number_bbox=_bbox_from_dict(d.get("printed_bar_number_bbox")),
         trusted_printed_bar_number=d.get("trusted_printed_bar_number"),
+        has_printed_bar_number=bool(d.get("has_printed_bar_number", False)),
         opening_clef=str(d.get("opening_clef", "treble")),
         opening_key=int(d.get("opening_key", 0)),
         header_bbox=_bbox_from_dict(d.get("header_bbox")),

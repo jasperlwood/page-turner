@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -10,6 +11,7 @@ import pymupdf
 
 from pageturner.barnumbers import BarNumberStyle, draw_missing_bar_numbers, measure_bar_number_style
 from pageturner.config import Config
+from pageturner.integrity import ImageIntegrityError, PastedLineRecord, verify_image_integrity
 from pageturner.models import (
     BBox,
     ClefKeyState,
@@ -20,37 +22,48 @@ from pageturner.models import (
     RenderedLineMetrics,
     System,
 )
+from pageturner.ownership import (
+    CORE_INK_THRESHOLD,
+    PageOwnership,
+    build_foreign_mask,
+    compute_page_staff_ownership,
+)
 
 
 class MissingClefKeyHeaderError(RuntimeError):
     """Raised when no engraved clef/key header exists within 1 full line back from a cut."""
 
 
-def _clean_stray_neighbor_ink(
-    crop: np.ndarray,
-    rel_y0: float,
-    rel_y4: float,
-    s: float,
-) -> np.ndarray:
-    """Remove ink components belonging to adjacent systems above or below."""
-    out = crop.copy()
-    ch, cw = out.shape
-    bw = (out < 210).astype(np.uint8) * 255
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+@dataclass
+class _PreparedCrop:
+    """Internal composed line crop plus exact source provenance prior to PDF placement."""
 
-    safe_top = rel_y0 - 2.3 * s
-    safe_bot = rel_y4 + 2.0 * s
-    for lbl in range(1, num_labels):
-        cx, cy, c_w, c_h, area = [int(v) for v in stats[lbl]]
-        touches_top = cy <= 1
-        touches_bot = (cy + c_h) >= (ch - 2)
-        comp_cy = cy + 0.5 * c_h
-        # Remove border-touching components sitting outside the system's vertical ownership band
-        if touches_top and comp_cy < safe_top and (cy + c_h) < rel_y0 - 0.35 * s:
-            out[labels == lbl] = 255
-        elif touches_bot and comp_cy > safe_bot and cy > rel_y4 + 0.35 * s:
-            out[labels == lbl] = 255
-    return out
+    ln: LineSlice
+    crop: np.ndarray
+    sx0_in_crop: float
+    rel_y0: float
+    rel_y4: float
+    src_ya: int
+    src_yb: int
+    src_xa: int
+    src_xb: int
+    local_system_index: int
+    music_x_offset: int
+    foreign_mask: np.ndarray
+    printed_bn_bbox_orig: tuple[float, float, float, float] | None
+    hdr_orig_page: int | None = None
+    hdr_orig_system: int | None = None
+    hdr_local_system_index: int | None = None
+    hdr_src_ya: int = 0
+    hdr_src_yb: int = 0
+    hdr_src_xa: int = 0
+    hdr_src_xb: int = 0
+    hdr_dst_y0: int = 0
+    hdr_dst_y1: int = 0
+    hdr_w: int = 0
+    bridge_w: int = 0
+    hdr_clear_top_y: int = 0
+    hdr_foreign_mask: np.ndarray | None = None
 
 
 def _detect_cut_crossings(
@@ -207,23 +220,42 @@ def _draw_continuous_staff_bridge(
 def _compose_line_crop(
     ln: LineSlice,
     systems: list[System],
+    sys_by_idx: dict[int, System],
+    local_idx_map: dict[tuple[int, int], int],
+    ownership_by_page: dict[int, PageOwnership],
     page_map: dict[int, PageImage],
     cfg: Config,
-) -> tuple[np.ndarray, float, float, float]:
-    """Extract and optionally prepend continuation header for one LineSlice.
-
-    Returns (crop_gray, staff_x0_in_crop, rel_y0, rel_y4).
-    """
+) -> _PreparedCrop:
+    """Extract and optionally prepend continuation header for one LineSlice."""
     src_page = page_map[ln.orig_page]
+    src_sys = sys_by_idx[ln.global_system_index]
+    own = ownership_by_page[ln.orig_page]
+    local_k = local_idx_map[(ln.orig_page, ln.global_system_index)]
     s = ln.staff_space
-    # Tight vertical window around crop_y0..crop_y1
+
     ya = max(0, int(round(ln.crop_y0)))
     yb = min(src_page.height, int(round(ln.crop_y1)))
+    if (
+        not ln.needs_bar_number
+        and src_sys.printed_bar_number_bbox is not None
+    ):
+        bb = src_sys.printed_bar_number_bbox
+        printed_bn_tuple: tuple[float, float, float, float] | None = (
+            float(bb.x0),
+            float(bb.y0),
+            float(bb.x1),
+            float(bb.y1),
+        )
+        # Ensure source crop always encompasses an intact printed bar number
+        ya = min(ya, max(0, int(np.floor(bb.y0)) - 2))
+    else:
+        printed_bn_tuple = None
+
     if not ln.is_continuation:
-        # Keep tight left pad (for system-start barline and bar number above y0),
-        # dropping any left-margin instrument label such as "Violine".
         pad_left = max(3, int(round(1.1 * s)))
         xa = max(0, int(round(ln.staff_x0 - pad_left)))
+        if printed_bn_tuple is not None:
+            xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
         if ln.is_half_left:
             right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
             xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
@@ -233,14 +265,31 @@ def _compose_line_crop(
         crop = src_page.gray[ya:yb, xa:xb].copy()
         rel_y0 = ln.line_ys[0] - ya
         rel_y4 = ln.line_ys[4] - ya
-        crop = _clean_stray_neighbor_ink(crop, rel_y0, rel_y4, s)
+        owner_sub = own.owner_map[ya:yb, xa:xb]
+        f_mask = build_foreign_mask(owner_sub, local_k)
+        # Also mask any non-owned dark chrome left of opening barline (e.g. close "Violine" label)
         staff_x0_in_crop = ln.staff_x0 - xa
-        # Mask any stray part-name ink strictly left of the opening barline
         mask_x = max(0, int(round(staff_x0_in_crop - 0.35 * s)))
         mask_y = max(0, int(round(rel_y0 - 0.55 * s)))
         if mask_x > 0 and mask_y < crop.shape[0]:
-            crop[mask_y:, :mask_x] = 255
-        return (crop, float(staff_x0_in_crop), float(rel_y0), float(rel_y4))
+            left_non_owned = (owner_sub[mask_y:, :mask_x] != local_k) & (crop[mask_y:, :mask_x] < 245)
+            f_mask[mask_y:, :mask_x] |= left_non_owned
+        crop[f_mask] = 255
+        return _PreparedCrop(
+            ln=ln,
+            crop=crop,
+            sx0_in_crop=float(staff_x0_in_crop),
+            rel_y0=float(rel_y0),
+            rel_y4=float(rel_y4),
+            src_ya=ya,
+            src_yb=yb,
+            src_xa=xa,
+            src_xb=xb,
+            local_system_index=local_k,
+            music_x_offset=0,
+            foreign_mask=f_mask,
+            printed_bn_bbox_orig=printed_bn_tuple,
+        )
 
     # Mid-line continuation: crop music strictly right of the cut barline
     # and prepend an engraved clef + key signature found <= 1 full line back.
@@ -255,14 +304,16 @@ def _compose_line_crop(
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
     rel_y4 = ln.line_ys[4] - ya
-    music_crop = _clean_stray_neighbor_ink(music_crop, rel_y0, rel_y4, s)
+    music_f_mask = build_foreign_mask(own.owner_map[ya:yb, music_xa:music_xb], local_k)
+    music_crop[music_f_mask] = 255
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
     hdr_page = page_map[hdr_sys.orig_page]
+    hdr_own = ownership_by_page[hdr_sys.orig_page]
+    hdr_local_k = local_idx_map[(hdr_sys.orig_page, hdr_sys.global_index)]
     hb = hdr_sys.header_bbox
     assert hb is not None
 
-    # Locate exact staff-line rows at the cut seam so even tilted systems splice seamlessly
     nom_rel_lines = tuple(ly - ya for ly in ln.line_ys)
     seam_strip_w = min(28, music_crop.shape[1])
     seam_lines = _locate_local_staff_ys(music_crop[:, :seam_strip_w], nom_rel_lines, s)
@@ -278,17 +329,21 @@ def _compose_line_crop(
     hya = int(round(hdr_end_ys[0] - seam_lines[0]))
     hyb = hya + music_crop.shape[0]
 
-    hdr_patch = np.full((music_crop.shape[0], max(1, hxb - hxa)), 255, dtype=np.uint8)
+    hdr_w = max(1, hxb - hxa)
+    hdr_patch = np.full((music_crop.shape[0], hdr_w), 255, dtype=np.uint8)
     src_y0 = max(0, hya)
     src_y1 = min(hdr_page.height, hyb)
     dst_y0 = src_y0 - hya
-    dst_y1 = dst_y0 + (src_y1 - src_y0)
+    dst_y1 = dst_y0 + max(0, src_y1 - src_y0)
+    hdr_f_sub = np.zeros((max(0, dst_y1 - dst_y0), hdr_w), dtype=bool)
     if src_y1 > src_y0 and hxb > hxa:
         hdr_patch[dst_y0:dst_y1, :] = hdr_page.gray[src_y0:src_y1, hxa:hxb]
+        hdr_f_sub = build_foreign_mask(hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k)
+        hdr_patch[dst_y0:dst_y1, :][hdr_f_sub] = 255
 
-    # Erase any printed bar number / movement label above y0 inside hdr_patch
-    hdr_patch[: max(0, int(round(seam_lines[0] - 1.2 * s))), :] = 255
-    hdr_patch = _clean_stray_neighbor_ink(hdr_patch, seam_lines[0], seam_lines[4], s)
+    # Clear printed bar number / label above y0 inside hdr_patch (replaced by continuation bar number)
+    hdr_clear_top_y = max(0, int(round(seam_lines[0] - 1.2 * s)))
+    hdr_patch[:hdr_clear_top_y, :] = 255
 
     bridge_w = max(4, int(round(cfg.continuation_gap_after_key_s * s)))
     total_w = hdr_patch.shape[1] + bridge_w + music_crop.shape[1]
@@ -298,43 +353,80 @@ def _compose_line_crop(
 
     _draw_continuous_staff_bridge(
         combined,
-        hdr_patch.shape[1] - 1,
-        hdr_patch.shape[1] + bridge_w + 1,
+        hdr_patch.shape[1],
+        hdr_patch.shape[1] + bridge_w,
         seam_lines,
         s,
         music_crop,
     )
     staff_x0_in_crop = hdr_sys.staff_x0 - hxa
-    return (combined, float(staff_x0_in_crop), float(seam_lines[0]), float(seam_lines[4]))
+    return _PreparedCrop(
+        ln=ln,
+        crop=combined,
+        sx0_in_crop=float(staff_x0_in_crop),
+        rel_y0=float(seam_lines[0]),
+        rel_y4=float(seam_lines[4]),
+        src_ya=ya,
+        src_yb=yb,
+        src_xa=music_xa,
+        src_xb=music_xb,
+        local_system_index=local_k,
+        music_x_offset=hdr_w + bridge_w,
+        foreign_mask=music_f_mask,
+        printed_bn_bbox_orig=None,
+        hdr_orig_page=hdr_sys.orig_page,
+        hdr_orig_system=hdr_sys.orig_system,
+        hdr_local_system_index=hdr_local_k,
+        hdr_src_ya=src_y0,
+        hdr_src_yb=src_y1,
+        hdr_src_xa=hxa,
+        hdr_src_xb=hxb,
+        hdr_dst_y0=dst_y0,
+        hdr_dst_y1=dst_y1,
+        hdr_w=hdr_w,
+        bridge_w=bridge_w,
+        hdr_clear_top_y=hdr_clear_top_y,
+        hdr_foreign_mask=hdr_f_sub,
+    )
 
 
-def _trim_vertical_whitespace(
-    crop: np.ndarray,
-    rel_y0: float,
-    rel_y4: float,
-    s: float,
-    keep_top_full: bool = False,
-) -> tuple[np.ndarray, float, float]:
-    """Trim pure blank whitespace rows while preserving all bar numbers and markings."""
-    bw = crop < 225
-    row_has = bw.any(axis=1)
-    active = np.where(row_has)[0]
+def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
+    """Trim pure blank white rows top/bottom while updating exact source provenance."""
+    bw = prep.crop < CORE_INK_THRESHOLD
+    active = np.where(bw.any(axis=1))[0]
     if len(active) == 0:
-        return (crop, rel_y0, rel_y4)
+        return prep
 
-    pad = max(2, int(round(0.20 * s)))
-    if keep_top_full:
-        y_top = 0
-    else:
-        y_top = max(0, int(active[0]) - pad)
-        y_top = min(y_top, max(0, int(round(rel_y0 - 1.8 * s))))
-    y_bot = min(crop.shape[0], int(active[-1]) + pad)
-    y_bot = max(y_bot, min(crop.shape[0], int(round(rel_y4 + 1.4 * s))))
+    pad = max(2, int(round(0.15 * s)))
+    y_top = max(0, int(active[0]) - pad)
+    y_top = min(y_top, max(0, int(np.floor(prep.rel_y0 - 0.8 * s))))
+    y_bot = min(prep.crop.shape[0], int(active[-1]) + 1 + pad)
+    y_bot = max(y_bot, min(prep.crop.shape[0], int(np.ceil(prep.rel_y4 + 0.8 * s))))
+    if y_bot <= y_top + 4 or (y_top == 0 and y_bot == prep.crop.shape[0]):
+        return prep
 
-    if y_bot <= y_top + 4:
-        return (crop, rel_y0, rel_y4)
-    trimmed = crop[y_top:y_bot, :]
-    return (trimmed, rel_y0 - y_top, rel_y4 - y_top)
+    prep.crop = prep.crop[y_top:y_bot, :]
+    prep.rel_y0 -= y_top
+    prep.rel_y4 -= y_top
+    prep.src_ya += y_top
+    prep.src_yb = prep.src_ya + (y_bot - y_top)
+    prep.foreign_mask = prep.foreign_mask[y_top:y_bot, :]
+
+    if prep.hdr_orig_page is not None:
+        new_dst_y0 = max(0, prep.hdr_dst_y0 - y_top)
+        new_dst_y1 = max(new_dst_y0, min(y_bot, prep.hdr_dst_y1) - y_top)
+        delta_start = (new_dst_y0 + y_top) - prep.hdr_dst_y0
+        prep.hdr_src_ya = prep.hdr_src_ya + delta_start
+        prep.hdr_src_yb = prep.hdr_src_ya + (new_dst_y1 - new_dst_y0)
+        if prep.hdr_foreign_mask is not None and prep.hdr_foreign_mask.size > 0:
+            prep.hdr_foreign_mask = prep.hdr_foreign_mask[
+                delta_start : delta_start + (new_dst_y1 - new_dst_y0), :
+            ]
+        prep.hdr_dst_y0 = new_dst_y0
+        prep.hdr_dst_y1 = new_dst_y1
+        prep.hdr_clear_top_y = max(0, prep.hdr_clear_top_y - y_top)
+
+    return prep
 
 
 def _gray_to_png_bytes(gray: np.ndarray) -> bytes:
@@ -352,8 +444,10 @@ def compose_output_pdf(
     header_library: dict[tuple[str, int], ClefKeyState],
     out_pdf_path: Path,
     cfg: Config = Config(),
+    integrity_out: dict | None = None,
+    ownership_by_page: dict[int, PageOwnership] | None = None,
 ) -> tuple[list[RenderedLineMetrics], list[FlaggedCrossing], float]:
-    """Compose and write the repaginated iPad portrait PDF.
+    """Compose, verify pixel-by-pixel, and atomically write the repaginated iPad portrait PDF.
 
     Returns (rendered_line_metrics, flagged_crossings, max_staff_x0_dev_px).
     """
@@ -365,14 +459,31 @@ def compose_output_pdf(
     px_per_pt_x = ref_page.width / page_w_pt
     px_per_pt_y = ref_page.height / page_h_pt
 
-    # Compute target staff_x0 in pixels on output pages from median normal line staff_x0
+    sys_by_idx = {s.global_index: s for s in systems}
+    page_sys_map: dict[int, list[System]] = {}
+    for s in sorted(systems, key=lambda item: (item.orig_page, item.orig_system)):
+        page_sys_map.setdefault(s.orig_page, []).append(s)
+    local_idx_map: dict[tuple[int, int], int] = {
+        (s.orig_page, s.global_index): k
+        for pg_syss in page_sys_map.values()
+        for k, s in enumerate(pg_syss)
+    }
+    if ownership_by_page is None:
+        ownership_by_page = {
+            p.page_number: compute_page_staff_ownership(p, page_sys_map.get(p.page_number, []))
+            for p in pages
+            if p.page_number in page_sys_map
+        }
+
     all_sx0 = [s.staff_x0 for s in systems]
     target_staff_x0_px = float(np.median(all_sx0)) if all_sx0 else cfg.left_margin_frac * ref_page.width
-    bar_num_style: BarNumberStyle = measure_bar_number_style(systems)
+    bar_num_style: BarNumberStyle = measure_bar_number_style(systems, pages=pages)
 
     out_doc = pymupdf.open()
     rendered_metrics: list[RenderedLineMetrics] = []
     flagged_crossings: list[FlaggedCrossing] = []
+    pasted_records: list[PastedLineRecord] = []
+    footer_rects_by_page: dict[int, tuple[float, float, float, float]] = {}
     max_x_dev_px = 0.0
 
     for plan in page_plans:
@@ -380,48 +491,109 @@ def compose_output_pdf(
         scale = plan.scale
         cur_y_px = cfg.top_margin_frac * ref_page.height
 
-        # Prepare all cropped lines for this page (cover/title pages are omitted)
-        prepared: list[tuple[LineSlice, np.ndarray, float, float, float]] = []
-        for idx_l, ln in enumerate(plan.lines):
+        prepared: list[_PreparedCrop] = []
+        for ln in plan.lines:
             flagged_crossings.extend(_detect_cut_crossings(page_map[ln.orig_page], ln, plan.output_page))
-            crop, sx0_in_crop, rel_y0, rel_y4 = _compose_line_crop(
-                ln, systems, page_map, cfg
+            prep = _compose_line_crop(
+                ln=ln,
+                systems=systems,
+                sys_by_idx=sys_by_idx,
+                local_idx_map=local_idx_map,
+                ownership_by_page=ownership_by_page,
+                page_map=page_map,
+                cfg=cfg,
             )
-            keep_top = (idx_l == 0) or (ln.bar_start == 1 and not ln.is_continuation)
-            crop, rel_y0, rel_y4 = _trim_vertical_whitespace(
-                crop, rel_y0, rel_y4, ln.staff_space, keep_top_full=keep_top
-            )
-            prepared.append((ln, crop, sx0_in_crop, rel_y0, rel_y4))
+            prep = _trim_prepared_whitespace(prep, ln.staff_space)
+            prepared.append(prep)
 
-        # Recompute exact vertical spacing so all scaled lines fit cleanly inside page bounds
+        # Enforce strictly non-overlapping spacing above bottom margin
         usable_bot_px = ref_page.height * (1.0 - cfg.bottom_margin_frac)
-        total_scaled_h = sum(item[1].shape[0] * scale for item in prepared)
+        avail_h_px = max(1.0, usable_bot_px - cur_y_px)
+        sum_raw_h = float(sum(item.crop.shape[0] for item in prepared))
+        min_gap_px = 1.5 if len(prepared) > 1 else 0.0
+        min_gaps_total = max(0, len(prepared) - 1) * min_gap_px
+        total_scaled_h = sum_raw_h * scale
+        if total_scaled_h + min_gaps_total > avail_h_px:
+            needed_scale = (avail_h_px - min_gaps_total) / max(1.0, sum_raw_h)
+            if needed_scale < cfg.min_scale - 1e-6:
+                raise ImageIntegrityError(
+                    f"Output p{plan.output_page} lines exceed usable height even at min_scale "
+                    f"({needed_scale * 100:.1f}% < {cfg.min_scale * 100:.0f}%)."
+                )
+            scale = min(scale, needed_scale)
+            plan.scale = scale
+            if not plan.scale_reason:
+                plan.scale_reason = "scaled to fit trimmed crops without overlap"
+            total_scaled_h = sum_raw_h * scale
+
         if len(prepared) > 1:
-            avail_gap_total = max(0.0, (usable_bot_px - cur_y_px) - total_scaled_h)
-            gap_px = min(plan.system_gap_px * scale, avail_gap_total / (len(prepared) - 1))
+            avail_gap_total = max(min_gaps_total, avail_h_px - total_scaled_h)
+            gap_px = max(
+                min_gap_px,
+                min(plan.system_gap_px * scale, avail_gap_total / (len(prepared) - 1)),
+            )
         else:
             gap_px = 0.0
 
-        # Place every line with exact staff_x0 registration
         page_x0s: list[float] = []
         line_positions_for_bn: list[tuple[LineSlice, float, float]] = []
-        for idx_l, (ln, crop, sx0_in_crop, rel_y0, _) in enumerate(prepared):
-            disp_w = crop.shape[1] * scale
-            disp_h = crop.shape[0] * scale
-            # Align scaled staff_x0 exactly to target_staff_x0_px
-            x_left_px = target_staff_x0_px - sx0_in_crop * scale
-            realized_sx0_px = x_left_px + sx0_in_crop * scale
+        pending_records: list[PastedLineRecord] = []
+        for idx_l, prep in enumerate(prepared):
+            ln = prep.ln
+            disp_w = prep.crop.shape[1] * scale
+            disp_h = prep.crop.shape[0] * scale
+            x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
+            realized_sx0_px = x_left_px + prep.sx0_in_crop * scale
             page_x0s.append(realized_sx0_px)
 
-            rect = pymupdf.Rect(
+            rect_tuple = (
                 x_left_px / px_per_pt_x,
                 cur_y_px / px_per_pt_y,
                 (x_left_px + disp_w) / px_per_pt_x,
                 (cur_y_px + disp_h) / px_per_pt_y,
             )
-            out_page.insert_image(rect, stream=_gray_to_png_bytes(crop), keep_proportion=True)
-            rendered_y0_px = cur_y_px + rel_y0 * scale
+            rect = pymupdf.Rect(*rect_tuple)
+            out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
+            rendered_y0_px = cur_y_px + prep.rel_y0 * scale
             line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
+
+            pending_records.append(
+                PastedLineRecord(
+                    output_page=plan.output_page,
+                    line_index=idx_l + 1,
+                    orig_page=ln.orig_page,
+                    orig_system=ln.orig_system,
+                    local_system_index=prep.local_system_index,
+                    global_system_index=ln.global_system_index,
+                    bar_start=ln.bar_start,
+                    bar_end=ln.bar_end,
+                    scale=scale,
+                    is_continuation=ln.is_continuation,
+                    dest_rect_pt=rect_tuple,
+                    src_ya=prep.src_ya,
+                    src_yb=prep.src_yb,
+                    src_xa=prep.src_xa,
+                    src_xb=prep.src_xb,
+                    crop_shape=(int(prep.crop.shape[0]), int(prep.crop.shape[1])),
+                    music_x_offset=prep.music_x_offset,
+                    foreign_mask=prep.foreign_mask,
+                    needs_bar_number=ln.needs_bar_number,
+                    printed_bn_bbox_orig=prep.printed_bn_bbox_orig,
+                    hdr_orig_page=prep.hdr_orig_page,
+                    hdr_orig_system=prep.hdr_orig_system,
+                    hdr_local_system_index=prep.hdr_local_system_index,
+                    hdr_src_ya=prep.hdr_src_ya,
+                    hdr_src_yb=prep.hdr_src_yb,
+                    hdr_src_xa=prep.hdr_src_xa,
+                    hdr_src_xb=prep.hdr_src_xb,
+                    hdr_dst_y0=prep.hdr_dst_y0,
+                    hdr_dst_y1=prep.hdr_dst_y1,
+                    hdr_w=prep.hdr_w,
+                    bridge_w=prep.bridge_w,
+                    hdr_clear_top_y=prep.hdr_clear_top_y,
+                    hdr_foreign_mask=prep.hdr_foreign_mask,
+                )
+            )
 
             rendered_metrics.append(
                 RenderedLineMetrics(
@@ -445,8 +617,7 @@ def compose_output_pdf(
             if dev > max_x_dev_px:
                 max_x_dev_px = dev
 
-        # Step 6a: Add missing line-start bar numbers in original style/position
-        draw_missing_bar_numbers(
+        placed_bn_pts = draw_missing_bar_numbers(
             out_page=out_page,
             line_positions=line_positions_for_bn,
             scale=scale,
@@ -454,6 +625,9 @@ def compose_output_pdf(
             px_per_pt_y=px_per_pt_y,
             style=bar_num_style,
         )
+        for idx_l, rec in enumerate(pending_records):
+            rec.bn_point_pt = placed_bn_pts.get(idx_l)
+            pasted_records.append(rec)
 
         # Small light-grey per-page footer strictly inside the bottom margin below music
         scale_pct_int = int(round(scale * 100.0))
@@ -462,22 +636,28 @@ def compose_output_pdf(
         text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
         footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
         last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
-        footer_y_px = min(
-            ref_page.height * 0.985,
+        last_music_bot_pt = last_music_bot_px / px_per_pt_y
+        footer_baseline_pt = min(
+            page_h_pt * 0.985,
             max(
-                last_music_bot_px + max(10.0, 0.022 * ref_page.height),
-                ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac),
+                last_music_bot_pt + footer_font_pt + 4.0,
+                (ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac)) / px_per_pt_y,
             ),
         )
         out_page.insert_text(
-            pymupdf.Point(footer_x_pt, footer_y_px / px_per_pt_y),
+            pymupdf.Point(footer_x_pt, footer_baseline_pt),
             footer_text,
             fontname="helv",
             fontsize=footer_font_pt,
             color=(0.58, 0.58, 0.58),
         )
+        footer_rects_by_page[plan.output_page] = (
+            footer_x_pt,
+            footer_baseline_pt - footer_font_pt * 1.05,
+            footer_x_pt + text_w_pt,
+            footer_baseline_pt + footer_font_pt * 0.25,
+        )
 
-    out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
     out_doc.set_metadata(
         {
             "producer": "Page Turner",
@@ -486,6 +666,22 @@ def compose_output_pdf(
             "modDate": "",
         }
     )
-    out_doc.save(str(out_pdf_path), deflate=True, garbage=3, no_new_id=True)
+    pdf_bytes = out_doc.tobytes(deflate=True, garbage=3, no_new_id=True)
     out_doc.close()
+
+    integrity_summary = verify_image_integrity(
+        pdf_bytes=pdf_bytes,
+        pages=pages,
+        systems=systems,
+        ownership_by_page=ownership_by_page,
+        pasted_records=pasted_records,
+        footer_rects_by_page=footer_rects_by_page,
+        px_per_pt_x=px_per_pt_x,
+        px_per_pt_y=px_per_pt_y,
+    )
+    if integrity_out is not None:
+        integrity_out.update(integrity_summary)
+
+    out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    out_pdf_path.write_bytes(pdf_bytes)
     return (rendered_metrics, flagged_crossings, float(max_x_dev_px))

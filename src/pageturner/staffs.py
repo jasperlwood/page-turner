@@ -8,6 +8,7 @@ from scipy.ndimage import median_filter
 
 from pageturner.config import Config
 from pageturner.models import BBox, PageImage, System
+from pageturner.ownership import PageOwnership, compute_page_staff_ownership
 
 
 def binarize_gray(gray: np.ndarray) -> np.ndarray:
@@ -320,84 +321,11 @@ def _estimate_system_slope_and_span(
     return (float(slope), float(x0), float(x1))
 
 
-def _find_top_crop_bound(
-    bw: np.ndarray,
-    y0: float,
-    s: float,
-    page_h: int,
-    sx0: float,
-    sx1: float,
-    is_first_on_page: bool,
-    prev_y4: float | None,
-) -> float:
-    """Compute safe top crop bound keeping bar numbers/tempo while dropping running headers."""
-    # Ignore far-left part names (e.g. "Violine") when scanning whitespace above staff
-    xa = max(0, int(round(sx0 - 1.2 * s)))
-    xb = min(bw.shape[1], int(round(sx1 + 0.5 * s)))
-    row_ink = (bw[:, xa:xb] > 0).sum(axis=1)
-
-    if not is_first_on_page and prev_y4 is not None:
-        mid = 0.5 * (prev_y4 + y0)
-        return float(max(mid, y0 - max(4.2 * s, 0.55 * (y0 - prev_y4))))
-
-    # Top system on page: exclude running page header band at very top (< 7.5% of page height)
-    # and stop at the first clean horizontal whitespace gap (>= 1.2s) above bar numbers/tempo.
-    min_header_floor = 0.075 * page_h
-    start_scan = max(0, int(round(y0 - 1.6 * s)))
-    stop_scan = max(int(round(min_header_floor)), int(round(y0 - 6.0 * s)))
-    min_blank_run = max(3, int(round(1.15 * s)))
-
-    blank_run = 0
-    for y in range(start_scan, max(0, stop_scan) - 1, -1):
-        if row_ink[y] <= max(2, int(round(0.004 * (xb - xa)))):
-            blank_run += 1
-            if blank_run >= min_blank_run:
-                return float(max(min_header_floor, y + blank_run // 2))
-        else:
-            blank_run = 0
-
-    return float(max(min_header_floor, y0 - 4.4 * s))
-
-
-def _find_bottom_crop_bound(
-    bw: np.ndarray,
-    y4: float,
-    s: float,
-    page_h: int,
-    sx0: float,
-    sx1: float,
-    is_last_on_page: bool,
-    next_y0: float | None,
-) -> float:
-    """Compute safe bottom crop bound keeping dynamics while dropping page footers."""
-    if not is_last_on_page and next_y0 is not None:
-        mid = 0.5 * (y4 + next_y0)
-        return float(min(mid, y4 + max(3.8 * s, 0.55 * (next_y0 - y4))))
-
-    xa = max(0, int(round(sx0 - 1.2 * s)))
-    xb = min(bw.shape[1], int(round(sx1 + 0.5 * s)))
-    row_ink = (bw[:, xa:xb] > 0).sum(axis=1)
-    max_footer_ceil = 0.935 * page_h
-    start_scan = min(page_h - 1, int(round(y4 + 1.4 * s)))
-    stop_scan = min(int(round(max_footer_ceil)), int(round(y4 + 4.0 * s)))
-    min_blank_run = max(3, int(round(1.15 * s)))
-
-    blank_run = 0
-    for y in range(start_scan, stop_scan + 1):
-        if row_ink[y] <= max(2, int(round(0.004 * (xb - xa)))):
-            blank_run += 1
-            if blank_run >= min_blank_run:
-                return float(min(max_footer_ceil, y - blank_run // 2))
-        else:
-            blank_run = 0
-
-    return float(min(max_footer_ceil, y4 + 3.5 * s))
-
-
 def detect_systems_on_page(
     page: PageImage,
     global_start_index: int = 0,
     cfg: Config = Config(),
+    ownership_out: dict[int, PageOwnership] | None = None,
 ) -> list[System]:
     """Detect all 5-line systems on a page, or mark it as a title page."""
     bw = binarize_gray(page.gray)
@@ -452,22 +380,6 @@ def detect_systems_on_page(
     systems: list[System] = []
     for idx, (lines, s_sys, sx0, sx1, slope) in enumerate(detected_staves):
         y0, y4 = lines[0], lines[4]
-        prev_y4 = detected_staves[idx - 1][0][4] if idx > 0 else None
-        next_y0 = detected_staves[idx + 1][0][0] if idx < len(detected_staves) - 1 else None
-        crop_y0 = _find_top_crop_bound(
-            bw, y0, s_sys, h, sx0, sx1, is_first_on_page=(idx == 0), prev_y4=prev_y4
-        )
-        crop_y1 = _find_bottom_crop_bound(
-            bw,
-            y4,
-            s_sys,
-            h,
-            sx0,
-            sx1,
-            is_last_on_page=(idx == len(detected_staves) - 1),
-            next_y0=next_y0,
-        )
-
         systems.append(
             System(
                 orig_page=page.page_number,
@@ -477,24 +389,35 @@ def detect_systems_on_page(
                 staff_space=s_sys,
                 staff_x0=sx0,
                 staff_x1=sx1,
-                crop_y0=float(crop_y0),
-                crop_y1=float(crop_y1),
+                crop_y0=float(max(0.0, y0 - 2.0 * s_sys)),
+                crop_y1=float(min(float(h), y4 + 2.0 * s_sys)),
                 content_x0=sx0 + 4.0 * s_sys,
                 staff_slope=slope,
             )
         )
+
+    ownership = compute_page_staff_ownership(page, systems)
+    if ownership_out is not None:
+        ownership_out[page.page_number] = ownership
+    for sys_obj, (ya, yb) in zip(systems, ownership.crop_bounds):
+        sys_obj.crop_y0 = float(ya)
+        sys_obj.crop_y1 = float(yb)
     return systems
 
 
 def detect_all_systems(
     pages: list[PageImage],
     cfg: Config = Config(),
+    ownership_out: dict[int, PageOwnership] | None = None,
 ) -> list[System]:
     """Detect systems across all pages and return flat list in reading order."""
     all_systems: list[System] = []
     for page in pages:
         sys_list = detect_systems_on_page(
-            page, global_start_index=len(all_systems), cfg=cfg
+            page,
+            global_start_index=len(all_systems),
+            cfg=cfg,
+            ownership_out=ownership_out,
         )
         all_systems.extend(sys_list)
     return all_systems

@@ -175,8 +175,8 @@ def test_midline_fragments_standalone_aligned_with_engraved_clef_key(tmp_path: P
 
     # Halve usable page height via tighter top/bottom margins to split across 2+ pages at 100% scale
     split_cfg = Config(
-        top_margin_frac=0.20,
-        bottom_margin_frac=0.20,
+        top_margin_frac=0.25,
+        bottom_margin_frac=0.25,
         min_lines_normal_page=4,
         target_lines_per_page=5,
         penalty_mid_line_cut=25.0,

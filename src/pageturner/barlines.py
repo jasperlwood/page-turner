@@ -580,6 +580,107 @@ def detect_printed_system_bar_number(
     return (val, conf, abs_bbox)
 
 
+def detect_printed_bar_number_presence(
+    page: PageImage,
+    system: System,
+    owner_map: np.ndarray | None = None,
+    local_idx: int | None = None,
+) -> tuple[bool, BBox | None]:
+    """Check whether an intact printed bar number is visually present above top-left staff start.
+
+    Unlike `detect_printed_system_bar_number` (which requires strict template OCR confidence
+    for bar-count anchor verification), this checks visually for 1-3 digit-sized dark glyphs
+    owned by `system` in the bar-number zone so every line ends up with exactly one bar number.
+    """
+    if system.printed_bar_number_bbox is not None:
+        return (True, system.printed_bar_number_bbox)
+
+    s = system.staff_space
+    h, w = page.gray.shape
+    x0 = max(0, int(round(system.staff_x0 - 1.0 * s)))
+    x1 = min(w, int(round(system.staff_x0 + 2.8 * s)))
+    y0 = max(0, int(round(system.line_ys[0] - 3.6 * s)))
+    y1 = min(h, int(round(system.line_ys[0] + 0.35 * s)))
+    if x1 <= x0 + 2 or y1 <= y0 + 4:
+        return (False, None)
+
+    crop = page.gray[y0:y1, x0:x1]
+    bw = (crop < 215).astype(np.uint8) * 255
+    if owner_map is not None and local_idx is not None:
+        own_sub = owner_map[y0:y1, x0:x1]
+        bw[own_sub != local_idx] = 0
+
+    staff_top_rel = int(round(system.line_ys[0])) - y0
+    clear_bot_rel = staff_top_rel - max(2, int(round(0.35 * s)))
+    min_h = max(4.0, 0.38 * s)
+    max_h = max(min_h + 3.0, 1.55 * s)
+    min_w = max(2.0, 0.12 * s)
+    max_w = max(6.0, 1.25 * s)
+    min_area = max(4, int(round(0.06 * s * s)))
+
+    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    cands: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, n_lbl):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        if (cy + ch) > clear_bot_rel:
+            continue
+        if not (min_h <= ch <= max_h and min_w <= cw <= max_w and area >= min_area):
+            continue
+        cands.append((cx, cy, cw, ch))
+
+    if not cands:
+        return (False, None)
+
+    cands.sort(key=lambda c: c[0])
+    clusters: list[list[tuple[int, int, int, int]]] = []
+    for c in cands:
+        placed = False
+        for cl in clusters:
+            last = cl[-1]
+            same_y = abs((c[1] + c[3]) - (last[1] + last[3])) <= 0.40 * s
+            close_x = -0.25 * s <= (c[0] - (last[0] + last[2])) <= 0.85 * s
+            if same_y and close_x:
+                cl.append(c)
+                placed = True
+                break
+        if not placed:
+            clusters.append([c])
+
+    best_bbox: BBox | None = None
+    best_dist = 1e9
+    for cl in clusters:
+        if not (1 <= len(cl) <= 4):
+            continue
+        if len(cl) > 1:
+            hs = [c[3] for c in cl]
+            if min(hs) / float(max(1, max(hs))) < 0.60:
+                continue
+        else:
+            # Reject isolated tiny punctuation/accent ticks
+            if cl[0][2] < 0.18 * s and cl[0][3] < 0.50 * s:
+                continue
+        gx0 = min(c[0] for c in cl)
+        gy0 = min(c[1] for c in cl)
+        gx1 = max(c[0] + c[2] for c in cl)
+        gy1 = max(c[1] + c[3] for c in cl)
+        if (gx1 - gx0) > 3.2 * s or (gy1 - gy0) > 1.65 * s:
+            continue
+        abs_x0 = float(x0 + gx0)
+        if abs_x0 > system.staff_x0 + 1.5 * s:
+            continue
+        abs_y0 = float(y0 + gy0)
+        abs_x1 = float(x0 + gx1)
+        abs_y1 = float(y0 + gy1)
+        dist = abs(abs_x0 - system.staff_x0) + 0.3 * abs((system.line_ys[0] - abs_y1) - 2.3 * s)
+        if dist < best_dist:
+            best_dist = dist
+            best_bbox = BBox(abs_x0, abs_y0, abs_x1, abs_y1)
+
+    if best_bbox is None:
+        return (False, None)
+    return (True, best_bbox)
+
+
 def _detect_movement_heading_above(
     page: PageImage,
     system: System,

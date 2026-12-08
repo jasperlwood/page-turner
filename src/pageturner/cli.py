@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from pageturner.barlines import (
+    detect_printed_bar_number_presence,
     detect_printed_system_bar_number,
     detect_system_barlines,
     reconcile_movements_and_bar_numbers,
@@ -25,7 +26,9 @@ from pageturner.fixes import (
     resolve_fixes,
     resolve_fixes_path,
 )
+from pageturner.integrity import ImageIntegrityError
 from pageturner.layout import MissingClefKeyHeaderError, compose_output_pdf
+from pageturner.ownership import compute_page_staff_ownership
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
@@ -85,11 +88,13 @@ def run_pipeline(
         movements = cached["movements"]
         previous_run = cached["previous_run"]
         header_library = {}
+        ownership_map = None
     else:
         cache_used = False
         previous_run = None
-        # Step 1b: Detect systems / title page
-        systems = detect_all_systems(pages, cfg=active_cfg)
+        # Step 1b: Detect systems / title page (capturing per-page ownership once)
+        ownership_map = {}
+        systems = detect_all_systems(pages, cfg=active_cfg, ownership_out=ownership_map)
         if not systems:
             raise RuntimeError(f"No musical systems detected in {pdf_path.name}")
 
@@ -97,10 +102,18 @@ def run_pipeline(
         page_map = {p.page_number: p for p in pages}
         for sys in systems:
             page = page_map[sys.orig_page]
+            own = ownership_map[sys.orig_page]
+            local_k = sys.orig_system - 1
             sys.barlines = detect_system_barlines(page, sys, cfg=active_cfg)
             pnum, _, p_bbox = detect_printed_system_bar_number(page, sys, cfg=active_cfg)
             sys.printed_bar_number = pnum
             sys.printed_bar_number_bbox = p_bbox
+            has_vis, vis_bbox = detect_printed_bar_number_presence(
+                page, sys, owner_map=own.owner_map, local_idx=local_k
+            )
+            sys.has_printed_bar_number = has_vis
+            if sys.printed_bar_number_bbox is None and vis_bbox is not None:
+                sys.printed_bar_number_bbox = vis_bbox
 
         # Step 3: Detect symbols, rests, holds, beams, clefs, key signatures
         header_library = analyze_systems_symbols(pages, systems, cfg=active_cfg)
@@ -131,8 +144,9 @@ def run_pipeline(
     # Pre-render bar-count check (fail loudly before writing output PDF)
     verify_bar_counts(systems, page_plans, movements)
 
-    # Step 5 & 6a: Compose output PDF and render missing bar numbers
+    # Step 5 & 6a: Compose output PDF, verify pixel-exact integrity, and render missing bar numbers
     out_pdf_path = out_path / f"{stem}_ipad.pdf"
+    integrity_summary: dict = {}
     rendered_metrics, flagged_crossings, max_x_dev_px = compose_output_pdf(
         pages=pages,
         systems=systems,
@@ -140,6 +154,8 @@ def run_pipeline(
         header_library=header_library,
         out_pdf_path=out_pdf_path,
         cfg=active_cfg,
+        integrity_out=integrity_summary,
+        ownership_by_page=ownership_map,
     )
 
     # Step 6b: Independent post-render bar-count verification
@@ -166,6 +182,7 @@ def run_pipeline(
         fixes_file=fixes_path.name if fixes_path is not None else None,
         applied_fixes=resolved_fixes.applied_lines if resolved_fixes is not None else None,
         previous_run=previous_run,
+        integrity_summary=integrity_summary,
     )
     json_path, md_path = write_reports(out_path, stem, report_data)
     save_analysis_cache(
@@ -258,6 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     except FixesError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 5
+    except ImageIntegrityError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 6
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
