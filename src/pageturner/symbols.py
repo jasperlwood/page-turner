@@ -414,6 +414,8 @@ def _analyze_measure_contents(
     n_ab, _, st_ab, _ = cv2.connectedComponentsWithStats(ab_bw, connectivity=8)
 
     def _is_isolated_multibar_numeral(bb: BBox) -> bool:
+        if bb.y0 <= 1.0:
+            return False
         cx_frac = bb.cx / float(max(1, xb - xa))
         if not (0.14 <= cx_frac <= 0.86):
             return False
@@ -502,8 +504,8 @@ def _analyze_measure_contents(
                     multibar_count = cnt
 
     # Style C (Henle/classical vertical breve/longa rest blocks instead of wide H-bars):
-    # Isolated tall numeral above staff centered over a low-density measure whose ink sits
-    # predominantly in the middle band [y1..y3] rather than top/bottom staff edges.
+    # Isolated tall numeral above staff centered over a local column window whose ink sits
+    # predominantly in the middle band [y1..y3] (handles trailing cue clefs inside the measure).
     if (
         not has_multibar_rest
         and tall_cnt is not None
@@ -516,19 +518,24 @@ def _analyze_measure_contents(
         st1 = min(clean.shape[0], int(round(rel_ys[1])))
         st3 = min(clean.shape[0], int(round(rel_ys[3])))
         st4 = min(clean.shape[0], int(round(rel_ys[4])) + 1)
-        top_band = clean[st0:st1, :]
-        mid_band = clean[st1:st3, :]
-        bot_band = clean[st3:st4, :]
+        wx0 = max(0, int(round(tall_bb.cx - 1.5 * s)))
+        wx1 = min(mw, int(round(tall_bb.cx + 1.5 * s)))
+        if wx1 <= wx0 + 2:
+            wx0, wx1 = 0, mw
+        top_band = clean[st0:st1, wx0:wx1]
+        mid_band = clean[st1:st3, wx0:wx1]
+        bot_band = clean[st3:st4, wx0:wx1]
+        win_staff = clean[st0:st4, wx0:wx1]
         top_dens = float((top_band > 0).mean()) if top_band.size > 0 else 1.0
         mid_dens = float((mid_band > 0).mean()) if mid_band.size > 0 else 0.0
         bot_dens = float((bot_band > 0).mean()) if bot_band.size > 0 else 1.0
-        tot_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 1.0
+        tot_dens = float((win_staff > 0).mean()) if win_staff.size > 0 else 1.0
         if (
             top_dens < 0.085
             and bot_dens < 0.075
-            and tot_dens < 0.125
-            and mid_dens >= 0.025
-            and mid_dens >= 1.45 * max(top_dens, bot_dens, 0.01)
+            and tot_dens < 0.16
+            and mid_dens >= 0.035
+            and mid_dens >= 1.55 * max(top_dens, bot_dens, 0.01)
         ):
             has_multibar_rest = True
             multibar_count = tall_cnt
@@ -536,12 +543,13 @@ def _analyze_measure_contents(
     # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2)
     has_whole_rest = False
     has_half_rest = False
+    max_rest_h = cfg.whole_half_rest_max_height_s * s + 1.0
     num_l, _, stats, _ = cv2.connectedComponentsWithStats(staff_clean, connectivity=8)
     for lbl in range(1, num_l):
         rx, ry, rw, rh, area = [int(v) for v in stats[lbl]]
         if (
             cfg.whole_half_rest_min_width_s * s <= rw <= cfg.whole_half_rest_max_width_s * s
-            and cfg.whole_half_rest_min_height_s * s <= rh <= cfg.whole_half_rest_max_height_s * s
+            and cfg.whole_half_rest_min_height_s * s <= rh <= max_rest_h
             and area >= 0.55 * rw * rh
         ):
             abs_cy = y0 + ry + 0.5 * rh
@@ -698,8 +706,12 @@ def analyze_systems_symbols(
         measures: list[Measure] = []
         for idx, bar in enumerate(non_start_bars):
             right_x = bar.x
-            if idx == 0 and (right_x - left_x) < 1.2 * s:
-                # Skip tiny spurious barline right inside time signature
+            if idx == 0 and (
+                (right_x - left_x) < 1.2 * s
+                or (bar.kind == "repeat_start" and (right_x - left_x) <= 2.6 * s)
+            ):
+                # Skip tiny spurious barline inside time signature or opening '|:' repeat sign
+                left_x = max(left_x, right_x)
                 continue
             info = _analyze_measure_contents(
                 page.gray, bw, sys, left_x, right_x, cfg

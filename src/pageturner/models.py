@@ -189,6 +189,7 @@ class TurnCandidate:
     is_original_page_end: bool = False
     clef_in_force: str = "treble"
     key_in_force: int = 0
+    is_good_rest_turn: bool = False
     score: float = 0.0
     reason: str = ""
     flags: tuple[str, ...] = ()
@@ -232,6 +233,7 @@ class PagePlan:
     system_gap_px: float
     lines: list[LineSlice]
     turn_after: Optional[TurnCandidate] = None
+    scale_reason: str = ""
 
 
 @dataclass

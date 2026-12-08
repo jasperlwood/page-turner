@@ -76,11 +76,14 @@ class Config:
     score_partial_rest: float = 24.0
     score_original_good_turn_bonus: float = 14.0
     penalty_mid_line_cut: float = -22.0
-    penalty_running_passage: float = -130.0
+    penalty_running_passage: float = -180.0
     penalty_inside_repeat: float = -85.0
     penalty_short_page_per_line: float = -20.0
-    penalty_scale_below_one: float = -160.0
+    penalty_sub4_page: float = -1000.0
+    penalty_scaled_page_base: float = -210.0
+    penalty_scale_below_one: float = -200.0
     penalty_page_count: float = -105.0
+    min_lines_without_scaling: int = 4
     min_lines_normal_page: int = 8
     target_lines_per_page: int = 11
     min_half_line_width_frac: float = 0.14

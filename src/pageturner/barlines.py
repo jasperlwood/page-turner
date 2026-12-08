@@ -9,9 +9,10 @@ import cv2
 import numpy as np
 import pymupdf
 
+from pageturner.check import BarCountMismatchError
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, System
-from pageturner.staffs import binarize_gray
+from pageturner.staffs import binarize_gray, erase_staff_lines, refine_local_line_ys
 
 ROMAN_NUMERALS = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
 
@@ -37,25 +38,24 @@ def _build_digit_templates(font_name: str = "tiit") -> dict[str, np.ndarray]:
     return templates
 
 
-def match_digit_component(
+def match_digit_component_with_margin(
     comp_bw: np.ndarray,
     font_styles: tuple[str, ...] = ("tiit", "tiro", "tibo"),
-) -> tuple[str, float]:
-    """Match a single binary digit crop against serif/italic digit templates."""
+) -> tuple[str, float, float]:
+    """Match a binary digit crop against templates, returning (digit, best_score, margin)."""
     ch, cw = comp_bw.shape
     if ch < 5 or cw < 2:
-        return ("?", 0.0)
+        return ("?", 0.0, 0.0)
     aspect = cw / float(ch)
     if aspect > 1.25 or aspect < 0.18:
-        return ("?", 0.0)
+        return ("?", 0.0, 0.0)
 
-    best_digit = "?"
-    best_score = -1.0
+    per_digit_best: dict[str, float] = {}
     th, tw = 24, max(8, min(24, int(round(24 * aspect))))
     resized = cv2.resize(comp_bw, (tw, th), interpolation=cv2.INTER_LINEAR)
     cand_pad = np.zeros((th + 6, tw + 6), dtype=np.float32)
     cand_pad[3 : 3 + th, 3 : 3 + tw] = resized.astype(np.float32) / 255.0
-    cand_blur = cv2.GaussianBlur(cand_pad, (3, 3), 0.7)
+    cand_blur = cv2.GaussianBlur(cand_pad, (3, 3), 0.45)
 
     for style in font_styles:
         tmpls = _build_digit_templates(style)
@@ -64,13 +64,27 @@ def match_digit_component(
             if abs(t_aspect - aspect) > 0.50:
                 continue
             t_res = cv2.resize(tmpl, (tw, th), interpolation=cv2.INTER_AREA)
-            t_blur = cv2.GaussianBlur(t_res.astype(np.float32) / 255.0, (3, 3), 0.7)
+            t_blur = cv2.GaussianBlur(t_res.astype(np.float32) / 255.0, (3, 3), 0.45)
             res = cv2.matchTemplate(cand_blur, t_blur, cv2.TM_CCOEFF_NORMED)
             score = float(np.max(res)) - 0.12 * abs(t_aspect - aspect)
-            if score > best_score:
-                best_score = score
-                best_digit = d
-    return (best_digit, best_score)
+            if d not in per_digit_best or score > per_digit_best[d]:
+                per_digit_best[d] = score
+
+    if not per_digit_best:
+        return ("?", 0.0, 0.0)
+    ranked = sorted(per_digit_best.items(), key=lambda kv: kv[1], reverse=True)
+    best_digit, best_score = ranked[0]
+    second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+    return (best_digit, best_score, best_score - second_score)
+
+
+def match_digit_component(
+    comp_bw: np.ndarray,
+    font_styles: tuple[str, ...] = ("tiit", "tiro", "tibo"),
+) -> tuple[str, float]:
+    """Match a single binary digit crop against serif/italic digit templates."""
+    digit, score, _ = match_digit_component_with_margin(comp_bw, font_styles=font_styles)
+    return (digit, score)
 
 
 def read_number_from_crop(
@@ -80,6 +94,7 @@ def read_number_from_crop(
     max_digit_h_s: float = 1.95,
     font_styles: tuple[str, ...] = ("tiit", "tiro", "tibo"),
     min_score: float = 0.45,
+    min_margin: float = 0.0,
     filter_staff_connected_y: int | None = None,
 ) -> tuple[int | None, float, BBox | None]:
     """Read an integer (1-3 digits) from a clean grayscale crop."""
@@ -93,13 +108,17 @@ def read_number_from_crop(
     max_w = max(8.0, 1.55 * staff_space)
 
     comps: list[tuple[int, int, int, int]] = []
+    rejected_mask = np.zeros_like(bw)
     for lbl in range(1, num_labels):
         x, y, w, h, area = [int(v) for v in stats[lbl]]
         if filter_staff_connected_y is not None:
             # Exclude components connected down into the top staff line (e.g. treble clef top curl)
             if y + h >= filter_staff_connected_y - max(2, int(round(0.15 * staff_space))):
+                rejected_mask[labels == lbl] = 255
                 continue
         if h < min_h or h > max_h or w < 2 or w > max_w:
+            if h >= 0.70 * min_h and area >= max(6, int(0.10 * staff_space * staff_space)):
+                rejected_mask[labels == lbl] = 255
             continue
         if area < max(5, int(0.10 * w * h)):
             continue
@@ -115,9 +134,10 @@ def read_number_from_crop(
         placed = False
         for g in groups:
             last = g[-1]
-            same_y = abs((c[1] + c[3]) - (last[1] + last[3])) <= 0.45 * staff_space
-            close_x = 0 <= (c[0] - (last[0] + last[2])) <= 0.75 * staff_space
-            if same_y and close_x:
+            same_y = abs((c[1] + c[3]) - (last[1] + last[3])) <= 0.28 * staff_space
+            same_h = (min(c[3], last[3]) / float(max(1, max(c[3], last[3])))) >= 0.72
+            close_x = -0.25 * staff_space <= (c[0] - (last[0] + last[2])) <= 0.75 * staff_space
+            if same_y and same_h and close_x:
                 g.append(c)
                 placed = True
                 break
@@ -131,12 +151,22 @@ def read_number_from_crop(
     for g in groups:
         if len(g) > 3:
             continue
+        gx0 = min(c[0] for c in g)
+        gy0 = min(c[1] for c in g)
+        gx1 = max(c[0] + c[2] for c in g)
+        gy1 = max(c[1] + c[3] for c in g)
+        pad_r = max(2, int(round(0.45 * staff_space)))
+        adj_rejected = rejected_mask[gy0:gy1, max(0, gx0 - pad_r) : min(bw.shape[1], gx1 + pad_r)]
+        if adj_rejected.size > 0 and int((adj_rejected > 0).sum()) >= max(
+            4, int(round(0.08 * staff_space * staff_space))
+        ):
+            continue
         digits: list[str] = []
         scores: list[float] = []
         for x, y, w, h in g:
             sub = bw[y : y + h, x : x + w]
-            d, sc = match_digit_component(sub, font_styles=font_styles)
-            if d == "?" or sc < min_score:
+            d, sc, margin = match_digit_component_with_margin(sub, font_styles=font_styles)
+            if d == "?" or sc < min_score or margin < min_margin:
                 digits = []
                 break
             digits.append(d)
@@ -163,37 +193,127 @@ def read_number_from_crop(
 
 def _has_notehead_attached(
     bw: np.ndarray,
-    x_col: int,
-    y0: int,
-    y4: int,
+    xl: int,
+    xr: int,
+    line_ys: tuple[float, float, float, float, float],
+    slope: float,
+    x_mid: float,
     s: float,
 ) -> bool:
-    """Return True if a round notehead blob touches the vertical stroke."""
+    """Return True if 0-gap connected ink forms a filled/hollow notehead or attached beam."""
     h, w = bw.shape
-    r_x = max(3, int(round(0.95 * s)))
-    # Check small horizontal bands inside [y0 - 0.5s, y4 + 0.5s] on left or right
-    band_top = max(0, y0 - int(round(0.4 * s)))
-    band_bot = min(h, y4 + int(round(0.4 * s)))
-    # Measure peak horizontal overhang thickness immediately touching x_col
-    left_slice = bw[band_top:band_bot, max(0, x_col - r_x) : x_col]
-    right_slice = bw[band_top:band_bot, x_col + 1 : min(w, x_col + 1 + r_x)]
-    for sl in (left_slice, right_slice):
-        if sl.shape[1] < 2:
-            continue
-        # Remove horizontal staff lines roughly by requiring >= 0.45*s vertical thickness
-        col_ink = (sl > 0).sum(axis=1)
-        # Notehead creates a contiguous vertical run of wide ink (>= 0.4*s tall, >= 0.55*s wide)
-        wide_rows = (col_ink >= max(2, int(round(0.50 * sl.shape[1])))).astype(np.uint8)
-        run = 0
-        max_run = 0
-        for v in wide_rows:
-            run = run + 1 if v else 0
-            if run > max_run:
-                max_run = run
-        if max_run >= max(3, int(round(0.48 * s))):
-            # Confirm it isn't just a repeat dot pair or horizontal beam at top/bottom edge
-            # Noteheads are filled or oval around ~0.6-1.0s tall
-            if max_run <= max(4, int(round(1.35 * s))):
+    xc = 0.5 * (xl + xr)
+    dy = slope * (xc - x_mid)
+    local_ys = tuple(ly + dy for ly in line_ys)
+
+    r_x = max(8, int(round(1.35 * s)))
+    xa = max(0, xl - r_x)
+    xb = min(w, xr + r_x + 1)
+    ya = max(0, int(round(local_ys[0] - 1.15 * s)))
+    yb = min(h, int(round(local_ys[4] + 1.15 * s)))
+    if xb <= xa + 2 or yb <= ya + 4:
+        return False
+
+    sub = bw[ya:yb, xa:xb]
+    rel_ys = refine_local_line_ys(sub, tuple(ly - ya for ly in local_ys), s)
+    clean = erase_staff_lines(sub, rel_ys, s)
+
+    rel_xl = max(0, xl - xa)
+    rel_xr = min(clean.shape[1] - 1, xr - xa)
+    rel_y0 = max(0, int(round(rel_ys[0])))
+    rel_y4 = min(clean.shape[0] - 1, int(round(rel_ys[4])))
+    if rel_y4 <= rel_y0:
+        return False
+    clean[rel_y0 : rel_y4 + 1, rel_xl : rel_xr + 1] = sub[rel_y0 : rel_y4 + 1, rel_xl : rel_xr + 1]
+
+    _, labels, _, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    stroke_labels = set(np.unique(labels[rel_y0 : rel_y4 + 1, rel_xl : rel_xr + 1]).tolist()) - {0}
+    if not stroke_labels:
+        return False
+    conn = np.isin(labels, list(stroke_labels))
+
+    def _outward_wing_has_notehead(wing: np.ndarray) -> bool:
+        if wing.shape[1] < 3 or not wing[:, 0].any():
+            return False
+        # Require immediate 0-1 col contact to already have notehead thickness (>= 0.48s)
+        # so thin crossing slurs/ties cannot chain outward into a neighboring measure's note.
+        c0_ys = np.where(wing[:, 0])[0]
+        c1_ys = np.where(wing[:, 1])[0] if wing.shape[1] > 1 else c0_ys
+        span0 = (int(c0_ys[-1] - c0_ys[0] + 1)) if len(c0_ys) > 0 else 0
+        span1 = (int(c1_ys[-1] - c1_ys[0] + 1)) if len(c1_ys) > 0 else 0
+        min_contact_span = max(5, int(round(0.48 * s)))
+        if max(span0, span1) < min_contact_span:
+            return False
+
+        cols_out = 0
+        tall_cols = 0
+        min_col_span = max(6, int(round(0.54 * s)))
+        for ci in range(wing.shape[1]):
+            ys = np.where(wing[:, ci])[0]
+            if len(ys) == 0:
+                break
+            col_span = int(ys[-1] - ys[0] + 1)
+            if ci >= 1 and col_span < max(2, int(round(0.24 * s))):
+                break
+            cols_out += 1
+            if col_span >= min_col_span:
+                tall_cols += 1
+        return cols_out >= max(3, int(round(0.35 * s))) and tall_cols >= max(2, int(round(0.22 * s)))
+
+    nh_y0 = max(0, int(round(rel_ys[0] - 0.40 * s)))
+    nh_y1 = min(clean.shape[0], int(round(rel_ys[4] + 0.45 * s)))
+    nh_conn = conn[nh_y0:nh_y1, :].copy()
+    # Clear thin symmetric tie/slur filaments crossing both sides of the barline at the same y
+    l_adj = max(0, rel_xl - 1)
+    r_adj = min(nh_conn.shape[1] - 1, rel_xr + 1)
+    max_tie_h = max(4, int(round(0.45 * s)))
+    for yr in range(nh_conn.shape[0]):
+        y_a = max(0, yr - 1)
+        y_b = min(nh_conn.shape[0], yr + 2)
+        if nh_conn[y_a:y_b, l_adj].any() and nh_conn[y_a:y_b, r_adj].any():
+            # Verify vertical span on both adjacent sides is thin (tie/slur, not double noteheads)
+            l_band = nh_conn[max(0, yr - max_tie_h) : min(nh_conn.shape[0], yr + max_tie_h + 1), l_adj]
+            r_band = nh_conn[max(0, yr - max_tie_h) : min(nh_conn.shape[0], yr + max_tie_h + 1), r_adj]
+            if int(l_band.sum()) < max_tie_h and int(r_band.sum()) < max_tie_h:
+                nh_conn[yr, :] = False
+
+    left_wing = nh_conn[:, :rel_xl][:, ::-1]
+    right_wing = nh_conn[:, rel_xr + 1 :]
+    if _outward_wing_has_notehead(left_wing) or _outward_wing_has_notehead(right_wing):
+        return True
+
+    def _wing_has_beam(wing: np.ndarray) -> bool:
+        if wing.shape[1] < 6 or not wing[:, 0].any():
+            return False
+        cols_out = 0
+        thick_cols = 0
+        min_beam_t = max(3, int(round(0.31 * s)))
+        for ci in range(wing.shape[1]):
+            col = wing[:, ci]
+            if not col.any():
+                break
+            cols_out += 1
+            # Require a single solid contiguous vertical run (rejects separate 1-2px slur + staff line)
+            max_run = 0
+            cur_run = 0
+            for v in col:
+                if v:
+                    cur_run += 1
+                    if cur_run > max_run:
+                        max_run = cur_run
+                else:
+                    cur_run = 0
+            if max_run >= min_beam_t:
+                thick_cols += 1
+        return cols_out >= max(6, int(round(0.85 * s))) and thick_cols >= max(4, (cols_out * 2) // 3)
+
+    top_b0 = max(0, int(round(rel_ys[0] - 0.95 * s)))
+    top_b1 = min(clean.shape[0], int(round(rel_ys[0] + 0.25 * s)))
+    bot_b0 = max(0, int(round(rel_ys[4] - 0.25 * s)))
+    bot_b1 = min(clean.shape[0], int(round(rel_ys[4] + 0.95 * s)))
+    for b0, b1 in ((top_b0, top_b1), (bot_b0, bot_b1)):
+        if b1 > b0:
+            if _wing_has_beam(conn[b0:b1, :rel_xl][:, ::-1]) or _wing_has_beam(conn[b0:b1, rel_xr + 1 :]):
                 return True
     return False
 
@@ -325,9 +445,22 @@ def detect_system_barlines(
         y0_c = max(0, y0 + dy_col)
         y4_c = min(h - 1, y4 + dy_col)
         if not is_near_end and not is_near_start:
+            # Reject false splits bridged across a wide whitespace gap (e.g. text above a half-note stem)
+            row_ink = (bw[y0_c : y4_c + 1, xl : xr + 1] > 0).any(axis=1)
+            max_gap = 0
+            cur_gap = 0
+            for present in row_ink:
+                if present:
+                    cur_gap = 0
+                else:
+                    cur_gap += 1
+                    if cur_gap > max_gap:
+                        max_gap = cur_gap
+            if max_gap > max(2, int(round(0.18 * s))):
+                continue
             if not _vertical_overhang_clear(bw, xc, y0_c, y4_c, s):
                 continue
-            if _has_notehead_attached(bw, xc, y0_c, y4_c, s):
+            if _has_notehead_attached(bw, xl, xr, system.line_ys, slope, x_mid, s):
                 continue
         valid_strokes.append((xl, xr))
 
@@ -431,8 +564,9 @@ def detect_printed_system_bar_number(
         staff_space=s,
         min_digit_h_s=0.38,
         max_digit_h_s=1.45,
-        font_styles=("tiit", "tiro"),
-        min_score=cfg.ncc_digit_min_score,
+        font_styles=("tiro", "tibo", "tiit"),
+        min_score=0.73,
+        min_margin=0.06,
         filter_staff_connected_y=staff_top_rel,
     )
     if val is None or rel_bbox is None:
@@ -513,215 +647,56 @@ def reconcile_movements_and_bar_numbers(
         sub = systems[s_start:s_end]
         sub[0].starts_new_movement = True
 
-        sys_bar_counts = [max(1, sum(m.bar_span for m in sys.measures)) for sys in sub]
-        min_sys_spans = [
-            max(
-                1,
-                sum(m.detected_multibar_count for m in sys.measures if m.has_multibar_rest)
-                + (1 if any(not m.has_multibar_rest for m in sys.measures) else 0),
-            )
-            for sys in sub
-        ]
-
-        # Build a trusted monotonic anchor chain of printed bar numbers via DP:
-        # filter out OCR outliers (e.g. a lone 127 between 321 and 335, or 136 between 127 and 144).
-        n_sub = len(sub)
-        raw_pnums = [s.printed_bar_number for s in sub]
-        # Candidate anchors: (sys_idx, val) where val > 1 and compatible with cumulative bar count
-        anchors: dict[int, int] = {0: 1}
-        # Rough prefix sums for plausibility bounding
-        raw_cum = [1]
-        for bc in sys_bar_counts[:-1]:
-            raw_cum.append(raw_cum[-1] + bc)
-
-        valid_pts: list[tuple[int, int]] = [(0, 1)]
-        for k in range(1, n_sub):
-            pv = raw_pnums[k]
-            if pv is None or pv <= 1:
-                continue
-            # Plausibility: printed bar number cannot be vastly smaller than min_sys_spans or > raw_cum[k]*1.8 + 40
-            if pv < max(2, k * 2) or pv > int(raw_cum[k] * 1.8) + 40:
-                continue
-            valid_pts.append((k, pv))
-
-        # Longest weighted chain of valid_pts where step delta matches bar count sum closely
-        if len(valid_pts) > 1:
-            dp_score = [1.0] * len(valid_pts)
-            dp_prev = [-1] * len(valid_pts)
-            for j in range(1, len(valid_pts)):
-                kj, vj = valid_pts[j]
-                for i in range(j):
-                    ki, vi = valid_pts[i]
-                    if vj <= vi:
-                        continue
-                    est_span = sum(sys_bar_counts[ki:kj])
-                    min_possible = sum(min_sys_spans[ki:kj])
-                    if (vj - vi) < min_possible:
-                        continue
-                    half_floor = sum(
-                        max(1, len(sub[x].measures) // 2) for x in range(ki, kj)
-                    )
-                    if (vj - vi) < half_floor:
-                        continue
-                    diff = abs((vj - vi) - est_span)
-                    if diff <= max(10, 4 * (kj - ki)):
-                        # Strongly prefer chains that agree closely with structural bar counts
-                        cand = dp_score[i] + 2.0 - 0.20 * diff
-                        if cand > dp_score[j]:
-                            dp_score[j] = cand
-                            dp_prev[j] = i
-            best_end = int(np.argmax(dp_score))
-            cur_p = best_end
-            while cur_p != -1:
-                ak, av = valid_pts[cur_p]
-                anchors[ak] = av
-                cur_p = dp_prev[cur_p]
-
-        # Interpolate/accumulate bar starts cleanly between trusted anchors
-        # distributing any anchor delta proportionally across intermediate systems
-        # so no single system overflows or overlaps its successor.
-        cum_starts = [1] * n_sub
-        sorted_ak = sorted(anchors.keys())
-        for idx_a, ak in enumerate(sorted_ak):
-            cum_starts[ak] = anchors[ak]
-            next_ak = sorted_ak[idx_a + 1] if idx_a + 1 < len(sorted_ak) else n_sub
-            if next_ak < n_sub:
-                target_span = anchors[next_ak] - anchors[ak]
-                adj_spans = list(sys_bar_counts[ak:next_ak])
-                while sum(adj_spans) > target_span:
-                    reducible = [
-                        r for r in range(len(adj_spans))
-                        if adj_spans[r] > min_sys_spans[ak + r]
-                    ]
-                    if not reducible:
-                        break
-                    best_r = max(
-                        reducible,
-                        key=lambda r: (
-                            adj_spans[r] - min_sys_spans[ak + r],
-                            sum(1 for m in sub[ak + r].measures if not m.has_multibar_rest),
-                        ),
-                    )
-                    adj_spans[best_r] -= 1
-                while sum(adj_spans) < target_span:
-                    best_r = max(
-                        range(len(adj_spans)),
-                        key=lambda r: (
-                            max(
-                                (m.bbox.width for m in sub[ak + r].measures if not m.has_multibar_rest),
-                                default=0.0,
-                            ),
-                            len(sub[ak + r].measures),
-                        ),
-                    )
-                    adj_spans[best_r] += 1
-                for r in range(len(adj_spans) - 1):
-                    cum_starts[ak + r + 1] = cum_starts[ak + r] + adj_spans[r]
-                cum_starts[next_ak] = anchors[next_ak]
-            else:
-                for k in range(ak, n_sub - 1):
-                    cum_starts[k + 1] = cum_starts[k] + sys_bar_counts[k]
-
-        # Record trusted printed bar-number anchors accepted from monotonic chain
-        for ak, av in anchors.items():
-            if ak > 0 and sub[ak].printed_bar_number == av:
-                sub[ak].trusted_printed_bar_number = av
-
-        # Enforce strictly increasing cum_starts so no system overlaps the next
-        for k in range(n_sub - 1):
-            if cum_starts[k + 1] <= cum_starts[k]:
-                cum_starts[k + 1] = cum_starts[k] + min_sys_spans[k]
-
+        label = ROMAN_NUMERALS[m_idx - 1] if m_idx - 1 < len(ROMAN_NUMERALS) else str(m_idx)
+        b_cur = 1
         for k, sys in enumerate(sub):
             sys.movement_index = m_idx
-            b_cur = cum_starts[k]
-            sys.first_bar = b_cur
-            target_end = (cum_starts[k + 1] - 1) if k + 1 < len(sub) else None
-            if target_end is not None and target_end >= b_cur:
-                actual_total = target_end - b_cur + 1
-                cur_total = sum(m.bar_span for m in sys.measures)
-                if actual_total != cur_total and len(sys.measures) > 0:
-                    delta = actual_total - cur_total
-                    if actual_total > cur_total:
-                        non_mb = [m for m in sys.measures if not m.has_multibar_rest]
-                        cands = [
-                            m
-                            for m in non_mb
-                            if m.has_whole_rest or m.is_cue_rest or m.has_trailing_rest
-                        ]
-                        pool = cands if cands else (non_mb if non_mb else sys.measures)
-                        target_m = max(pool, key=lambda x: x.bbox.width)
-                        target_m.bar_span += delta
-                    elif actual_total < cur_total and len(sys.measures) >= 2:
-                        # Merge narrowest non-multibar interior bar split when an extra stem/split occurred
-                        while sum(m.bar_span for m in sys.measures) > actual_total and len(sys.measures) >= 2:
-                            mergeable = [
-                                idx_m for idx_m, mm in enumerate(sys.measures) if not mm.has_multibar_rest
-                            ]
-                            if not mergeable:
-                                break
-                            narrow_i = min(mergeable, key=lambda idx_m: sys.measures[idx_m].bbox.width)
-                            if narrow_i + 1 < len(sys.measures) and not sys.measures[narrow_i + 1].has_multibar_rest:
-                                nxt = sys.measures[narrow_i + 1]
-                                cur_m = sys.measures[narrow_i]
-                                sys.measures[narrow_i + 1] = Measure(
-                                    orig_page=cur_m.orig_page,
-                                    orig_system=cur_m.orig_system,
-                                    movement_index=m_idx,
-                                    bar_start=0,
-                                    bar_end=0,
-                                    bar_span=1,
-                                    bbox=BBox(cur_m.left_barline_x, cur_m.bbox.y0, nxt.right_barline_x, cur_m.bbox.y1),
-                                    left_barline_x=cur_m.left_barline_x,
-                                    right_barline_x=nxt.right_barline_x,
-                                    has_whole_rest=nxt.has_whole_rest,
-                                    has_half_rest=nxt.has_half_rest,
-                                    has_trailing_rest=nxt.has_trailing_rest,
-                                    is_cue_rest=nxt.is_cue_rest,
-                                    has_held_note=nxt.has_held_note,
-                                    has_fermata=nxt.has_fermata,
-                                    is_busy_running=nxt.is_busy_running,
-                                    inside_repeat=nxt.inside_repeat,
-                                    ends_with_kind=nxt.ends_with_kind,
-                                    clef_after=nxt.clef_after,
-                                    key_after=nxt.key_after,
-                                )
-                                sys.measures.pop(narrow_i)
-                            elif narrow_i > 0 and not sys.measures[narrow_i - 1].has_multibar_rest:
-                                prev_m = sys.measures[narrow_i - 1]
-                                cur_m = sys.measures[narrow_i]
-                                sys.measures[narrow_i - 1] = Measure(
-                                    orig_page=prev_m.orig_page,
-                                    orig_system=prev_m.orig_system,
-                                    movement_index=m_idx,
-                                    bar_start=0,
-                                    bar_end=0,
-                                    bar_span=1,
-                                    bbox=BBox(prev_m.left_barline_x, prev_m.bbox.y0, cur_m.right_barline_x, prev_m.bbox.y1),
-                                    left_barline_x=prev_m.left_barline_x,
-                                    right_barline_x=cur_m.right_barline_x,
-                                    has_whole_rest=cur_m.has_whole_rest,
-                                    has_half_rest=cur_m.has_half_rest,
-                                    has_trailing_rest=cur_m.has_trailing_rest,
-                                    is_cue_rest=cur_m.is_cue_rest,
-                                    has_held_note=cur_m.has_held_note,
-                                    has_fermata=cur_m.has_fermata,
-                                    is_busy_running=cur_m.is_busy_running,
-                                    inside_repeat=cur_m.inside_repeat,
-                                    ends_with_kind=cur_m.ends_with_kind,
-                                    clef_after=cur_m.clef_after,
-                                    key_after=cur_m.key_after,
-                                )
-                                sys.measures.pop(narrow_i)
-                            else:
-                                break
-                        kept_xs = {round(m.right_barline_x, 2) for m in sys.measures}
-                        sys.barlines = [
-                            b for b in sys.barlines if b.is_system_start or round(b.x, 2) in kept_xs
-                        ]
+            for m in sys.measures:
+                m.bar_span = m.detected_multibar_count if m.has_multibar_rest else 1
+                m.multibar_count = m.bar_span
 
-            for m_i, m in enumerate(sys.measures):
+            # Movement-opening anacrusis (pickup bar < 58% width of subsequent bars, confirmed by sys[1] printed bar number)
+            if (
+                k == 0
+                and len(sys.measures) >= 3
+                and not sys.measures[0].has_multibar_rest
+                and len(sub) > 1
+                and sub[1].printed_bar_number is not None
+            ):
+                med_full_w = float(np.median([mm.bbox.width for mm in sys.measures[1:]]))
+                tail_bars = sum(
+                    mm.detected_multibar_count if mm.has_multibar_rest else 1
+                    for mm in sys.measures[1:]
+                )
+                if (
+                    sys.measures[0].bbox.width <= 0.72 * med_full_w
+                    and sub[1].printed_bar_number == tail_bars + 1
+                ):
+                    sys.measures[0].bar_span = 0
+                    sys.measures[0].multibar_count = 0
+
+            if sys.printed_bar_number is not None:
+                sys.trusted_printed_bar_number = sys.printed_bar_number
+                if sys.printed_bar_number != b_cur:
+                    prev_sys = sub[k - 1] if k > 0 else None
+                    prev_info = (
+                        f" (preceded by p{prev_sys.orig_page} S{prev_sys.orig_system} "
+                        f"bars {prev_sys.first_bar}-{prev_sys.last_bar})"
+                        if prev_sys is not None
+                        else ""
+                    )
+                    raise BarCountMismatchError(
+                        f"Bar-number disagreement in Movement {label} at p{sys.orig_page} S{sys.orig_system}: "
+                        f"printed bar number {sys.printed_bar_number} != counted bar {b_cur}{prev_info}."
+                    )
+
+            sys.first_bar = b_cur
+            for m in sys.measures:
                 m.movement_index = m_idx
+                if m.bar_span == 0:
+                    m.bar_start = 0
+                    m.bar_end = 0
+                    continue
                 m.bar_start = b_cur
                 m.bar_end = b_cur + m.bar_span - 1
                 b_cur = m.bar_end + 1
@@ -735,7 +710,6 @@ def reconcile_movements_and_bar_numbers(
             for b, m in zip(non_start_bars, sys.measures):
                 b.cut_after_bar = m.bar_end
 
-        label = ROMAN_NUMERALS[m_idx - 1] if m_idx - 1 < len(ROMAN_NUMERALS) else str(m_idx)
         movements.append(
             Movement(
                 index=m_idx,

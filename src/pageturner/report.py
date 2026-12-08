@@ -28,6 +28,8 @@ def build_report_data(
     flagged_crossings: list[FlaggedCrossing],
     max_x_dev_px: float,
     cfg: Config,
+    mode: str = "auto",
+    requested_turns: str | None = None,
 ) -> dict:
     """Build deterministic report dictionary (facts, coordinates, scales, counts)."""
     music_pages = [p for p in pages if not p.is_title_page]
@@ -36,10 +38,12 @@ def build_report_data(
     align_tol_px = round(cfg.alignment_tolerance_inches * dpi_used, 3)
 
     turns_list: list[dict] = []
-    for plan in page_plans:
+    for p_idx, plan in enumerate(page_plans):
         t = plan.turn_after
         if t is None:
             continue
+        next_plan = page_plans[p_idx + 1] if p_idx + 1 < len(page_plans) else None
+        next_first = next_plan.lines[0] if next_plan and next_plan.lines else None
         turns_list.append(
             {
                 "turn": len(turns_list) + 1,
@@ -48,6 +52,8 @@ def build_report_data(
                 "orig_page": t.orig_page,
                 "orig_system": t.orig_system,
                 "cut_after_bar": t.cut_after_bar,
+                "next_start_movement": next_first.movement_index if next_first else t.movement_index,
+                "next_start_bar": next_first.bar_start if next_first else (t.cut_after_bar + 1),
                 "mid_line": bool(t.mid_line),
                 "score": round(t.score, 2),
                 "reason": t.reason,
@@ -56,10 +62,22 @@ def build_report_data(
             }
         )
 
+    mvt_label_map = {m.index: m.label for m in movements}
     page_scales: list[dict] = []
     for plan in page_plans:
         first_ln = plan.lines[0] if plan.lines else None
         last_ln = plan.lines[-1] if plan.lines else None
+        if first_ln and last_ln:
+            m_first_lbl = mvt_label_map.get(first_ln.movement_index, str(first_ln.movement_index))
+            m_last_lbl = mvt_label_map.get(last_ln.movement_index, str(last_ln.movement_index))
+            if first_ln.movement_index == last_ln.movement_index:
+                bar_span_str = f"Mvt {m_first_lbl} b{first_ln.bar_start}-b{last_ln.bar_end}"
+            else:
+                bar_span_str = (
+                    f"Mvt {m_first_lbl} b{first_ln.bar_start}-Mvt {m_last_lbl} b{last_ln.bar_end}"
+                )
+        else:
+            bar_span_str = ""
         page_scales.append(
             {
                 "output_page": plan.output_page,
@@ -67,7 +85,9 @@ def build_report_data(
                 "line_count": len(plan.lines),
                 "scale": round(plan.scale, 4),
                 "scale_pct": round(plan.scale * 100.0, 2),
+                "scale_reason": plan.scale_reason,
                 "system_gap_px": round(plan.system_gap_px, 2),
+                "bar_span": bar_span_str,
                 "range": (
                     f"p{first_ln.orig_page} S{first_ln.orig_system}..p{last_ln.orig_page} S{last_ln.orig_system}"
                     if first_ln and last_ln
@@ -78,6 +98,8 @@ def build_report_data(
 
     return {
         "source_file": source_name,
+        "mode": mode,
+        "requested_turns": requested_turns,
         "input_pdf_pages": len(pages),
         "title_pages": [p.page_number for p in pages if p.is_title_page],
         "original_music_pages": len(music_pages),
@@ -116,6 +138,8 @@ def format_report_markdown(data: dict) -> str:
         f"# Page Turner Report: `{data['source_file']}`",
         "",
         "## Summary",
+        f"- **Mode:** {data.get('mode', 'auto')}"
+        + (f" (`--turns \"{data['requested_turns']}\"`)" if data.get("requested_turns") else ""),
         f"- **Input PDF pages:** {data['input_pdf_pages']} (title pages: {data['title_pages']}, music pages: {data['original_music_pages']})",
         f"- **Detected systems:** {data['detected_systems']}",
         f"- **Output iPad pages:** {data['output_pages']} ({data['turn_count']} turns)",
@@ -160,15 +184,27 @@ def format_report_markdown(data: dict) -> str:
         [
             "",
             "## Output Page Scales",
-            "| Output Page | Title | Lines | Scale | Original Span |",
-            "|---|---|---:|---:|---|",
+            "| Output Page | Title | Lines | Scale | Original Span | Scale Reason |",
+            "|---|---|---:|---:|---|---|",
         ]
     )
     for p in data["pages"]:
         title_str = "yes" if p["include_title"] else "no"
+        reason_str = p.get("scale_reason") or "—"
         lines.append(
-            f"| {p['output_page']} | {title_str} | {p['line_count']} | {p['scale_pct']:.1f}% | {p['range']} |"
+            f"| {p['output_page']} | {title_str} | {p['line_count']} | {p['scale_pct']:.1f}% | {p['range']} | {reason_str} |"
         )
+
+    scaled_pages = [p for p in data["pages"] if p["scale"] < 1.0 - 1e-6]
+    lines.extend(["", "## Scaled Pages (< 100%)"])
+    if not scaled_pages:
+        lines.append("- None — all pages rendered at 100% scale.")
+    else:
+        for p in scaled_pages:
+            lines.append(
+                f"- Output p.{p['output_page']} ({p['scale_pct']:.1f}%): "
+                f"{p.get('scale_reason') or 'scaled to fit'}"
+            )
 
     lines.extend(["", "## Flagged Markings Crossing a Cut"])
     if not data["flagged_crossings"]:

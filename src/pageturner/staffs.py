@@ -16,6 +16,56 @@ def binarize_gray(gray: np.ndarray) -> np.ndarray:
     return bw
 
 
+def erase_staff_lines(
+    bw_crop: np.ndarray,
+    line_ys_rel: tuple[float, ...],
+    s: float,
+) -> np.ndarray:
+    """Erase horizontal staff lines while preserving crossing stems, notes, and rests."""
+    out = bw_crop.copy()
+    h, w = out.shape
+    probe = max(1, int(round(0.14 * s)))
+    half_t = max(1, int(round(0.08 * s)))
+    for ly in line_ys_rel:
+        yc = int(round(ly))
+        y_top = max(0, yc - half_t)
+        y_bot = min(h, yc + half_t + 1)
+        y_above = max(0, y_top - probe)
+        y_below = min(h - 1, y_bot + probe - 1)
+        above_ink = (bw_crop[y_above:y_top, :] > 0).any(axis=0) if y_top > y_above else np.zeros(w, dtype=bool)
+        below_ink = (bw_crop[y_bot : y_below + 1, :] > 0).any(axis=0) if y_below >= y_bot else np.zeros(w, dtype=bool)
+        erase_cols = ~(above_ink | below_ink)
+        out[y_top:y_bot, erase_cols] = 0
+    return out
+
+
+def refine_local_line_ys(
+    sub_bw: np.ndarray,
+    nominal_rel_ys: tuple[float, ...],
+    s: float,
+) -> tuple[float, ...]:
+    """Refine nominal 5 staff line y-rows within a horizontal sub-crop."""
+    if sub_bw.shape[0] < 5 or sub_bw.shape[1] < 2:
+        return nominal_rel_ys
+    r = max(2, int(round(0.45 * s)))
+    h_sub, w_sub = sub_bw.shape
+    min_hits = 0.40 * w_sub
+    row_sums = (sub_bw > 0).sum(axis=1)
+    refined: list[float] = []
+    for ly in nominal_rel_ys:
+        nom = int(round(ly))
+        r0 = max(0, nom - r)
+        r1 = min(h_sub - 1, nom + r)
+        if r1 >= r0:
+            window = row_sums[r0 : r1 + 1]
+            best_off = int(np.argmax(window))
+            if window[best_off] >= min_hits:
+                refined.append(float(r0 + best_off))
+                continue
+        refined.append(float(ly))
+    return tuple(refined)
+
+
 def _find_horizontal_line_peaks(
     bw: np.ndarray,
     cfg: Config,
@@ -97,6 +147,8 @@ def _fit_five_lines_in_band(
 ) -> tuple[float, float, float, float, float] | None:
     """Fit the best 5-line arithmetic grid inside a candidate peak band."""
     h = len(row_dark)
+    med_win = max(9, int(round(0.008 * h)) | 1)
+    sharp = np.maximum(0.0, row_dark - median_filter(row_dark, size=med_win))
     best_score = -1.0
     best_lines: tuple[float, float, float, float, float] | None = None
 
@@ -129,7 +181,7 @@ def _fit_five_lines_in_band(
                 hi = min(h - 1, int(round(gk + tol * 0.55)))
                 seg = row_dark[lo : hi + 1]
                 local_max = float(np.max(seg))
-                score += local_max
+                score += float(np.max(sharp[lo : hi + 1]))
                 if local_max >= 0.14 * page_w:
                     support_count += 1
                 # Sub-pixel centroid around local max
@@ -145,6 +197,7 @@ def _fit_five_lines_in_band(
             med_d = float(np.median(diffs))
             if np.any(np.abs(diffs - med_d) > max(2.2, cfg.staff_line_uniformity_tol * med_d)):
                 continue
+            score -= 0.45 * page_w * abs(s_try - s_est) / max(1.0, s_est)
             if score > best_score:
                 best_score = score
                 best_lines = (

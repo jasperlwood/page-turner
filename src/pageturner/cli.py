@@ -18,7 +18,7 @@ from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import analyze_systems_symbols
-from pageturner.turns import plan_pages
+from pageturner.turns import ManualTurnError, plan_manual_pages, plan_pages
 
 
 def run_pipeline(
@@ -27,6 +27,7 @@ def run_pipeline(
     dpi: str | int = "auto",
     min_scale: float = 0.90,
     private_dir: str | Path | None = None,
+    turns: str | None = None,
     cfg: Config | None = None,
 ) -> dict:
     """Execute pipeline Steps 1-6 end-to-end and return report dictionary."""
@@ -65,8 +66,15 @@ def run_pipeline(
     # Step 2b: Reconcile movements and exact bar numbers
     movements = reconcile_movements_and_bar_numbers(pages, systems)
 
-    # Step 4: Score barline candidates and plan pages via DP
-    page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
+    # Step 4: Score barline candidates and plan pages via DP or manual turns
+    is_manual = turns is not None and turns.strip() != ""
+    if is_manual:
+        assert turns is not None
+        page_plans = plan_manual_pages(
+            pages, systems, movements, turns_spec=turns, cfg=active_cfg
+        )
+    else:
+        page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
 
     # Pre-render bar-count check (fail loudly before writing output PDF)
     verify_bar_counts(systems, page_plans, movements)
@@ -99,6 +107,8 @@ def run_pipeline(
         flagged_crossings=flagged_crossings,
         max_x_dev_px=max_x_dev_px,
         cfg=active_cfg,
+        mode="manual" if is_manual else "auto",
+        requested_turns=turns if is_manual else None,
     )
     json_path, md_path = write_reports(out_path, stem, report_data)
     report_data["output_pdf"] = str(out_pdf_path)
@@ -141,6 +151,14 @@ def main(argv: list[str] | None = None) -> int:
         default=0.90,
         help="Minimum allowed staff scale factor (default: 0.90).",
     )
+    parser.add_argument(
+        "--turns",
+        default=None,
+        help=(
+            "Manual mode: comma-separated page-start bars for pages 2+ "
+            "(e.g. '51,78,132' or 'II:51,104')."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -150,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             dpi=dpi_val,
             min_scale=args.min_scale,
+            turns=args.turns,
         )
     except BarCountMismatchError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -157,6 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     except MissingClefKeyHeaderError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 3
+    except ManualTurnError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

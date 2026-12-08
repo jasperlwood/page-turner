@@ -42,6 +42,8 @@ def verify_bar_counts(
                 f"printed bar number {sys.trusted_printed_bar_number} != assigned start bar {sys.first_bar}"
             )
         for m in sys.measures:
+            if m.bar_span == 0 and m.bar_start == 0 and m.bar_end == 0:
+                continue
             m_span = m.bar_end - m.bar_start + 1
             if m.has_multibar_rest and m_span != m.detected_multibar_count:
                 raise BarCountMismatchError(
@@ -148,9 +150,13 @@ def verify_bar_counts(
                     f"x_end={ln_a.x_end:.1f} vs x_start={ln_b.x_start:.1f}"
                 )
             src_sys = sys_by_idx[ln_a.global_system_index]
-            raw_sum = sum(m.detected_multibar_count if m.has_multibar_rest else 1 for m in src_sys.measures)
+            raw_sum = sum(
+                0 if m.bar_span == 0 and m.bar_start == 0 else (m.detected_multibar_count if m.has_multibar_rest else 1)
+                for m in src_sys.measures
+            )
             any_altered = any(
-                (m.bar_end - m.bar_start + 1) != (m.detected_multibar_count if m.has_multibar_rest else 1)
+                (0 if m.bar_span == 0 and m.bar_start == 0 else (m.bar_end - m.bar_start + 1))
+                != (0 if m.bar_span == 0 and m.bar_start == 0 else (m.detected_multibar_count if m.has_multibar_rest else 1))
                 for m in src_sys.measures
             )
             if any_altered or raw_sum != (src_sys.last_bar - src_sys.first_bar + 1):
