@@ -38,17 +38,18 @@ def _build_digit_templates(font_name: str = "tiit") -> dict[str, np.ndarray]:
     return templates
 
 
-def match_digit_component_with_margin(
+def match_digit_scores(
     comp_bw: np.ndarray,
     font_styles: tuple[str, ...] = ("tiit", "tiro", "tibo"),
-) -> tuple[str, float, float]:
-    """Match a binary digit crop against templates, returning (digit, best_score, margin)."""
+    allowed_digits: str = "0123456789",
+) -> dict[str, float]:
+    """Return per-digit best template match scores for a binary digit crop."""
     ch, cw = comp_bw.shape
     if ch < 5 or cw < 2:
-        return ("?", 0.0, 0.0)
+        return {}
     aspect = cw / float(ch)
     if aspect > 1.25 or aspect < 0.18:
-        return ("?", 0.0, 0.0)
+        return {}
 
     per_digit_best: dict[str, float] = {}
     th, tw = 24, max(8, min(24, int(round(24 * aspect))))
@@ -60,6 +61,8 @@ def match_digit_component_with_margin(
     for style in font_styles:
         tmpls = _build_digit_templates(style)
         for d, tmpl in tmpls.items():
+            if d not in allowed_digits:
+                continue
             t_aspect = tmpl.shape[1] / float(max(1, tmpl.shape[0]))
             if abs(t_aspect - aspect) > 0.50:
                 continue
@@ -69,7 +72,15 @@ def match_digit_component_with_margin(
             score = float(np.max(res)) - 0.12 * abs(t_aspect - aspect)
             if d not in per_digit_best or score > per_digit_best[d]:
                 per_digit_best[d] = score
+    return per_digit_best
 
+
+def match_digit_component_with_margin(
+    comp_bw: np.ndarray,
+    font_styles: tuple[str, ...] = ("tiit", "tiro", "tibo"),
+) -> tuple[str, float, float]:
+    """Match a binary digit crop against templates, returning (digit, best_score, margin)."""
+    per_digit_best = match_digit_scores(comp_bw, font_styles=font_styles)
     if not per_digit_best:
         return ("?", 0.0, 0.0)
     ranked = sorted(per_digit_best.items(), key=lambda kv: kv[1], reverse=True)
@@ -743,12 +754,19 @@ def reconcile_movements_and_bar_numbers(
         end_i = movement_starts[k + 1] if k + 1 < len(movement_starts) else len(systems)
         mvt_ranges.append((start_i, end_i))
 
+    from pageturner.symbols import TimeSignatureError
+
     movements: list[Movement] = []
     for m_idx, (s_start, s_end) in enumerate(mvt_ranges, start=1):
         sub = systems[s_start:s_end]
         sub[0].starts_new_movement = True
 
         label = ROMAN_NUMERALS[m_idx - 1] if m_idx - 1 < len(ROMAN_NUMERALS) else str(m_idx)
+        if sub[0].opening_time_sig is None or sub[0].opening_beats_per_bar is None:
+            raise TimeSignatureError(
+                f"Could not read opening time signature for Movement {label} "
+                f"at p{sub[0].orig_page} S{sub[0].orig_system}."
+            )
         b_cur = 1
         for k, sys in enumerate(sub):
             sys.movement_index = m_idx

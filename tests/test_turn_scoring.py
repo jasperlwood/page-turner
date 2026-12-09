@@ -14,11 +14,11 @@ from pageturner.barlines import (
     detect_system_barlines,
     reconcile_movements_and_bar_numbers,
 )
-from pageturner.cli import run_pipeline
+from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
-from pageturner.symbols import analyze_systems_symbols
+from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
 from pageturner.turns import build_turn_candidates
 
 
@@ -29,6 +29,7 @@ def _render_vector_score_pdf(
     dpi: int = 150,
     systems_per_page: int = 8,
     bars_per_system_bn: bool = True,
+    time_sig: str | None = "4/4",
 ) -> None:
     """Render a crisp rasterized violin scan PDF from structured bar specifications."""
     page_w_pt = 612.0
@@ -58,6 +59,21 @@ def _render_vector_score_pdf(
             page.draw_line((sx1_pt, y0), (sx1_pt, y4), color=(0, 0, 0), width=2.2 if is_final else 0.9)
             page.insert_text((sx0_pt + 3.0, y4 - 3.0), "G", fontname="tibo", fontsize=15, color=(0, 0, 0))
 
+            if (p_start + k == 0) and time_sig is not None:
+                ts_x = sx0_pt + 2.8 * s_pt
+                if time_sig in ("4/4", "C"):
+                    page.insert_text((ts_x, y0 + 2.65 * s_pt), "C", fontname="tibo", fontsize=14.0, color=(0, 0, 0))
+                    hdr_end = sx0_pt + 5.2 * s_pt
+                elif "/" in time_sig:
+                    num_s, den_s = time_sig.split("/", 1)
+                    page.insert_text((ts_x, y0 + 1.80 * s_pt), num_s, fontname="tibo", fontsize=12.5, color=(0, 0, 0))
+                    page.insert_text((ts_x, y0 + 3.75 * s_pt), den_s, fontname="tibo", fontsize=12.5, color=(0, 0, 0))
+                    hdr_end = sx0_pt + 5.4 * s_pt
+                else:
+                    hdr_end = sx0_pt + 4.2 * s_pt
+            else:
+                hdr_end = sx0_pt + 4.2 * s_pt
+
             if bars_per_system_bn and (p_start + k > 0):
                 page.insert_text(
                     (sx0_pt - 1.0, y0 - 1.8 * s_pt),
@@ -67,7 +83,6 @@ def _render_vector_score_pdf(
                     color=(0, 0, 0),
                 )
 
-            hdr_end = sx0_pt + 4.0 * s_pt
             bar_w = (sx1_pt - hdr_end) / float(len(bars))
             for bi, spec in enumerate(bars):
                 bx0 = hdr_end + bi * bar_w
@@ -82,11 +97,11 @@ def _render_vector_score_pdf(
                     for idx_x, nx in enumerate(xs):
                         ny = y0 + (1.5 + 0.5 * (idx_x % 2)) * s_pt
                         page.draw_oval(
-                            pymupdf.Rect(nx - 2.3, ny - 1.7, nx + 2.3, ny + 1.7),
+                            pymupdf.Rect(nx - 2.9, ny - 2.6, nx + 2.9, ny + 2.6),
                             fill=(0, 0, 0),
                             color=(0, 0, 0),
                         )
-                        page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.6 * s_pt), color=(0, 0, 0), width=0.8)
+                        page.draw_line((nx + 2.7, ny), (nx + 2.7, ny - 2.6 * s_pt), color=(0, 0, 0), width=0.8)
                     beam_y = y0 + 1.5 * s_pt - 2.6 * s_pt
                     page.draw_line((xs[0] + 2.1, beam_y), (xs[-1] + 2.1, beam_y + 0.3 * s_pt), color=(0, 0, 0), width=2.2)
                 elif kind == "whole_rest":
@@ -98,8 +113,8 @@ def _render_vector_score_pdf(
                         color=(0, 0, 0),
                     )
                 elif kind == "short_rest":
-                    # Active notes through beat 3 + short ~1-beat empty space on beat 4
-                    for frac in (0.18, 0.44, 0.68):
+                    # Active notes through beat 3 + engraved quarter rest on beat 4
+                    for frac in (0.18, 0.44, 0.66):
                         nx = bx0 + frac * bar_w
                         ny = y0 + 2.0 * s_pt
                         page.draw_oval(
@@ -108,32 +123,111 @@ def _render_vector_score_pdf(
                             color=(0, 0, 0),
                         )
                         page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.4 * s_pt), color=(0, 0, 0), width=0.8)
+                    rx = bx0 + 0.85 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx - 0.18 * s_pt, y0 + 1.22 * s_pt, rx + 0.18 * s_pt, y0 + 2.75 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
                 elif kind == "cue_notes":
-                    # Small cue noteheads (~55% normal height) + optional shifted whole rest + instrument label
+                    # Distinctly small cue noteheads (~52% normal size) + cue label (no tall stems)
                     xs = [bx0 + bar_w * frac for frac in (0.20, 0.42, 0.64, 0.84)]
                     for idx_x, nx in enumerate(xs):
                         ny = y0 + (2.5 + 0.5 * (idx_x % 2)) * s_pt
                         page.draw_oval(
-                            pymupdf.Rect(nx - 1.35, ny - 0.95, nx + 1.35, ny + 0.95),
+                            pymupdf.Rect(nx - 1.85, ny - 1.75, nx + 1.85, ny + 1.75),
                             fill=(0, 0, 0),
                             color=(0, 0, 0),
                         )
-                        page.draw_line((nx + 1.2, ny), (nx + 1.2, ny - 1.75 * s_pt), color=(0, 0, 0), width=0.55)
-                    # Shifted whole-rest block near bottom line
+                        page.draw_line((nx + 1.65, ny), (nx + 1.65, ny - 1.45 * s_pt), color=(0, 0, 0), width=0.55)
+                    # Standard hanging cue whole-rest block below line 2 + optional cue label above staff
                     rx = bx0 + 0.5 * bar_w
                     page.draw_rect(
-                        pymupdf.Rect(rx - 0.46 * s_pt, y4 + 0.35 * s_pt, rx + 0.46 * s_pt, y4 + 0.78 * s_pt),
+                        pymupdf.Rect(rx - 0.48 * s_pt, y0 + 1.0 * s_pt, rx + 0.48 * s_pt, y0 + 1.45 * s_pt),
                         fill=(0, 0, 0),
                         color=(0, 0, 0),
                     )
                     if spec.get("cue_label"):
                         page.insert_text(
-                            (bx0 + 2.0, y0 - 0.65 * s_pt),
+                            (bx0 + 2.0, y0 - 1.05 * s_pt),
                             str(spec["cue_label"]),
                             fontname="tiit",
                             fontsize=8.0,
                             color=(0, 0, 0),
                         )
+                elif kind == "half_notes":
+                    # Two hollow white half notes spanning beats 1-4
+                    for frac in (0.25, 0.68):
+                        nx = bx0 + frac * bar_w
+                        ny = y0 + 2.0 * s_pt
+                        page.draw_oval(
+                            pymupdf.Rect(nx - 2.6, ny - 1.85, nx + 2.6, ny + 1.85),
+                            fill=(1, 1, 1),
+                            color=(0, 0, 0),
+                            width=1.05,
+                        )
+                        page.draw_line((nx + 2.4, ny), (nx + 2.4, ny - 2.8 * s_pt), color=(0, 0, 0), width=0.8)
+                elif kind == "trill":
+                    # Held half/quarter note + 'tr' + trill squiggle above staff
+                    nx = bx0 + 0.25 * bar_w
+                    ny = y0 + 1.5 * s_pt
+                    page.draw_oval(
+                        pymupdf.Rect(nx - 2.6, ny - 1.85, nx + 2.6, ny + 1.85),
+                        fill=(1, 1, 1),
+                        color=(0, 0, 0),
+                        width=1.05,
+                    )
+                    page.draw_line((nx + 2.4, ny), (nx + 2.4, ny - 2.8 * s_pt), color=(0, 0, 0), width=0.8)
+                    page.insert_text((nx - 2.0, y0 - 0.75 * s_pt), "tr", fontname="tibo", fontsize=9.0, color=(0, 0, 0))
+                    for z in range(4):
+                        zx = nx + 10.0 + z * 5.0
+                        page.draw_line((zx, y0 - 0.9 * s_pt), (zx + 2.5, y0 - 1.3 * s_pt), color=(0, 0, 0), width=0.8)
+                        page.draw_line((zx + 2.5, y0 - 1.3 * s_pt), (zx + 5.0, y0 - 0.9 * s_pt), color=(0, 0, 0), width=0.8)
+                elif kind == "chord":
+                    # 3-note chord stack on one tall stem
+                    for nx_frac in (0.28, 0.70):
+                        nx = bx0 + nx_frac * bar_w
+                        for row_off in (0.5, 1.5, 2.5):
+                            ny = y0 + row_off * s_pt
+                            page.draw_oval(
+                                pymupdf.Rect(nx - 2.4, ny - 1.7, nx + 2.4, ny + 1.7),
+                                fill=(0, 0, 0),
+                                color=(0, 0, 0),
+                            )
+                        page.draw_line((nx + 2.2, y0 + 2.5 * s_pt), (nx + 2.2, y0 - 0.8 * s_pt), color=(0, 0, 0), width=0.9)
+                elif kind == "dotted_acc":
+                    # Notes with accidentals (# / b) and augmentation dots
+                    for frac in (0.22, 0.56, 0.82):
+                        nx = bx0 + frac * bar_w
+                        ny = y0 + 2.0 * s_pt
+                        page.insert_text((nx - 8.0, ny + 2.5), "#", fontname="tibo", fontsize=8.5, color=(0, 0, 0))
+                        page.draw_oval(
+                            pymupdf.Rect(nx - 2.3, ny - 1.7, nx + 2.3, ny + 1.7),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                        )
+                        page.draw_oval(
+                            pymupdf.Rect(nx + 4.2, ny - 0.8, nx + 5.8, ny + 0.8),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                        )
+                        page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.5 * s_pt), color=(0, 0, 0), width=0.8)
+                elif kind == "note_then_rest_mid":
+                    # Starts with beat-1 note followed by a half rest later in the SAME bar
+                    nx = bx0 + 0.18 * bar_w
+                    ny = y0 + 2.0 * s_pt
+                    page.draw_oval(
+                        pymupdf.Rect(nx - 2.4, ny - 1.7, nx + 2.4, ny + 1.7),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    page.draw_line((nx + 2.2, ny), (nx + 2.2, ny - 2.5 * s_pt), color=(0, 0, 0), width=0.8)
+                    rx = bx0 + 0.66 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx - 0.45 * s_pt, y0 + 1.52 * s_pt, rx + 0.45 * s_pt, y0 + 2.0 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
                 elif kind == "trailing_rest":
                     # Note on beat 1 followed by a half/quarter rest at beats 3-4
                     nx = bx0 + 0.18 * bar_w
@@ -507,3 +601,109 @@ def test_scaling_to_reach_excellent_turn_beats_weak_turn_at_100(tmp_path: Path) 
     assert rep["turns"][0]["cut_after_bar"] == 40
     assert 0.90 <= p1["scale"] < 1.0
     assert "4.0-beat" in p1["scale_reason"] or "whole rest" in p1["scale_reason"]
+
+
+def test_played_bars_not_detected_as_rests(tmp_path: Path) -> None:
+    """Half notes, trills, chords, and dotted/accidental bars are NEVER marked as rests or cues."""
+    specs = [
+        [
+            {"kind": "half_notes"},   # bar 1: hollow half notes
+            {"kind": "trill"},        # bar 2: held note + tr
+            {"kind": "chord"},        # bar 3: triple-stop chords
+            {"kind": "dotted_acc"},   # bar 4: dotted notes + sharps
+        ]
+    ]
+    pdf_path = tmp_path / "played_bars.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, _ = _analyze_score(pdf_path)
+    bars = systems[0].measures
+    assert len(bars) == 4
+    for m in bars:
+        assert m.is_cue_rest is False
+        assert m.is_full_rest_bar is False
+        assert m.has_whole_rest is False
+        assert m.trailing_rest_beats == 0.0
+        assert m.leading_rest_beats == 0.0
+        assert m.note_count >= 1
+
+
+@pytest.mark.parametrize(
+    ("ts_str", "expected_bpb"),
+    [
+        ("3/4", 3.0),
+        ("2/4", 2.0),
+        ("6/8", 2.0),
+    ],
+)
+def test_real_time_signatures_and_beats_per_bar(
+    tmp_path: Path, ts_str: str, expected_bpb: float
+) -> None:
+    """3/4, 2/4, and 6/8 time signatures are detected and drive real beats-per-bar rest durations."""
+    specs = [
+        [
+            {"kind": "busy"},
+            {"kind": "whole_rest"},
+            {"kind": "whole_rest"},
+            {"kind": "busy"},
+        ]
+    ]
+    pdf_path = tmp_path / f"ts_{ts_str.replace('/', '_')}.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig=ts_str)
+
+    _, systems, movements = _analyze_score(pdf_path)
+    assert systems[0].opening_time_sig == ts_str
+    assert systems[0].opening_beats_per_bar == pytest.approx(expected_bpb, abs=0.01)
+    assert all(m.time_sig == ts_str for m in systems[0].measures)
+    assert systems[0].measures[1].is_full_rest_bar is True
+    assert systems[0].measures[1].trailing_rest_beats == pytest.approx(expected_bpb, abs=0.01)
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    # Two adjacent whole-rest bars across barline 2->3 give 2 * beats_per_bar
+    assert cand_by_bar[2].combined_rest_beats == pytest.approx(2.0 * expected_bpb, abs=0.1)
+
+
+def test_unbroken_note_to_note_silence_across_barline(tmp_path: Path) -> None:
+    """Rests after a played note in the next bar are NEVER counted toward leading turn silence."""
+    specs = [
+        [
+            {"kind": "trailing_rest"},       # bar 1: note at start, 2.0b rest at end
+            {"kind": "note_then_rest_mid"},  # bar 2: note at beat 1, half rest AFTER note -> 0.0 leading silence!
+            {"kind": "leading_rest"},        # bar 3: 2.0b leading rest before beat 3 note
+            {"kind": "busy"},
+        ]
+    ]
+    pdf_path = tmp_path / "unbroken_silence.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    m1, m2, m3, _ = systems[0].measures
+    assert m1.trailing_rest_beats == pytest.approx(2.0, abs=0.05)
+    # Bar 2 starts with a played note: its trailing half rest must NOT count as leading rest!
+    assert m2.leading_rest_beats == 0.0
+    assert m2.is_full_rest_bar is False
+    # Turn after bar 1 only sees bar 1's 2.0b trailing rest, not bar 2's post-note rest
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    assert cand_by_bar[1].leading_rest_beats == 0.0
+    assert cand_by_bar[1].combined_rest_beats == pytest.approx(2.0, abs=0.05)
+    # Turn after bar 2 gets bar 2's trailing 2.0b + bar 3's leading 2.0b = 4.0b
+    assert cand_by_bar[2].leading_rest_beats == pytest.approx(2.0, abs=0.05)
+    assert cand_by_bar[2].combined_rest_beats == pytest.approx(4.0, abs=0.1)
+
+
+def test_missing_time_signature_fails_loudly_no_pdf(tmp_path: Path) -> None:
+    """Missing/unreadable opening time signature raises TimeSignatureError (CLI exit 7)."""
+    specs = [[{"kind": "busy"} for _ in range(4)]]
+    pdf_path = tmp_path / "missing_ts.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig=None)
+
+    out_dir = tmp_path / "out_missing_ts"
+    with pytest.raises(TimeSignatureError):
+        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert list(out_dir.glob("*.pdf")) == []
+
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_dir)])
+    assert rc == 7
+    assert list(out_dir.glob("*.pdf")) == []

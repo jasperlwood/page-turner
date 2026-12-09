@@ -32,7 +32,7 @@ from pageturner.ownership import compute_page_staff_ownership
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
-from pageturner.symbols import analyze_systems_symbols
+from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
 from pageturner.turns import ManualTurnError, plan_manual_pages, plan_pages
 
 
@@ -74,6 +74,7 @@ def run_pipeline(
         c_path,
         source_sha256=source_sha256,
         dpi_arg=str(active_cfg.dpi),
+        cfg=active_cfg,
     )
 
     # Step 1a: Render source PDF pages (needed for image crops even on cache hit)
@@ -142,7 +143,7 @@ def run_pipeline(
             page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
 
     # Pre-render bar-count check (fail loudly before writing output PDF)
-    verify_bar_counts(systems, page_plans, movements)
+    verify_bar_counts(systems, page_plans, movements, pages=pages)
 
     # Step 5 & 6a: Compose output PDF, verify pixel-exact integrity, and render missing bar numbers
     out_pdf_path = out_path / f"{stem}_ipad.pdf"
@@ -160,7 +161,7 @@ def run_pipeline(
 
     # Step 6b: Independent post-render bar-count verification
     bar_checks = verify_bar_counts(
-        systems, page_plans, movements, rendered_metrics=rendered_metrics
+        systems, page_plans, movements, rendered_metrics=rendered_metrics, pages=pages
     )
 
     # Step 6c: Build & write deterministic JSON + Markdown reports
@@ -196,6 +197,7 @@ def run_pipeline(
         movements=movements,
         page_plans=page_plans,
         report_data=report_data,
+        cfg=active_cfg,
     )
     report_data["output_pdf"] = str(out_pdf_path)
     report_data["report_json"] = str(json_path)
@@ -278,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     except ImageIntegrityError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 6
+    except TimeSignatureError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 7
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

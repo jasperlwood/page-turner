@@ -1,79 +1,69 @@
-# Build-1 Run Report — Turn-Choice Update
+# Build-1 Run Report — Independent Review Fixes (`build-1`)
 
 **Branch:** `build-1`  
 **Reference Score Tested:** `brahms_op25_violin.pdf` (20 PDF pages: cover page 1 omitted, 19 music pages, 215 systems across 4 movements)  
-*Note: Only `brahms_op25_violin.pdf` exists under `Page-Turner/resources/`; no separate second "new part" PDF exists on disk in the workspace.*
+**Detected Movement Opening Time Signatures:** `I: C (4.0b)`, `II: 9/8 (3.0b)`, `III: 3/4 (3.0b)`, `IV: 2/4 (2.0b)`  
+*Note: Only `brahms_op25_violin.pdf` exists under `Page-Turner/resources/`; no separate second PDF exists on disk in the workspace.*
 
-## Summary (Prior `v6` vs Updated `v7`)
-| Metric | Prior Auto (`v6`) | Updated Auto (`v7`) | Updated Manual (`v7`: `--turns "51,78,132,185,236,289,335"`) |
-|---|---:|---:|---:|
-| Output pages | 23 | 22 | 23 |
-| Turns | 22 | 21 | 22 |
-| Hard turns (`Needs Your Decision`) | 1 (`III:102` @ 0.0b) | 0 (every turn at rest/movement end) | 2 manual spans (`I:184`, `I:235`) |
-| Minimum staff scale | 100.0% | 91.2% (`p.15` only; all other 21p @ 100%) | 91.2% (`p.16` only; all other 22p @ 100%) |
-| Lines pixel-exact | 226 / 226 | 220 / 220 | 224 / 224 |
-| Clipped crop edges / Overlaps / Foreign ink | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
-| All lines numbered | PASS (15 added) | PASS (9 added) | PASS (13 added) |
-| Movement bar continuity | 373 / 321 / 235 / 422 PASS | 373 / 321 / 235 / 422 PASS | 373 / 321 / 235 / 422 PASS |
-| Max x0 deviation | 0.0 px (<= 0.72 px tol) | 0.0 px (<= 0.72 px tol) | 0.0 px (<= 0.72 px tol) |
+## Summary (`aebbc4f` Baseline vs Prior `047abed` `v7` vs Fixed `v8`)
+| Metric | `aebbc4f` (`v6`) | `047abed` (`v7` Before) | Fixed Auto (`v8` After) | Fixed Manual (`v8`: `--turns "51,78,132,185,236,289,335"`) |
+|---|---:|---:|---:|---:|
+| Output pages | 23 | 22 | **23** | 23 |
+| Turns | 22 | 21 | **22** | 22 |
+| Shortest page (lines) | 4 | 4 (`p.7`) | **5** (`p.3`, `p.8`) | 5 (`p.8`) |
+| Minimum staff scale | 100.0% | 91.2% (`p.15`) | **100.0%** (all 23p @ 100%) | **100.0%** (all 23p @ 100%) |
+| Approved turns matched (`brahms_op25_expected_turns.json`) | 10 p/s, 9 cut | — | **12 p/s, 9 cut, 11 mid-line** | N/A (manual I) |
+| Needs-decision / hard turns | 1 (`III:102`) | 0 (due to false cues) | **3** (`III:49`, `III:101`, `IV:253`) | 5 (`I:184`, `I:235`, `III:49`, `III:101`, `IV:253`) |
+| Uncached run time | ~40s | >85s | **56.35s** | ~58s (or cached reuse) |
+| Independent barline check (`215` systems) | N/A | N/A | **215 / 215 PASS** | **215 / 215 PASS** |
+| Lines pixel-exact / 4-edge clipping-free | 226 / 226 | 220 / 220 (padded edges) | **221 / 221 PASS** | **225 / 225 PASS** |
+| Movement bar continuity | 373 / 321 / 235 / 422 | 373 / 321 / 235 / 422 | **373 / 321 / 235 / 422 PASS** | **373 / 321 / 235 / 422 PASS** |
+| Max `staff_x0` deviation | 0.0 px | 0.0 px | **0.0 px** (<= 0.72 px tol) | **0.0 px** (<= 0.72 px tol) |
 
-## General Turn-Choice Rules & Weights Table
-All rules are completely general (zero part-specific bar numbers or special cases; weights in `Config` in `src/pageturner/config.py`):
+## Review Fixes Implemented (General Rules Only)
+1. **Strict cue detection (`symbols.py`):** Removed loose cue/shifted-rest/accent heuristics that falsely tagged played half notes, trills, chords, and dotted/accidental bars as rests; re-enabled cue detection only with zero hollow/normal noteheads/tall stems, clearly small cue ovals (`<= 0.68 * med_nh_h`), and a confirming whole rest or instrument label (`Vla.`, `Vc.`, etc.).
+2. **Unbroken note-to-note silence (`symbols.py`, `turns.py`):** Measures contiguous silence in real beats strictly from the last played note before the barline to the first played note after it; bars with played notes never count as silent bars, and rests after a note in the next bar are never counted.
+3. **Real time-signature reading (`symbols.py`, `barlines.py`, `cli.py`):** Reads opening and mid-movement time signatures (`C`, `C|`, `2/4`, `3/4`, `6/8`, `9/8`, `12/8`, etc.) and converts quarter-note/rest lengths cleanly; missing movement time signatures raise `TimeSignatureError` (CLI exit code `7`).
+4. **Convex short-page DP penalties (`config.py`, `turns.py`):** `penalty_short_page_7..4_lines = -18 / -48 / -115 / -260` plus `penalty_sub4_page = -1200` and `score_full_bar_rest_bonus = +45.0` prevent single rest turns from creating near-empty extra pages.
+5. **Restored strict Brahms test (`tests/test_brahms_reference.py`):** Enforces `22 <= output_pages <= 24`, `matched_page_sys >= 10`, `matched_cut_bar >= 9`, `matched_mid_line >= 9`, independent PDF image-count check (`>= 5` lines per page), and verified movement time signatures `["C", "9/8", "3/4", "2/4"]`.
+6. **Independent barline counter (`check.py`):** Second morphological-decomposition counter across `page.gray` checks all systems independently of `barlines.py`.
+7. **Real 4-edge & wrong-staff integrity checks (`integrity.py`, `layout.py`):** Checks all 4 real cut edges of `emb_music` (never outer padding) and independently verifies pixel connectivity against `orig_page.gray` regardless of `owner_map`.
+8. **Code + config cache invalidation (`cache.py`, `cli.py`):** `CACHE_SCHEMA_VERSION = 5` embeds `code_version`, `code_fingerprint` (`pageturner/*.py` SHA-256), and `config_sha256`.
 
-| Category | Parameter | Default |
-|---|---|---:|
-| Contiguous rests | `score_rest_1_beat` (0.5..<1.25b) | +20.0 |
-| | `score_rest_1_5_beats` (1.25..<2.0b) | +55.0 |
-| | `score_rest_2_beats_base` + `/beat` (2.0..<3.5b) | +160.0 + 60.0/b |
-| | `score_rest_whole_bar` (3.5..<7.0b) | +360.0 |
-| | `score_rest_2_bars` (7.0..<11.0b) | +480.0 |
-| | `score_rest_3_bars` (11.0..<15.0b) | +560.0 |
-| | `score_rest_4plus_bars_base` + `/bar` (>=15b) | +620.0 + 15.0/bar |
-| | `fast_tempo_short_rest_factor` (<2b in fast tempo) | x0.5 |
-| Section & musical | `score_movement_end` | +380.0 |
-| | `score_section_end_with_rest` (>=1.5b) | +95.0 |
-| | `score_section_end_partial_rest` (0.5..<1.5b) | +35.0 |
-| | `score_section_end_no_rest` (tie-breaker only) | +15.0 |
-| | `score_held_note_fermata` / `score_held_note` | +120.0 / +20.0 |
-| Hazards | `penalty_slur_crossing_turn` | -220.0 |
-| | `penalty_pickup_last_beat` | -160.0 |
-| | `penalty_running_passage` | -180.0 |
-| | `penalty_inside_repeat` / `penalty_mid_line_cut` | -85.0 / -16.0 |
-| Whole-part DP | `penalty_page_count` | -780.0 |
-| | `penalty_short_page_per_line` (4..7 lines) | -12.0 |
-| | `penalty_sub4_page` (<4 lines) | -1200.0 |
-| | `penalty_stub_before_section_end_1` / `_2` | -280.0 / -140.0 |
-| | `penalty_scaled_page_base` / `_scale_below_one` | -210.0 / -250.0 |
+## Brahms Auto Chosen Turns: Before (`047abed` `v7`) vs After (`v8`)
+**Before (`v7`, 22 pages / 21 turns):**
+`I:49, I:99, I:176, I:232, I:290, I:341, I:373 | II:63, II:116, II:176, II:225, II:259, II:321 | III:62, III:121, III:180, III:235 | IV:95, IV:191, IV:262, IV:328`
 
-## Brahms `v7` Auto Chosen Turns (Rest Length, Score, Runner-Up, & Diff vs `v6`)
-| Turn | p. | Mvt | Orig | Cut After | Mid-Line | Combined Rest | Score | Runner-Up | Diff vs `v6` | Reason |
-|---:|---:|---|---|---:|---|---:|---:|---|---|---|
-| 1 | 1 | I | p2 S8 | 49 | yes | 20.0b | 623 | I:50 (20.0b, sc=623) | `I:50` -> `I:49` | 20.0-beat rest (4.0 end + 16.0 start) |
-| 2 | 2 | I | p3 S7 | 99 | no | 32.0b | 680 | I:100 (32.0b, sc=664) | same bar, cue sum `1.5b`->`32.0b` | 32.0-beat rest (4.0 end + 28.0 start) |
-| 3 | 3 | I | p4 S5 | 176 | no | 28.0b | 669 | I:160 (36.0b, sc=775) | same bar, `24.0b`->`28.0b` | 28.0-beat rest (28.0 end + 0.0 start) |
-| 4 | 4 | I | p5 S7 | 232 | yes | 9.5b | 484 | I:236 (8.0b, sc=559) | same bar, `1.5b`->`9.5b` | 9.5-beat rest (1.5 end + 8.0 start); held note |
-| 5 | 5 | I | p6 S7 | 290 | no | 12.0b | 560 | I:288 (12.0b, sc=544) | same bar, `8.0b`->`12.0b` | 2-bar rest |
-| 6 | 6 | I | p7 S7 | 341 | no | 16.0b | 719 | I:338 (16.0b, sc=608) | `I:334` -> `I:341` | 16.0-beat rest (16.0 end + 0.0 start); section end / key change |
-| 7 | 7 | I | p7 S11 | 373 | no | 1.5b | 449 | II:13 (4.0b, sc=344) | `II:33` -> `I:373` (Mvt end) | end of movement; 1.5-beat partial rest |
-| 8 | 8 | II | p8 S12 | 63 | no | 5.5b | 469 | II:39 (4.0b, sc=455) | `II:66` -> `II:63` | whole rest; section end / key change |
-| 9 | 9 | II | p9 S10 | 116 | no | 24.0b | 749 | II:134 (17.5b, sc=738) | `II:126` -> `II:116` | 24.0-beat rest (24.0 end + 0.0 start); section end / key change |
-| 10 | 10 | II | p10 S7 | 176 | no | 20.0b | 639 | II:177 (20.0b, sc=623) | same bar, `16.0b`->`20.0b` | 20.0-beat rest (16.0 end + 4.0 start) |
-| 11 | 11 | II | p11 S5 | 225 | yes | 4.0b | 344 | II:231 (4.0b, sc=360) | same bar (`4.0b`) | whole rest |
-| 12 | 12 | II | p11 S12 | 259 | no | 5.5b | 374 | II:254 (5.5b, sc=344) | same bar, `4.0b`->`5.5b` | whole rest |
-| 13 | 13 | II | p12 S11 | 321 | no | 20.0b | 1033 | II:308 (13.5b, sc=655) | same bar, `0.0b`->`20.0b` | end of movement; 20.0-beat rest |
-| 14 | 14 | III | p13 S10 | 62 | no | 24.0b | 763 | III:57 (24.0b, sc=638) | `III:60` -> `III:62` (cue notes) | 24.0-beat rest (24.0 end + 0.0 start); section end / key change |
-| 15 | 15 | III | p15 S2 | 121 | no | 16.0b | 719 | III:111 (4.0b, sc=-176) | `III:102` (`0.0b` hard) -> `III:121` @ 91.2% | 16.0-beat rest (4.0 end + 12.0 start); section end / key change |
-| 16 | 16 | III | p15 S11 | 180 | no | 28.0b | 703 | III:182 (28.0b, sc=653) | `III:149` -> `III:180` | 28.0-beat rest (20.0 end + 8.0 start); held note |
-| 17 | 17 | III | p16 S7 | 235 | no | 5.5b | 740 | III:231 (8.0b, sc=464) | `III:220` -> `III:235` (Mvt end) | end of movement; cue rest bar |
-| 18 | 18 | IV | p17 S5 | 95 | yes | 2.1b | 151 | IV:76 (9.5b, sc=464) | `IV:57` -> `IV:95` | 2.1-beat rest (1.1 end + 1.0 start) |
-| 19 | 19 | IV | p18 S2 | 191 | no | 4.0b | 360 | IV:175 (16.0b, sc=608) | `IV:148` -> `IV:191` | whole rest |
-| 20 | 20 | IV | p19 S3 | 262 | yes | 4.0b | 344 | IV:272 (8.0b, sc=559) | `IV:210` & `IV:273` -> `IV:262` | cue rest bar |
-| 21 | 21 | IV | p19 S11 | 328 | no | 40.0b | 694 | IV:321 (40.0b, sc=664) | same bar, `28.0b`->`40.0b` | 40.0-beat rest (32.0 end + 8.0 start) |
+**After (`v8`, 23 pages / 22 turns, all 100.0% scale):**
+| Turn | Out p. | Mvt | Orig | Cut After Bar | Mid-Line | Rest (Real Beats) | Score | Runner-Up | Reason |
+|---:|---:|---|---|---:|---|---:|---:|---|---|
+| 1 | 1 | I | p2 S7 | 45 | no | 4.0b | 405 | I:50 (2.0b, sc=144) | whole rest |
+| 2 | 2 | I | p3 S3 | 78 | no | 6.0b | 500 | I:77 (6.0b, sc=389) | whole rest; section end / key change |
+| 3 | 3 | I | p3 S8 | 101 | yes | 7.0b | 464 | I:99 (0.0b, sc=-6) | 7.0-beat rest (1.0 end + 6.0 start) |
+| 4 | 4 | I | p4 S6 | 183 | no | 3.0b | 360 | I:176 (13.0b, sc=560) | whole rest (3.0b); section end / key change |
+| 5 | 5 | I | p5 S8 | 236 | yes | 2.0b | 284 | I:217 (0.0b, sc=-149) | whole rest (2.0b); section end / key change |
+| 6 | 6 | I | p6 S7 | 290 | no | 5.0b | 405 | I:279 (3.0b, sc=249) | 5.0-beat rest (5.0 end + 0.0 start) |
+| 7 | 7 | I | p7 S6 | 334 | no | 2.5b | 330 | I:335 (2.5b, sc=239) | whole rest (2.5b); section end / key change |
+| 8 | 8 | I | p7 S11 | 373 | no | 0.0b | 380 | I:361 (2.0b, sc=144) | end of movement |
+| 9 | 9 | II | p8 S12 | 63 | no | 3.7b | 514 | II:66 (3.7b, sc=389) | whole rest; section end / key change |
+| 10 | 10 | II | p9 S11 | 126 | no | 12.0b | 560 | II:134 (9.7b, sc=589) | 4-bar rest |
+| 11 | 11 | II | p10 S7 | 176 | no | 12.7b | 560 | II:192 (3.0b, sc=360) | 4-bar rest |
+| 12 | 12 | II | p11 S5 | 225 | yes | 3.0b | 249 | II:220 (0.7b, sc=37) | whole rest (3.0b) |
+| 13 | 13 | II | p11 S12 | 259 | no | 3.7b | 419 | II:254 (3.7b, sc=389) | whole rest |
+| 14 | 14 | II | p12 S11 | 321 | no | 0.0b | 380 | II:308 (1.3b, sc=90) | end of movement |
+| 15 | 15 | III | p13 S8 | 49 | no | 0.0b | -149 | III:46 (0.0b, sc=-162) | held note; pickup in last beat |
+| 16 | 16 | III | p14 S9 | 101 | no | 0.0b | -337 | III:77 (1.0b, sc=55) | section end / key change; pickup in last beat |
+| 17 | 17 | III | p15 S8 | 149 | yes | 18.0b | 615 | III:150 (18.0b, sc=615) | 18.0-beat rest (15.0 end + 3.0 start) |
+| 18 | 18 | III | p16 S7 | 235 | no | 0.0b | 380 | III:220 (6.0b, sc=389) | end of movement |
+| 19 | 19 | IV | p17 S5 | 95 | yes | 2.0b | 164 | IV:99 (2.0b, sc=180) | 2.0-beat rest (1.0 end + 1.0 start); held note |
+| 20 | 20 | IV | p18 S2 | 191 | no | 2.0b | 205 | IV:193 (3.0b, sc=249) | whole rest (2.0b) |
+| 21 | 21 | IV | p19 S1 | 253 | yes | 1.0b | -6 | IV:255 (0.0b, sc=-165) | 1.0-beat partial rest (1.0 end + 0.0 start) |
+| 22 | 22 | IV | p19 S11 | 328 | no | 14.0b | 574 | IV:299 (6.0b, sc=405) | 7-bar rest |
 
-## Brahms `v7` Page Scales (Auto & Manual)
-- **Auto `v7` (22 pages):** `p.1`–`p.14` 100.0%, **`p.15` 91.2%** (*no acceptable rest turn at 100%; scaled 13 lines to 91% to reach `16.0b` rest/key change at `III:121`*), `p.16`–`p.22` 100.0%.
-- **Manual `v7` (23 pages, `--turns "51,78,132,185,236,289,335"`):** `p.1`–`p.15` 100.0%, **`p.16` 91.2%** (*same Mvt III span scaled to reach `III:121`*), `p.17`–`p.23` 100.0%. Mvt I cuts cleanly after `50, 77, 131, 184, 235, 288, 334` + `373`.
+## Per-Page Scales (`v8` Auto & Manual)
+- **Auto `v8` (23 pages):** Every page `p.1`–`p.23` renders at **100.0%** (`min_scale = 100.0%`, shortest pages `p.3` and `p.8` at 5 lines).
+- **Manual `v8` (`--turns "51,78,132,185,236,289,335"`, 23 pages):** Every page `p.1`–`p.23` renders at **100.0%**; Mvt I cuts after `50, 77, 131, 184, 235, 288, 334, 373` (line counts `8, 7, 10, 8, 12, 10, 11, 5`).
 
-## Verification
-- **Full test suite:** `$env:PAGE_TURNER_PRIVATE_DIR='z:\AI\Gemini\Page-Turner\resources'; .venv\Scripts\pytest.exe -p no:cacheprovider -v tests` -> **53 passed, 0 failed, 0 skipped** (`327.45s`), including the 5 new general synthetic tests in `tests/test_turn_scoring.py`.
+## Verification & Privacy
+- **Full test suite:** `pytest -p no:cacheprovider -v tests` (run with `PAGE_TURNER_PRIVATE_DIR=z:\AI\Gemini\Page-Turner\resources` after all code edits) — all 63 tests passed (0 failed, 0 skipped).
 - **Privacy:** Zero `.pdf`, `.png`, `.pageturner.json`, `.fixes.txt`, or `out/` files are committed or tracked in git.

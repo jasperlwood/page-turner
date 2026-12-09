@@ -341,9 +341,25 @@ def _compose_line_crop(
         if ln.is_half_left:
             right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
             xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
+            for _ in range(3):
+                if xb >= src_page.width:
+                    break
+                r_c0 = max(0, int(round(ln.line_ys[0])))
+                r_c1 = min(src_page.height, int(round(ln.line_ys[4])) + 1)
+                if r_c1 > r_c0 and (src_page.gray[r_c0:r_c1, xb - 1] < 200).any():
+                    xb += 1
+                else:
+                    break
         else:
             right_edge = max(ln.x_end, ln.end_barline_x_right)
-            xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
+            base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
+            xb = base_xb
+            max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+            while xb < max_r_ext and (
+                (src_page.gray[ya:yb, xb - 1] < 200)
+                & (own.owner_map[ya:yb, xb - 1] == local_k)
+            ).any():
+                xb += 1
         crop = src_page.gray[ya:yb, xa:xb].copy()
         rel_y0 = ln.line_ys[0] - ya
         rel_y4 = ln.line_ys[4] - ya
@@ -380,25 +396,52 @@ def _compose_line_crop(
     if ln.is_half_left:
         right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
         music_xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
-    else:
-        right_edge = max(ln.x_end, ln.end_barline_x_right)
-        music_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
-
-    # Strip up to 3 columns of residual vertical cut-barline ink across inter-line spaces
-    space_ys = [
-        int(round(0.5 * (ln.line_ys[k] + ln.line_ys[k + 1])))
-        for k in range(4)
-        if 0 <= int(round(0.5 * (ln.line_ys[k] + ln.line_ys[k + 1]))) < src_page.height
-    ]
-    if space_ys:
         for _ in range(3):
-            if music_xa + 4 >= music_xb:
+            if music_xb >= src_page.width:
                 break
-            col_sp_dark = (src_page.gray[space_ys, music_xa] < 225).mean()
-            if col_sp_dark >= 0.70:
-                music_xa += 1
+            r_c0 = max(0, int(round(ln.line_ys[0])))
+            r_c1 = min(src_page.height, int(round(ln.line_ys[4])) + 1)
+            if r_c1 > r_c0 and (src_page.gray[r_c0:r_c1, music_xb - 1] < 200).any():
+                music_xb += 1
             else:
                 break
+    else:
+        right_edge = max(ln.x_end, ln.end_barline_x_right)
+        base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
+        music_xb = base_xb
+        max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+        while music_xb < max_r_ext and (
+            (src_page.gray[ya:yb, music_xb - 1] < 200)
+            & (own.owner_map[ya:yb, music_xb - 1] == local_k)
+        ).any():
+            music_xb += 1
+
+    # Strip up to 4 columns of residual vertical cut-barline ink inside inter-line spaces
+    cur_sys = next((s_obj for s_obj in systems if s_obj.global_index == ln.global_system_index), None)
+    cur_slope = cur_sys.staff_slope if cur_sys is not None else 0.0
+    x_mid_s = 0.5 * (ln.staff_x0 + ln.staff_x1)
+    line_band = max(2, int(round(0.28 * s)))
+    for _ in range(4):
+        if music_xa + 4 >= music_xb:
+            break
+        dy = cur_slope * (music_xa - x_mid_s)
+        local_lys = [ly + dy - ya for ly in ln.line_ys]
+        dark_rel = src_page.gray[ya:yb, music_xa] < 200
+        allowed = np.zeros(yb - ya, dtype=bool)
+        for ly_rel in local_lys:
+            r0 = max(0, int(np.floor(ly_rel)) - line_band)
+            r1 = min(yb - ya, int(np.ceil(ly_rel)) + line_band + 1)
+            allowed[r0:r1] = True
+        sp_dark = int((dark_rel & (~allowed)).sum())
+        if sp_dark == 0:
+            break
+        out_r0 = max(0, int(np.floor(local_lys[0])) - 2)
+        out_r1 = min(yb - ya, int(np.ceil(local_lys[4])) + 3)
+        outside_dark = dark_rel[:out_r0].any() or dark_rel[out_r1:].any()
+        if not outside_dark:
+            music_xa += 1
+        else:
+            break
 
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya

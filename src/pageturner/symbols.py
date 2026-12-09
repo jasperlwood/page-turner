@@ -8,10 +8,14 @@ import cv2
 import numpy as np
 import pymupdf
 
-from pageturner.barlines import read_number_from_crop
+from pageturner.barlines import match_digit_component_with_margin, read_number_from_crop
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
 from pageturner.staffs import binarize_gray
+
+
+class TimeSignatureError(RuntimeError):
+    """Raised when a movement's opening time signature cannot be read."""
 
 CUE_LABELS: tuple[str, ...] = (
     "Vla.",
@@ -133,6 +137,255 @@ def _match_label_in_crop(
     return best_label
 
 
+def _parse_ts_nums(ts_label: str) -> tuple[int, int]:
+    """Parse normalized time-signature string ('C', 'C|', '3/4', '6/8', ...) into (num, denom)."""
+    if ts_label == "C":
+        return (4, 4)
+    if ts_label in ("C|", "Alla breve"):
+        return (2, 2)
+    if "/" in ts_label:
+        parts = ts_label.split("/")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return (int(parts[0]), int(parts[1]))
+    return (4, 4)
+
+
+def beats_per_bar_for_time_sig(num: int, denom: int) -> float:
+    """Return real musical beats per bar (compound meters use dotted-quarter beat units)."""
+    if denom == 8:
+        if num in (6, 9, 12):
+            return float(num) / 3.0
+        return float(num) / 2.0
+    if denom == 2:
+        return float(num)
+    if denom > 0:
+        return float(num) * (4.0 / float(denom))
+    return 4.0
+
+
+def _quarter_to_beat_scale(num: int, denom: int) -> float:
+    """Conversion factor from simple quarter-note units to beats in `(num, denom)`."""
+    if denom == 8 and num in (6, 9, 12):
+        return 2.0 / 3.0
+    if denom == 2:
+        return 0.5
+    return 1.0
+
+
+def _match_ts_digit(
+    sub_bw: np.ndarray,
+    allow_zero: bool,
+) -> tuple[str, float]:
+    """Match a single time-signature digit crop using Gaussian-blurred NCC + loop/gap tie-breaker."""
+    from pageturner.barlines import match_digit_scores
+
+    if sub_bw.size == 0 or sub_bw.shape[0] < 4 or sub_bw.shape[1] < 3:
+        return ("?", 0.0)
+    ch, cw = sub_bw.shape
+    digits_pool = "0123456789" if allow_zero else "123456789"
+    scores = match_digit_scores(
+        sub_bw,
+        font_styles=("tibo", "hebo", "tiro"),
+        allowed_digits=digits_pool,
+    )
+    ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+    if not ranked or ranked[0][1] < 0.42:
+        return ("?", 0.0)
+    best_d, best_sc = ranked[0]
+
+    # Classical serif '3' has an open upper-left gap vs closed left loop on '8'
+    if best_d == "8" and scores.get("3", 0.0) >= max(0.40, best_sc - 0.14):
+        ul_patch = sub_bw[
+            int(0.26 * ch) : max(int(0.26 * ch) + 1, int(0.45 * ch)),
+            : max(2, int(0.28 * cw)),
+        ]
+        upper_left_fill = float((ul_patch > 0).mean()) if ul_patch.size > 0 else 1.0
+        if upper_left_fill < 0.45:
+            return ("3", float(scores["3"]))
+
+    return (best_d, float(best_sc))
+
+
+def _read_stacked_ts_number(
+    clean_half: np.ndarray,
+    s: float,
+    x_group: list[tuple[int, int, int, int]],
+) -> tuple[int, float, int, int] | None:
+    """Match a 1- or 2-digit stacked time-signature numeral."""
+    if not x_group or len(x_group) > 2:
+        return None
+    x_group.sort(key=lambda b: b[0])
+    allow_zero = len(x_group) == 2
+    digits: list[str] = []
+    scores: list[float] = []
+    for i_d, (cx, cy, cw, ch) in enumerate(x_group):
+        if ch < 0.95 * s or ch > 2.45 * s or cw < 0.32 * s or cw > 2.2 * s:
+            return None
+        sub = clean_half[cy : cy + ch, cx : cx + cw]
+        d, sc = _match_ts_digit(sub, allow_zero=(allow_zero and i_d > 0))
+        if d == "?" or sc < 0.42:
+            return None
+        digits.append(d)
+        scores.append(sc)
+    val = int("".join(digits))
+    gx0 = min(b[0] for b in x_group)
+    gx1 = max(b[0] + b[2] for b in x_group)
+    return (val, float(np.mean(scores)), gx0, gx1)
+
+
+def read_time_signature_in_window(
+    gray: np.ndarray,
+    bw: np.ndarray,
+    system: System,
+    x_start: float,
+    x_end: float,
+    *,
+    strict_mid_measure: bool = False,
+) -> tuple[str, float, float] | None:
+    """Detect a stacked or C/C| time signature in `[x_start, x_end]`; returns `(label, beats_per_bar, x1)`."""
+    h, w = bw.shape
+    s = system.staff_space
+    xa = max(0, int(round(x_start)))
+    xb = min(w, int(round(x_end)))
+    ya = max(0, int(round(system.line_ys[0] - 0.50 * s)))
+    yb = min(h, int(round(system.line_ys[4] + 0.50 * s)))
+    if xb <= xa + max(4, int(round(0.8 * s))) or yb <= ya + 6:
+        return None
+
+    sub = bw[ya:yb, xa:xb]
+    dx = 0.5 * (xa + xb) - 0.5 * w
+    nom_ys = tuple(ly + system.staff_slope * dx - ya for ly in system.line_ys)
+    rel_ys = _refine_local_line_ys(sub, nom_ys, s)
+    clean = erase_staff_lines(sub, rel_ys, s)
+
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+
+    # 1. Stacked fractional time signatures (top glyph around [y0..y2], bottom around [y2..y4])
+    top_comps: list[tuple[int, int, int, int]] = []
+    bot_comps: list[tuple[int, int, int, int]] = []
+    min_d_h = max(5, int(round(1.05 * s)))
+    max_d_h = int(round(2.40 * s))
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        if not (min_d_h <= ch <= max_d_h and max(3, int(round(0.32 * s))) <= cw <= int(round(2.2 * s))):
+            continue
+        if area < max(6, int(round(0.18 * s * s))):
+            continue
+        mid_y = cy + 0.5 * ch
+        if (rel_y0 - 0.35 * s) <= cy and (cy + ch) <= (rel_y2 + 0.38 * s) and mid_y < (rel_y2 - 0.12 * s):
+            top_comps.append((cx, cy, cw, ch))
+        elif (rel_y2 - 0.38 * s) <= cy and (cy + ch) <= (rel_y4 + 0.35 * s) and mid_y > (rel_y2 + 0.12 * s):
+            bot_comps.append((cx, cy, cw, ch))
+
+    def _group_h(comps: list[tuple[int, int, int, int]]) -> list[list[tuple[int, int, int, int]]]:
+        comps_s = sorted(comps, key=lambda b: b[0])
+        grps: list[list[tuple[int, int, int, int]]] = []
+        for c in comps_s:
+            if not grps or (c[0] - max(p[0] + p[2] for p in grps[-1])) > 0.55 * s:
+                grps.append([c])
+            else:
+                grps[-1].append(c)
+        return grps
+
+    best_frac: tuple[str, float, float, float, float] | None = None
+    for tg in _group_h(top_comps):
+        num_res = _read_stacked_ts_number(clean, s, tg)
+        if num_res is None:
+            continue
+        num_val, n_sc, tx0, tx1 = num_res
+        if not (1 <= num_val <= 16):
+            continue
+        tcx = 0.5 * (tx0 + tx1)
+        for bg in _group_h(bot_comps):
+            den_res = _read_stacked_ts_number(clean, s, bg)
+            if den_res is None:
+                continue
+            den_val, d_sc, bx0, bx1 = den_res
+            if den_val not in (1, 2, 4, 8, 16):
+                continue
+            bcx = 0.5 * (bx0 + bx1)
+            if abs(tcx - bcx) > 0.95 * s:
+                continue
+            if strict_mid_measure and min(tx0, bx0) > 1.8 * s:
+                continue
+            avg_sc = 0.5 * (n_sc + d_sc)
+            rx1 = float(xa + max(tx1, bx1))
+            rx0 = float(min(tx0, bx0))
+            if best_frac is None or rx0 < best_frac[4] - 0.5 * s or (
+                abs(rx0 - best_frac[4]) <= 0.5 * s and avg_sc > best_frac[3]
+            ):
+                bpb = beats_per_bar_for_time_sig(num_val, den_val)
+                best_frac = (f"{num_val}/{den_val}", bpb, rx1, avg_sc, rx0)
+
+    if best_frac is not None:
+        return (best_frac[0], best_frac[1], best_frac[2])
+
+    # 2. Single-glyph Common Time ('C') or Cut Time ('C|') centered around line 3 (y2)
+    # Horizontally close up to 0.45*s so serif ball-terminals on 'C' stay unified with its left arc.
+    c_tmpl_tibo = _build_word_template("C", "tibo")
+    c_tmpl_tiro = _build_word_template("C", "tiro")
+    closed_c = cv2.morphologyEx(
+        clean,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(round(0.45 * s))), 1)),
+    )
+    n_c_lbl, _, c_stats, _ = cv2.connectedComponentsWithStats(closed_c, connectivity=8)
+    best_c: tuple[str, float, float, float] | None = None
+    for lbl in range(1, n_c_lbl):
+        cx, cy, cw, ch, _ = [int(v) for v in c_stats[lbl]]
+        if strict_mid_measure and cx > 1.8 * s:
+            continue
+        if cx > 2.4 * s:
+            continue
+        if not (1.45 * s <= ch <= 3.60 * s and 0.85 * s <= cw <= 2.40 * s):
+            continue
+        mid_y = cy + 0.5 * ch
+        if abs(mid_y - rel_y2) > 0.65 * s:
+            continue
+        sub_c = clean[cy : cy + ch, cx : cx + cw]
+        area = int((sub_c > 0).sum())
+        fill = area / float(max(1, cw * ch))
+        if fill > 0.65 or fill < 0.22:
+            continue
+        rmid = float((sub_c[ch // 3 : (2 * ch) // 3, int(0.65 * cw) :] > 0).mean())
+        lspine = float((sub_c[ch // 5 : (4 * ch) // 5, : max(2, int(0.38 * cw))] > 0).mean())
+        if lspine < 0.42 or rmid > 0.52:
+            continue
+        best_sc = 0.0
+        for tmpl in (c_tmpl_tibo, c_tmpl_tiro):
+            th, tw = tmpl.shape
+            if th <= 0 or tw <= 0:
+                continue
+            res_c = cv2.resize(sub_c, (tw, th), interpolation=cv2.INTER_AREA)
+            pad_c = np.pad(res_c.astype(np.float32), ((1, 1), (1, 1)))
+            pad_t = tmpl.astype(np.float32)
+            if float(pad_c.std()) > 1e-3 and float(pad_t.std()) > 1e-3:
+                sc = float(cv2.matchTemplate(pad_c, pad_t, cv2.TM_CCOEFF_NORMED).max())
+                best_sc = max(best_sc, sc)
+        col_spans = (sub_c > 0).mean(axis=0)
+        mid_cols = col_spans[max(0, int(0.28 * cw)) : min(cw, int(0.75 * cw))]
+        is_cut_time = bool(
+            ch >= 2.35 * s
+            and mid_cols.size > 0
+            and float(mid_cols.max()) >= 0.78
+            and best_sc >= 0.26
+        )
+        if is_cut_time:
+            rx1 = float(xa + cx + cw)
+            if best_c is None or best_sc > best_c[3]:
+                best_c = ("C|", 2.0, rx1, best_sc)
+            continue
+        if best_sc >= 0.44:
+            rx1 = float(xa + cx + cw)
+            if best_c is None or best_sc > best_c[3]:
+                best_c = ("C", 4.0, rx1, best_sc)
+
+    if best_c is not None:
+        return (best_c[0], best_c[1], best_c[2])
+    return None
+
+
 def _extract_solid_noteheads(clean_bw: np.ndarray, s: float) -> list[tuple[int, int]]:
     """Return list of (width, height) for filled oval notehead blobs after opening thin stems."""
     if clean_bw.size == 0 or clean_bw.shape[0] < 4 or clean_bw.shape[1] < 4:
@@ -150,7 +403,7 @@ def _extract_solid_noteheads(clean_bw: np.ndarray, s: float) -> list[tuple[int, 
             continue
         aspect = cw / float(max(1, ch))
         fill = area / float(max(1, cw * ch))
-        if 0.55 <= aspect <= 2.10 and fill >= 0.44:
+        if 0.55 <= aspect <= 1.55 and fill >= 0.44:
             heads.append((cw, ch))
     return heads
 
@@ -541,11 +794,15 @@ def _analyze_measure_contents(
     m_x1: float,
     cfg: Config,
     med_nh_size: tuple[float, float] | None = None,
+    time_sig: tuple[int, int] = (4, 4),
+    beats_per_bar: float = 4.0,
 ) -> dict:
-    """Analyze musical content inside one measure [m_x0, m_x1]."""
+    """Analyze musical content inside one measure [m_x0, m_x1] in the active time signature."""
     h, w = bw.shape
     s = system.staff_space
     y0, y1, y2, y3, y4 = system.line_ys
+    ts_num, ts_denom = time_sig
+    q_scale = _quarter_to_beat_scale(ts_num, ts_denom)
 
     xa = max(0, int(round(m_x0 + 0.15 * s)))
     xb = min(w, int(round(m_x1 - 0.15 * s)))
@@ -559,7 +816,7 @@ def _analyze_measure_contents(
             "has_half_rest": False,
             "has_trailing_rest": False,
             "is_cue_rest": False,
-            "has_shifted_whole_rest": False,
+            "is_full_rest_bar": False,
             "has_small_cue_notes": False,
             "has_cue_label": False,
             "has_held_note": False,
@@ -766,76 +1023,87 @@ def _analyze_measure_contents(
             elif abs(abs_cy - (y2 - 0.30 * s)) <= 0.35 * s:
                 has_half_rest = True
 
-    # 3. Cue rest & cue-note detection:
-    # (a) whole rest + cue ink, (b) shifted whole rest + cue ink,
-    # (c) cue instrument label ("Vla", "Vc", "Pno", "Ob", etc.), or
-    # (d) cue-sized small noteheads with zero full-size noteheads.
+    # 3. Strict cue-note detection:
+    # Only consider a played-looking measure to be a cue passage when noteheads are CLEARLY
+    # smaller than normal printed noteheads on the staff, zero normal-sized/hollow noteheads
+    # or tall normal stems appear, AND either a whole rest or a cue instrument label confirms it.
     staff_ink_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 0.0
     med_nh_h, med_nh_w = med_nh_size if med_nh_size is not None else (0.90 * s, 1.05 * s)
 
-    # Shifted whole/half rest block anywhere vertically across [y0-1.2s..y4+1.2s]
-    has_shifted_whole_rest = False
-    sh_y0 = max(0, int(round(rel_ys[0] - 1.2 * s)))
-    sh_y1 = min(clean.shape[0], int(round(rel_ys[4] + 1.2 * s)))
-    if sh_y1 > sh_y0:
-        sh_clean = clean[sh_y0:sh_y1, :]
-        n_sh, _, st_sh, _ = cv2.connectedComponentsWithStats(sh_clean, connectivity=8)
-        for lbl in range(1, n_sh):
-            rx, ry, rw, rh, area = [int(v) for v in st_sh[lbl]]
-            if (
-                cfg.whole_half_rest_min_width_s * s <= rw <= cfg.whole_half_rest_max_width_s * s
-                and max(2, int(round(0.24 * s))) <= rh <= max_rest_h
-                and area >= 0.58 * rw * rh
-            ):
-                # Require horizontal isolation (left & right neighbor strip mostly clear so beams don't match)
-                l_pad = max(0, rx - max(2, int(round(0.35 * s))))
-                r_pad = min(sh_clean.shape[1], rx + rw + max(2, int(round(0.35 * s))))
-                l_clear = (sh_clean[ry : ry + rh, l_pad:rx] > 0).sum() == 0 if rx > l_pad else True
-                r_clear = (
-                    (sh_clean[ry : ry + rh, rx + rw : r_pad] > 0).sum() == 0
-                    if r_pad > rx + rw
-                    else True
-                )
-                if l_clear and r_clear and staff_ink_dens > 0.04:
-                    has_shifted_whole_rest = True
-                    break
+    # Extract hollow contours first (used both to reject half/whole notes as cues and to detect played notes)
+    has_held_note = False
+    hollow_boxes: list[tuple[int, int, int, int]] = []
+    contours, hierarchy = cv2.findContours(staff_clean, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is not None:
+        for idx, cnt in enumerate(contours):
+            if hierarchy[0][idx][3] != -1:
+                hx, hy, hw, hh = cv2.boundingRect(cnt)
+                if 0.35 * s <= hw <= 1.3 * s and 0.30 * s <= hh <= 1.0 * s:
+                    has_held_note = True
+                    hollow_boxes.append((hx, hy, hw, hh))
 
-    # Notehead size comparison for cue notes
     nh_band_y0 = max(0, int(round(rel_ys[0] - 2.0 * s)))
     nh_band_y1 = min(clean.shape[0], int(round(rel_ys[4] + 2.0 * s)))
-    nh_blobs = _extract_solid_noteheads(clean[nh_band_y0:nh_band_y1, :], s) if nh_band_y1 > nh_band_y0 else []
+    nh_blobs = (
+        _extract_solid_noteheads(clean[nh_band_y0:nh_band_y1, :], s)
+        if nh_band_y1 > nh_band_y0
+        else []
+    )
     nh_heights = [ch for _, ch in nh_blobs]
     nh_widths = [cw for cw, _ in nh_blobs]
+
+    # Check stem heights inside measure: tall stems (>= 2.65*s) belong to normal played notes/chords
+    n_st, _, st_stats, _ = cv2.connectedComponentsWithStats(clean[nh_band_y0:nh_band_y1, :], connectivity=8)
+    max_stem_h = 0
+    for lbl in range(1, n_st):
+        _, _, scw, sch, _ = [int(v) for v in st_stats[lbl]]
+        if scw <= int(round(2.8 * s)) and sch > max_stem_h:
+            max_stem_h = sch
+
+    small_cue_ovals = [
+        (cw, ch)
+        for (cw, ch) in nh_blobs
+        if (
+            0.36 * s <= ch <= 0.68 * med_nh_h
+            and 0.42 * s <= cw <= 0.72 * med_nh_w
+            and 0.72 <= (cw / float(max(1, ch))) <= 1.65
+        )
+    ]
     has_small_cue_notes = bool(
-        len(nh_heights) >= 2
-        and float(np.median(nh_heights)) <= 0.72 * med_nh_h
-        and float(np.median(nh_widths)) <= 0.78 * med_nh_w
-        and max(nh_heights) < 0.88 * med_nh_h
-    )
-    distinctly_small_cues = bool(
-        len(nh_heights) >= 2
-        and float(np.median(nh_heights)) <= 0.68 * med_nh_h
-        and max(nh_heights) < 0.84 * med_nh_h
+        not has_held_note
+        and len(small_cue_ovals) >= 2
+        and len(nh_heights) > 0
+        and max(nh_heights) < 0.78 * med_nh_h
+        and max(nh_widths) < 0.85 * med_nh_w
+        and max_stem_h < int(round(2.65 * s))
     )
 
-    below_y0 = max(0, int(round(y4 - 0.25 * s)))
-    below_y1 = min(h, int(round(y4 + 3.0 * s)))
-    below_crop = gray[below_y0:below_y1, xa:xb] if below_y1 > below_y0 else gray[0:0, 0:0]
-    cue_lbl_above = _match_label_in_crop(above_crop, CUE_LABELS, s, min_score=0.56)
-    cue_lbl_below = (
-        None
-        if cue_lbl_above is not None
-        else _match_label_in_crop(below_crop, CUE_LABELS, s, min_score=0.56)
-    )
-    has_cue_label = (cue_lbl_above is not None) or (cue_lbl_below is not None)
+    has_cue_label = False
+    if has_small_cue_notes or (has_whole_rest and staff_ink_dens > 0.06 and not has_held_note):
+        below_y0 = max(0, int(round(y4 - 0.25 * s)))
+        below_y1 = min(h, int(round(y4 + 3.0 * s)))
+        below_crop = gray[below_y0:below_y1, xa:xb] if below_y1 > below_y0 else gray[0:0, 0:0]
+        cue_lbl_above = _match_label_in_crop(above_crop, CUE_LABELS, s, min_score=0.58)
+        cue_lbl_below = (
+            None
+            if cue_lbl_above is not None
+            else _match_label_in_crop(below_crop, CUE_LABELS, s, min_score=0.58)
+        )
+        has_cue_label = (cue_lbl_above is not None) or (cue_lbl_below is not None)
 
     is_cue_rest = bool(
         not has_multibar_rest
+        and not has_held_note
         and (
-            (has_whole_rest and staff_ink_dens > 0.06)
-            or has_shifted_whole_rest
-            or distinctly_small_cues
-            or (has_cue_label and (has_small_cue_notes or has_whole_rest or staff_ink_dens > 0.025))
+            (has_whole_rest and has_small_cue_notes)
+            or (has_small_cue_notes and has_cue_label)
+            or (
+                has_whole_rest
+                and has_cue_label
+                and staff_ink_dens > 0.04
+                and max_stem_h < int(round(2.65 * s))
+                and (not nh_heights or max(nh_heights) < 0.78 * med_nh_h)
+            )
         )
     )
 
@@ -848,12 +1116,10 @@ def _analyze_measure_contents(
             fx, fy, fw, fh, farea = [int(v) for v in st_ab[lbl]]
             if 1.15 * s <= fw <= 2.4 * s and 0.45 * s <= fh <= 1.05 * s and farea <= 0.50 * fw * fh:
                 arc = above_clean[fy : fy + fh, fx : fx + fw]
-                # Check upward arch geometry: top-center has ink while bottom-center is hollow
                 top_mid = (arc[: max(1, fh // 2), fw // 3 : (2 * fw) // 3] > 0).sum()
                 bot_mid = (arc[max(1, fh // 2) :, fw // 3 : (2 * fw) // 3] > 0).sum()
                 if top_mid <= bot_mid:
                     continue
-                # Check for isolated small central dot right underneath arc
                 dot_y0 = fy + int(round(0.50 * fh))
                 dot_y1 = min(above_clean.shape[0], fy + fh + int(round(0.60 * s)))
                 dot_x0 = fx + int(round(0.32 * fw))
@@ -864,25 +1130,11 @@ def _analyze_measure_contents(
                     has_fermata = True
                     break
 
-    # 5. Held note detection (hollow oval notehead inside measure)
-    has_held_note = False
-    contours, hierarchy = cv2.findContours(staff_clean, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-    if hierarchy is not None:
-        for idx, cnt in enumerate(contours):
-            # Look for inner hole (parent != -1) sized like a whole/half notehead interior
-            if hierarchy[0][idx][3] != -1:
-                _, _, hw, hh = cv2.boundingRect(cnt)
-                if 0.35 * s <= hw <= 1.3 * s and 0.30 * s <= hh <= 1.0 * s:
-                    has_held_note = True
-                    break
-
-    # 6. Trailing rest & busy running 8ths/16ths detection
-    # Inspect the trailing slice right before the right barline
+    # 5. Trailing rest & busy running 8ths/16ths detection
     trail_w = min(mw, max(4, int(round(2.6 * s))))
     trail = staff_clean[:, max(0, mw - trail_w) :]
     trail_dens = float((trail > 0).mean()) if trail.size > 0 else 0.0
 
-    # Detect beams (long horizontal/slanted thick strokes >= 1.5s wide and >= 0.22s tall)
     half_start = max(0, mw // 2)
     tail_half = clean[:, half_start:]
     beam_h = max(3, int(round(0.24 * s)))
@@ -890,46 +1142,39 @@ def _analyze_measure_contents(
     beams = cv2.morphologyEx(tail_half, cv2.MORPH_OPEN, beam_k)
     has_beam_in_tail = float((beams > 0).sum()) >= max(10.0, 0.95 * s * s)
 
-    # Check if measure ends cleanly (low ink in final ~1.2s) vs active running notes
     final_slice = staff_clean[:, max(0, mw - max(3, int(round(1.35 * s)))) :]
     final_dens = float((final_slice > 0).mean()) if final_slice.size > 0 else 0.0
 
-    has_trailing_rest = bool(
-        not has_multibar_rest
-        and not has_whole_rest
-        and not is_cue_rest
-        and (has_half_rest or (final_dens < 0.045 and trail_dens < 0.095 and not has_beam_in_tail))
-    )
-    is_busy_running = bool(
-        not has_multibar_rest
-        and not has_whole_rest
-        and not is_cue_rest
-        and (has_beam_in_tail or final_dens >= 0.10 or (trail_dens >= 0.14 and not has_half_rest))
-    )
-
-    # 7. Beat-level trailing rest, leading rest, last-beat pickup, and note-count estimation
+    # 6. True unbroken note-to-note silence, rest glyphs, last-beat pickups, and note count
     trailing_rest_beats = 0.0
     leading_rest_beats = 0.0
     has_pickup_in_last_beat = False
     note_count = 0
+    is_full_rest_bar = False
 
     if has_multibar_rest:
-        trailing_rest_beats = float(4.0 * multibar_count)
-        leading_rest_beats = float(4.0 * multibar_count)
-    elif has_whole_rest or is_cue_rest:
-        trailing_rest_beats = 4.0
-        leading_rest_beats = 4.0
+        is_full_rest_bar = True
+        trailing_rest_beats = float(beats_per_bar * multibar_count)
+        leading_rest_beats = float(beats_per_bar * multibar_count)
+    elif is_cue_rest:
+        is_full_rest_bar = True
+        trailing_rest_beats = float(beats_per_bar)
+        leading_rest_beats = float(beats_per_bar)
     else:
         pitch_y0 = max(0, int(round(rel_ys[0] - 2.2 * s)))
         pitch_y1 = min(clean.shape[0], int(round(rel_ys[4] + 2.2 * s)))
         pitch_clean = clean[pitch_y0:pitch_y1, :]
         n_pc, _, st_pc, _ = cv2.connectedComponentsWithStats(pitch_clean, connectivity=8)
 
-        note_events: list[tuple[int, int]] = []  # (x0, x1) inside pitch band
-        rest_glyphs: list[tuple[int, int, float]] = []  # (x0, x1, beats)
+        note_events: list[tuple[int, int]] = []  # (x0, x1) played notes/chords
+        rest_glyphs: list[tuple[int, int, float]] = []  # (x0, x1, real_beats)
         min_comp_area = max(3, int(round(0.05 * s * s)))
-        note_band_top = rel_ys[0] - 1.45 * s
-        note_band_bot = rel_ys[4] + 1.35 * s
+        note_band_top = rel_ys[0] - 1.50 * s
+        note_band_bot = rel_ys[4] + 1.45 * s
+
+        # Always include hollow noteheads (whole/half notes) as played note events
+        for hx, _, hw, _ in hollow_boxes:
+            note_events.append((hx, hx + hw))
 
         for lbl in range(1, n_pc):
             cx, cy, cw, ch, area = [int(v) for v in st_pc[lbl]]
@@ -940,7 +1185,7 @@ def _analyze_measure_contents(
             abs_mid_y = abs_cy0 + 0.5 * ch
             fill = area / float(max(1, cw * ch))
 
-            # Skip whole/half rest bars already handled
+            # Bar rest block (whole/half rest strictly without attached stem/notehead)
             is_bar_rest = (
                 cfg.whole_half_rest_min_width_s * s <= cw <= cfg.whole_half_rest_max_width_s * s
                 and cfg.whole_half_rest_min_height_s * s <= ch <= max_rest_h
@@ -952,21 +1197,24 @@ def _analyze_measure_contents(
             )
             if is_bar_rest:
                 if abs(abs_mid_y - (rel_ys[2] - 0.30 * s)) <= 0.40 * s:
-                    rest_glyphs.append((cx, cx + cw, 2.0))
+                    half_b = min(max(0.5, beats_per_bar - 0.5), 2.0 * q_scale)
+                    rest_glyphs.append((cx, cx + cw, half_b))
                 continue
 
-            # Check standalone quarter or eighth rest strictly inside the staff
+            # Standalone quarter / eighth rest inside staff (excluding stems touching noteheads)
             if (
                 abs_cy0 >= rel_ys[0] - 0.25 * s
                 and abs_cy1 <= rel_ys[4] + 0.25 * s
-                and 0.30 * s <= cw <= 1.35 * s
+                and 0.25 * s <= cw <= 1.35 * s
                 and 0.95 * s <= ch <= 3.30 * s
             ):
                 comp_sub = pitch_clean[cy : cy + ch, cx : cx + cw]
                 max_col_fill = float((comp_sub > 0).sum(axis=0).max()) / float(max(1, ch))
-                if max_col_fill < 0.70 and fill <= 0.58:
-                    beats = 1.0 if ch >= 1.65 * s else 0.5
-                    rest_glyphs.append((cx, cx + cw, beats))
+                is_squiggly_rest = max_col_fill < 0.70 and fill <= 0.58
+                is_engraver_qrest = 0.25 * s <= cw <= 0.52 * s and 1.25 * s <= ch <= 1.90 * s and fill >= 0.85
+                if is_squiggly_rest or is_engraver_qrest:
+                    raw_b = 1.0 if ch >= 1.55 * s else 0.5
+                    rest_glyphs.append((cx, cx + cw, min(beats_per_bar, raw_b * q_scale)))
                     continue
 
             # Ignore isolated thin wide slur/hairpin arcs
@@ -981,14 +1229,19 @@ def _analyze_measure_contents(
             note_events.append((cx, cx + cw))
 
         if not note_events:
-            if has_half_rest or rest_glyphs:
-                tot_r = min(4.0, sum(b for _, _, b in rest_glyphs))
-                trailing_rest_beats = float(max(2.0 if has_half_rest else 0.0, tot_r))
-                leading_rest_beats = trailing_rest_beats
-            elif staff_ink_dens < 0.03:
-                trailing_rest_beats = 4.0
-                leading_rest_beats = 4.0
+            if has_whole_rest or (not rest_glyphs and staff_ink_dens < 0.03):
+                is_full_rest_bar = True
+                trailing_rest_beats = float(beats_per_bar)
+                leading_rest_beats = float(beats_per_bar)
+            elif rest_glyphs:
+                tot_r = min(float(beats_per_bar), sum(b for _, _, b in rest_glyphs))
+                is_full_rest_bar = bool(has_half_rest and tot_r >= beats_per_bar - 0.25)
+                trailing_rest_beats = round(tot_r, 2)
+                leading_rest_beats = round(tot_r, 2)
         else:
+            # Played bar: NEVER mark as silent whole-rest bar!
+            has_whole_rest = False
+            is_full_rest_bar = False
             note_events.sort(key=lambda iv: iv[0])
             merged_x: list[tuple[int, int]] = []
             merge_gap = max(2, int(round(0.55 * s)))
@@ -1001,28 +1254,31 @@ def _analyze_measure_contents(
             first_note_x = merged_x[0][0]
             last_note_x = merged_x[-1][1]
 
-            last_beat_cutoff = mw - max(1.55 * s, 0.25 * mw)
-            if last_note_x >= last_beat_cutoff or (has_beam_in_tail and final_dens >= 0.08):
+            last_beat_frac = min(0.38, 1.0 / max(2.0, float(beats_per_bar)))
+            last_beat_cutoff = mw - max(1.45 * s, last_beat_frac * mw)
+            has_trailing_rest_glyph = any(rx0 >= last_note_x - 2 for rx0, _, _ in rest_glyphs)
+            if (last_note_x >= last_beat_cutoff or (has_beam_in_tail and final_dens >= 0.08)) and not has_trailing_rest_glyph:
                 has_pickup_in_last_beat = True
                 trailing_rest_beats = 0.0
             else:
+                # ONLY rest glyphs strictly AFTER the last played note count as trailing silence
                 trail_glyph_beats = sum(b for rx0, _, b in rest_glyphs if rx0 >= last_note_x - 2)
-                if has_half_rest and last_note_x <= 0.65 * mw and trail_glyph_beats < 2.0:
-                    trail_glyph_beats = max(trail_glyph_beats, 2.0)
-                trail_frac = max(0.0, (mw - last_note_x) / float(max(1, mw)))
-                if trail_glyph_beats > 0.0 or trail_frac >= 0.24:
-                    trailing_rest_beats = round(
-                        min(3.75, max(trail_glyph_beats, trail_frac * 4.0)), 2
-                    )
+                if trail_glyph_beats > 0.0:
+                    trailing_rest_beats = round(min(max(0.5, beats_per_bar - 0.5), trail_glyph_beats), 2)
 
+            # ONLY rest glyphs strictly BEFORE the first played note count as leading silence
             lead_glyph_beats = sum(b for _, rx1, b in rest_glyphs if rx1 <= first_note_x + 2)
-            if has_half_rest and first_note_x >= 0.35 * mw and lead_glyph_beats < 2.0:
-                lead_glyph_beats = max(lead_glyph_beats, 2.0)
-            lead_frac = max(0.0, first_note_x / float(max(1, mw)))
-            if lead_glyph_beats > 0.0 or lead_frac >= 0.28:
-                leading_rest_beats = round(
-                    min(3.75, max(lead_glyph_beats, lead_frac * 4.0)), 2
-                )
+            if lead_glyph_beats > 0.0:
+                leading_rest_beats = round(min(max(0.5, beats_per_bar - 0.5), lead_glyph_beats), 2)
+
+    has_trailing_rest = bool(
+        is_full_rest_bar or (not has_pickup_in_last_beat and trailing_rest_beats >= 0.5)
+    )
+    is_busy_running = bool(
+        not is_full_rest_bar
+        and trailing_rest_beats < 0.5
+        and (has_beam_in_tail or final_dens >= 0.10 or trail_dens >= 0.14)
+    )
 
     return {
         "has_multibar_rest": has_multibar_rest,
@@ -1031,7 +1287,7 @@ def _analyze_measure_contents(
         "has_half_rest": has_half_rest,
         "has_trailing_rest": has_trailing_rest,
         "is_cue_rest": is_cue_rest,
-        "has_shifted_whole_rest": has_shifted_whole_rest,
+        "is_full_rest_bar": is_full_rest_bar,
         "has_small_cue_notes": has_small_cue_notes,
         "has_cue_label": has_cue_label,
         "has_held_note": has_held_note,
@@ -1140,6 +1396,8 @@ def analyze_systems_symbols(
     med_nh_size = _estimate_median_notehead_size(bw_cache, systems)
     cur_clef = "treble"
     cur_key = 0
+    cur_ts_label = "4/4"
+    cur_bpb = 4.0
     inside_repeat = False
     cur_tempo_is_fast = False
 
@@ -1154,7 +1412,6 @@ def analyze_systems_symbols(
         )
         sys.opening_clef = op_clef
         sys.opening_key = op_key
-        sys.content_x0 = content_x0
         hdr_x1 = keysig_bbox.x1 if keysig_bbox is not None else clef_bbox.x1
         sys.header_bbox = BBox(
             sys.staff_x0,
@@ -1162,6 +1419,23 @@ def analyze_systems_symbols(
             hdr_x1 + 0.15 * s,
             min(float(page.height), sys.line_ys[4] + 2.2 * s),
         )
+
+        ts_res = read_time_signature_in_window(
+            page.gray,
+            bw,
+            sys,
+            max(sys.staff_x0, content_x0 - 0.30 * s),
+            content_x0 + 3.2 * s,
+        )
+        if ts_res is not None:
+            ts_label, ts_bpb, ts_x1 = ts_res
+            sys.opening_time_sig = ts_label
+            sys.opening_beats_per_bar = ts_bpb
+            cur_ts_label = ts_label
+            cur_bpb = ts_bpb
+            content_x0 = max(content_x0, ts_x1 + 0.30 * s)
+
+        sys.content_x0 = content_x0
 
         # Register into header library (prefer full clean headers)
         sig_key = (op_clef, op_key)
@@ -1202,8 +1476,32 @@ def analyze_systems_symbols(
                 left_x = max(left_x, right_x)
                 analysis_left_x = max(analysis_left_x, float(bar.x_right) if bar.x_right > 0 else right_x)
                 continue
+
+            if measures and measures[-1].ends_with_kind == "double":
+                mid_ts = read_time_signature_in_window(
+                    page.gray,
+                    bw,
+                    sys,
+                    max(sys.staff_x0, analysis_left_x - 0.1 * s),
+                    min(analysis_right_x, analysis_left_x + 3.8 * s),
+                    strict_mid_measure=True,
+                )
+                if mid_ts is not None:
+                    cur_ts_label, cur_bpb, ts_x1 = mid_ts
+                    analysis_left_x = max(
+                        analysis_left_x, min(analysis_right_x - 0.2 * s, ts_x1 + 0.25 * s)
+                    )
+
             info = _analyze_measure_contents(
-                page.gray, bw, sys, analysis_left_x, analysis_right_x, cfg, med_nh_size=med_nh_size
+                page.gray,
+                bw,
+                sys,
+                analysis_left_x,
+                analysis_right_x,
+                cfg,
+                med_nh_size=med_nh_size,
+                time_sig=_parse_ts_nums(cur_ts_label),
+                beats_per_bar=cur_bpb,
             )
             # Propagate multi-bar cue passages cleanly across adjacent cue bars
             if (
@@ -1211,13 +1509,14 @@ def analyze_systems_symbols(
                 and not info["has_multibar_rest"]
                 and measures
                 and measures[-1].is_cue_rest
-                and (info["has_small_cue_notes"] or info["has_shifted_whole_rest"])
+                and info["has_small_cue_notes"]
             ):
                 info["is_cue_rest"] = True
 
             if info["is_cue_rest"] and not info["has_multibar_rest"]:
-                info["trailing_rest_beats"] = max(4.0, float(info["trailing_rest_beats"]))
-                info["leading_rest_beats"] = max(4.0, float(info["leading_rest_beats"]))
+                info["is_full_rest_bar"] = True
+                info["trailing_rest_beats"] = max(float(cur_bpb), float(info["trailing_rest_beats"]))
+                info["leading_rest_beats"] = max(float(cur_bpb), float(info["leading_rest_beats"]))
                 info["has_pickup_in_last_beat"] = False
                 info["is_busy_running"] = False
                 info["note_count"] = 0
@@ -1299,6 +1598,9 @@ def analyze_systems_symbols(
                 tempo_is_fast=cur_tempo_is_fast,
                 is_section_end=bool(bar.kind in ("double", "repeat_end", "final") or has_key_after),
                 has_key_change_after=has_key_after,
+                is_full_rest_bar=bool(info["is_full_rest_bar"]),
+                time_sig=cur_ts_label,
+                beats_per_bar=float(cur_bpb),
             )
             measures.append(m)
             left_x = right_x

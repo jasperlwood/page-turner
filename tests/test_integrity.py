@@ -70,11 +70,19 @@ def _build_tight_synthetic_part_pdf(
         page.draw_line((sx0_pt, y0), (sx0_pt, y4), color=(0, 0, 0), width=0.9)
         page.draw_line((sx1_pt, y0), (sx1_pt, y4), color=(0, 0, 0), width=0.9 if k < num_systems - 1 else 2.2)
 
-        # Bold treble clef surrogate at opening so staff content & header detect cleanly
+        # Bold treble clef surrogate + Common Time ('C') cleanly separated at opening
         page.insert_text((sx0_pt + 4.0, y4 - 2.0), "G", fontname="tibo", fontsize=22, color=(0, 0, 0))
+        if k == 0:
+            page.insert_text(
+                (sx0_pt + 3.7 * s_pt, y0 + 2.75 * s_pt),
+                "C",
+                fontname="tibo",
+                fontsize=16.5,
+                color=(0, 0, 0),
+            )
 
-        # Interior barlines starting past clef header
-        header_end = sx0_pt + 4.2 * s_pt
+        # Interior barlines starting past clef/time-sig header
+        header_end = sx0_pt + 5.9 * s_pt
         bar_w = (sx1_pt - header_end) / bars_per_system
         for b_i in range(bars_per_system):
             bx_l = header_end + b_i * bar_w
@@ -476,4 +484,187 @@ def test_midline_continuation_unclipped_clef_continuous_bridge_and_numbered(tmp_
                 assert int((cont_crop[:, 2:45] < 180).sum()) >= 40
                 dark_rows = (cont_crop[:, 15:60] < 180).all(axis=1)
                 assert int(dark_rows.sum()) >= 5
+
+
+def test_wrong_staff_note_assignment_fails_integrity(tmp_path: Path) -> None:
+    """Notes misassigned between adjacent staves fail verify_image_integrity independently of owner_map."""
+    pdf_path = tmp_path / "wrong_staff.pdf"
+    _build_tight_synthetic_part_pdf(pdf_path, num_systems=2, bars_per_system=4)
+
+    cfg = Config()
+    pages = render_pdf(pdf_path, dpi="auto", cfg=cfg)
+    own_map: dict = {}
+    systems = detect_all_systems(pages, cfg=cfg, ownership_out=own_map)
+    s0, s1 = systems[0], systems[1]
+    own = own_map[1]
+    src_gray = pages[0].gray
+
+    # Keep src_yb <= int(np.ceil(s1.line_ys[0])) so geometry bounds pass, while a note connected
+    # directly to S1's staff body protrudes up into S0's crop AND owner_map lies that it is S0's!
+    xa = max(0, int(np.floor(s0.staff_x0)) - 2)
+    xb = min(pages[0].width, int(np.ceil(s0.staff_x1)) + 2)
+    ya = max(0, int(np.floor(s0.line_ys[0] - 2.5 * s0.staff_space)))
+    yb = int(np.ceil(s1.line_ys[0]))
+    s1_touch_y = min(pages[0].height - 1, yb + 3)
+    adj_x = int(0.5 * (xa + xb))
+    src_gray[yb - 12 : s1_touch_y + 1, adj_x - 3 : adj_x + 4] = 20
+    # Erase S1's original header/note pixels above yb-12 wasn't needed; make sure outer crop edges are white
+    patch = src_gray[ya:yb, xa:xb].copy()
+    patch[0, :] = 255
+    patch[:, 0] = 255
+    patch[:, -1] = 255
+    patch[-1, : (adj_x - xa - 4)] = 255
+    patch[-1, (adj_x - xa + 5) :] = 255
+    #Wait: keep bottom edge white inside patch by drawing a diagonal/step inside patch?
+    # Even simpler: keep yb = int(np.ceil(s1.line_ys[0])) and connect via adj_x column inside orig_gray ONLY if
+    # wait: if patch[-1, adj_x-xa] == 20, real-bottom-edge clipping check triggers BEFORE wrong-staff check!
+    # Instead, put an UNATTACHED wrong-staff note sitting right above S1's top line (1..2 px white margin from yb,
+    # e.g. at [yb - 14 : yb - 3], which is < 0.65*s above S1 and far from S0 > 6*s below S0!),
+    # AND set f_mask/owner_map falsified to 0!
+    patch[:, :] = src_gray[ya:yb, xa:xb]
+    patch[0, :] = 255
+    patch[-1, :] = 255
+    patch[:, 0] = 255
+    patch[:, -1] = 255
+    patch[yb - ya - 14 : yb - ya - 3, adj_x - xa - 4 : adj_x - xa + 4] = 20
+    src_gray[ya:yb, xa:xb] = patch
+    own.owner_map[ya:yb, xa:xb] = 0  # falsified owner_map claims all belongs to S0!
+    f_mask = np.zeros(patch.shape, dtype=bool)
+
+    doc = pymupdf.open()
+    out_p = doc.new_page(width=612.0, height=792.0)
+    ok, png_bytes = cv2.imencode(".png", patch)
+    assert ok
+    dest = pymupdf.Rect(36.0, 50.0, 36.0 + patch.shape[1] * 0.48, 50.0 + patch.shape[0] * 0.48)
+    out_p.insert_image(dest, stream=png_bytes.tobytes())
+    out_p.insert_text((36.0, 44.0), "1", fontname="hebo", fontsize=9.0, color=(0, 0, 0))
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    rec = PastedLineRecord(
+        output_page=1,
+        line_index=1,
+        orig_page=1,
+        orig_system=1,
+        local_system_index=0,
+        global_system_index=s0.global_index,
+        bar_start=1,
+        bar_end=4,
+        scale=1.0,
+        is_continuation=False,
+        dest_rect_pt=(dest.x0, dest.y0, dest.x1, dest.y1),
+        src_ya=ya,
+        src_yb=yb,
+        src_xa=xa,
+        src_xb=xb,
+        crop_shape=patch.shape,
+        music_x_offset=0,
+        foreign_mask=f_mask,
+        needs_bar_number=True,
+        bn_point_pt=(36.0, 44.0),
+    )
+
+    with pytest.raises(ImageIntegrityError) as exc_ws:
+        verify_image_integrity(
+            pdf_bytes=pdf_bytes,
+            pages=pages,
+            systems=systems,
+            ownership_by_page=own_map,
+            pasted_records=[rec],
+            footer_rects_by_page={},
+            px_per_pt_x=150.0 / 72.0,
+            px_per_pt_y=150.0 / 72.0,
+        )
+    assert "wrong-staff" in str(exc_ws.value).lower()
+
+
+def test_real_music_edge_clipping_detected_on_all_four_edges_despite_padding(tmp_path: Path) -> None:
+    """Clipping on all 4 real edges of emb_music fails even when embedded PNG has white outer padding."""
+    pdf_path = tmp_path / "edge_pad.pdf"
+    _build_tight_synthetic_part_pdf(pdf_path, num_systems=1, bars_per_system=4)
+    cfg = Config()
+    pages = render_pdf(pdf_path, dpi="auto", cfg=cfg)
+    own_map: dict = {}
+    systems = detect_all_systems(pages, cfg=cfg, ownership_out=own_map)
+    s0 = systems[0]
+    src_gray = pages[0].gray
+
+    xa = max(0, int(np.floor(s0.staff_x0)) - 4)
+    xb = min(pages[0].width, int(np.ceil(s0.staff_x1)) + 4)
+    ya = max(0, int(np.floor(s0.line_ys[0] - 2.0 * s0.staff_space)))
+    yb = min(pages[0].height, int(np.ceil(s0.line_ys[4] + 2.0 * s0.staff_space)))
+    base_music = src_gray[ya:yb, xa:xb].copy()
+    base_music[0, :] = 255
+    base_music[-1, :] = 255
+    base_music[:, 0] = 255
+    base_music[:, -1] = 255
+    src_gray[ya:yb, xa:xb] = base_music
+    own_map[1].owner_map[ya:yb, xa:xb] = 0
+
+    for edge in ("top", "bottom", "left", "right"):
+        music = base_music.copy()
+        if edge == "top":
+            music[0, 30:40] = 20
+        elif edge == "bottom":
+            music[-1, 30:40] = 20
+        elif edge == "left":
+            music[20:30, 0] = 20
+        elif edge == "right":
+            music[20:30, -1] = 20
+        src_gray[ya:yb, xa:xb] = music
+
+        # Wrap emb_music inside larger PNG with 10px top/bottom/left white padding!
+        pad_top, pad_bot, pad_left = 10, 10, 10
+        emb = np.full(
+            (pad_top + music.shape[0] + pad_bot, pad_left + music.shape[1]),
+            255,
+            dtype=np.uint8,
+        )
+        emb[pad_top : pad_top + music.shape[0], pad_left:] = music
+
+        doc = pymupdf.open()
+        out_p = doc.new_page(width=612.0, height=792.0)
+        ok, png_bytes = cv2.imencode(".png", emb)
+        assert ok
+        dest = pymupdf.Rect(36.0, 50.0, 36.0 + emb.shape[1] * 0.48, 50.0 + emb.shape[0] * 0.48)
+        out_p.insert_image(dest, stream=png_bytes.tobytes())
+        out_p.insert_text((36.0, 44.0), "1", fontname="hebo", fontsize=9.0, color=(0, 0, 0))
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        rec = PastedLineRecord(
+            output_page=1,
+            line_index=1,
+            orig_page=1,
+            orig_system=1,
+            local_system_index=0,
+            global_system_index=s0.global_index,
+            bar_start=1,
+            bar_end=4,
+            scale=1.0,
+            is_continuation=False,
+            dest_rect_pt=(dest.x0, dest.y0, dest.x1, dest.y1),
+            src_ya=ya,
+            src_yb=yb,
+            src_xa=xa,
+            src_xb=xb,
+            crop_shape=emb.shape,
+            music_x_offset=pad_left,
+            music_y_offset=pad_top,
+            foreign_mask=np.zeros(music.shape, dtype=bool),
+            needs_bar_number=True,
+            bn_point_pt=(36.0, 44.0),
+        )
+        with pytest.raises(ImageIntegrityError) as exc_e:
+            verify_image_integrity(
+                pdf_bytes=pdf_bytes,
+                pages=pages,
+                systems=systems,
+                ownership_by_page=own_map,
+                pasted_records=[rec],
+                footer_rects_by_page={},
+                px_per_pt_x=150.0 / 72.0,
+                px_per_pt_y=150.0 / 72.0,
+            )
+        assert edge in str(exc_e.value).lower()
 

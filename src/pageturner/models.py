@@ -133,6 +133,9 @@ class Measure:
     tempo_is_fast: bool = False
     is_section_end: bool = False
     has_key_change_after: bool = False
+    time_sig: str = "4/4"
+    beats_per_bar: float = 4.0
+    is_full_rest_bar: bool = False
 
 
 @dataclass
@@ -156,6 +159,8 @@ class System:
     has_printed_bar_number: bool = False
     opening_clef: str = "treble"
     opening_key: int = 0
+    opening_time_sig: Optional[str] = None
+    opening_beats_per_bar: Optional[float] = None
     header_bbox: Optional[BBox] = None
     movement_index: int = 1
     first_bar: int = 1

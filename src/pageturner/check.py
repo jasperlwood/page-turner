@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
-from pageturner.models import BarCountCheck, LineSlice, Movement, PagePlan, RenderedLineMetrics, System
+import cv2
+import numpy as np
+
+from pageturner.models import (
+    BarCountCheck,
+    LineSlice,
+    Movement,
+    PageImage,
+    PagePlan,
+    RenderedLineMetrics,
+    System,
+)
+from pageturner.staffs import erase_staff_lines, refine_local_line_ys
 
 
 class BarCountMismatchError(RuntimeError):
@@ -13,16 +25,150 @@ def _format_bar_range(start_bar: int, end_bar: int) -> str:
     return str(start_bar) if start_bar == end_bar else f"{start_bar}-{end_bar}"
 
 
+def _independent_count_system_barlines(page: PageImage, sys: System) -> list[float]:
+    """Count interior/ending barlines directly on `page.gray` independently of `barlines.py`.
+
+    Uses morphological vertical opening to extract vertical strokes spanning `[y0..y4]`,
+    followed by local staff-line erasure and morphological notehead/beam/hollow-notehead
+    rejection before clustering multi-stroke (double/repeat/final) barlines.
+    """
+    s = float(sys.staff_space)
+    if s <= 0.0:
+        return []
+    h, w = page.gray.shape
+    xa = max(0, int(round(sys.staff_x0)))
+    xb = min(w, int(round(sys.staff_x1)) + 4)
+    x_mid = 0.5 * (sys.staff_x0 + sys.staff_x1)
+    y0_min = min(
+        sys.line_ys[0],
+        sys.line_ys[0] + sys.staff_slope * (xb - x_mid),
+        sys.line_ys[0] + sys.staff_slope * (xa - x_mid),
+    )
+    y4_max = max(
+        sys.line_ys[4],
+        sys.line_ys[4] + sys.staff_slope * (xb - x_mid),
+        sys.line_ys[4] + sys.staff_slope * (xa - x_mid),
+    )
+    ya = max(0, int(round(y0_min - 1.8 * s)))
+    yb = min(h, int(round(y4_max + 1.8 * s)))
+    if xb <= xa + 6 or yb <= ya + 8:
+        return []
+
+    sub = page.gray[ya:yb, xa:xb]
+    bw = (sub < 195).astype(np.uint8) * 255
+    bw_c = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 3)))
+    v_k = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(5, int(round(3.4 * s)))))
+    v_only = cv2.morphologyEx(bw_c, cv2.MORPH_OPEN, v_k)
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(v_only, connectivity=8)
+
+    hdr_cut = max(sys.staff_x0 + 1.0 * s, sys.content_x0 - 0.35 * s)
+    e_k = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (max(3, int(round(0.42 * s))), max(3, int(round(0.42 * s)))),
+    )
+    b_k = cv2.getStructuringElement(
+        cv2.MORPH_RECT,
+        (max(5, int(round(0.95 * s))), max(3, int(round(0.26 * s)))),
+    )
+    pad_x = max(8, int(round(1.4 * s)))
+
+    strokes: list[tuple[float, bool]] = []
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
+        ax = xa + cx + 0.5 * cw
+        if ax < hdr_cut:
+            continue
+        dy = sys.staff_slope * (ax - x_mid)
+        y0_rel = sys.line_ys[0] + dy - ya
+        y4_rel = sys.line_ys[4] + dy - ya
+        top_err = (cy - y0_rel) / s
+        bot_err = (cy + ch - y4_rel) / s
+        if not (-0.48 <= top_err <= 0.28 and -0.22 <= bot_err <= 0.65 and 3.85 * s <= ch <= 4.85 * s):
+            continue
+
+        if cw >= max(4, int(round(0.42 * s))):
+            strokes.append((ax, True))
+            continue
+
+        lx0 = max(0, cx - pad_x)
+        lx1 = min(bw.shape[1], cx + cw + pad_x)
+        loc = bw[:, lx0:lx1]
+        loc_ys = refine_local_line_ys(loc, tuple(ly + dy - ya for ly in sys.line_ys), s)
+        lcl = erase_staff_lines(loc, loc_ys, s)
+        sx0 = cx - lx0
+        sx1 = sx0 + cw
+        lnv = lcl.copy()
+        lnv[:, max(0, sx0 - 1) : min(lnv.shape[1], sx1 + 1)] = 0
+
+        ny0 = max(0, int(round(loc_ys[0] - 0.8 * s)))
+        ny1 = min(loc.shape[0], int(round(loc_ys[4] + 0.8 * s)))
+        if ny1 <= ny0:
+            continue
+
+        nh = cv2.morphologyEx(lnv, cv2.MORPH_OPEN, e_k)
+        if int((nh[ny0:ny1, max(0, sx0 - 2) : min(nh.shape[1], sx1 + 2)] > 0).sum()) >= max(
+            4, int(round(0.10 * s * s))
+        ):
+            continue
+
+        bm_lcl = cv2.morphologyEx(lcl, cv2.MORPH_OPEN, b_k)
+        c_lcl = int((bm_lcl[ny0:ny1, max(0, sx0 - 2) : min(bm_lcl.shape[1], sx1 + 2)] > 0).sum())
+        if c_lcl >= max(12, int(round(0.14 * s * s))):
+            continue
+
+        cnts, hier = cv2.findContours(lnv[ny0:ny1, :], cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        has_hollow = False
+        if hier is not None:
+            for ci, c in enumerate(cnts):
+                if hier[0][ci][3] != -1:
+                    hx, _, hw, hh = cv2.boundingRect(c)
+                    if (
+                        0.35 * s <= hw <= 1.3 * s
+                        and 0.30 * s <= hh <= 1.0 * s
+                        and hx <= sx1 + 3
+                        and hx + hw >= sx0 - 3
+                    ):
+                        has_hollow = True
+                        break
+        if has_hollow:
+            continue
+
+        strokes.append((ax, False))
+
+    if not strokes:
+        return []
+
+    strokes.sort(key=lambda t: t[0])
+    clustered: list[list[tuple[float, bool]]] = []
+    cluster_gap = max(3.0, 0.90 * s)
+    for ax, thk in strokes:
+        if not clustered or ax - clustered[-1][-1][0] > cluster_gap:
+            clustered.append([(ax, thk)])
+        else:
+            clustered[-1].append((ax, thk))
+
+    out: list[float] = []
+    for grp in clustered:
+        gx = float(sum(t[0] for t in grp) / len(grp))
+        has_thk = any(t[1] for t in grp)
+        if not out and (gx - sys.content_x0 < 1.2 * s or (has_thk and gx - sys.content_x0 <= 2.6 * s)):
+            continue
+        out.append(gx)
+    return out
+
+
 def verify_bar_counts(
     systems: list[System],
     page_plans: list[PagePlan],
     movements: list[Movement],
     rendered_metrics: list[RenderedLineMetrics] | None = None,
+    pages: list[PageImage] | None = None,
 ) -> list[BarCountCheck]:
     """Independently verify complete, exact-once, in-order bar continuity per movement.
 
     Enforces:
     - Raw detected multi-bar rest counts on every measure are never silently altered.
+    - Independent second-pass barline count on page images agrees with detected measures.
     - Trusted printed bar-number anchors match system and output start bars.
     - Every original system is covered in non-decreasing order with full bar span.
     - Every bar 1..movement.bar_count in each movement appears exact-once in order.
@@ -31,11 +177,20 @@ def verify_bar_counts(
     """
     mvt_map = {m.index: m for m in movements}
     sys_by_idx = {sys.global_index: sys for sys in systems}
+    page_map = {p.page_number: p for p in pages} if pages is not None else {}
 
     # 1. Check original system & detected multi-bar rest integrity
     orig_by_mvt: dict[int, int] = {}
     for sys in systems:
         label = mvt_map.get(sys.movement_index).label if sys.movement_index in mvt_map else str(sys.movement_index)
+        if page_map and sys.orig_page in page_map and not page_map[sys.orig_page].is_title_page:
+            ind_bars = _independent_count_system_barlines(page_map[sys.orig_page], sys)
+            if len(ind_bars) != len(sys.measures):
+                raise BarCountMismatchError(
+                    f"Independent barline count mismatch in Movement {label} "
+                    f"(orig p{sys.orig_page} S{sys.orig_system}): "
+                    f"detected_measures={len(sys.measures)} != independent_barlines={len(ind_bars)}"
+                )
         if sys.trusted_printed_bar_number is not None and sys.first_bar != sys.trusted_printed_bar_number:
             raise BarCountMismatchError(
                 f"Bar anchor mismatch in Movement {label} (p{sys.orig_page} S{sys.orig_system}): "

@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+import pageturner.cache as cache_mod
 import pageturner.cli as cli_mod
 from pageturner.cli import main as cli_main, run_pipeline
+from pageturner.config import Config
 from pageturner.fixes import FixesError
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 from tests.test_synthetic import SYNTH_DIR, _write_custom_mscx
@@ -253,3 +255,32 @@ def test_fixes_invalid_syntax_and_conflicts_fail_loudly_no_pdf(
     rc = cli_main([str(pdf_path), "--out-dir", str(out_cli), "--fixes", str(bad_file)])
     assert rc == 5
     assert list(out_cli.glob("*.pdf")) == []
+
+
+def test_cache_invalidates_on_config_or_code_fingerprint_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cache invalidates if `Config` settings or `code_fingerprint` differ."""
+    pdf_path = tmp_path / "cfg_cache.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+    out_dir = tmp_path / "out_cfg_cache"
+
+    rep1 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep1["cache_used"] is False
+
+    # Same config hits cache
+    rep2 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep2["cache_used"] is True
+
+    # Changed Config setting misses cache and updates config_sha256
+    alt_cfg = Config(penalty_short_page_4_lines=-320.0)
+    rep3 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", cfg=alt_cfg)
+    assert rep3["cache_used"] is False
+
+    # Same alt_cfg hits cache again, then code_fingerprint change misses cache
+    rep4 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", cfg=alt_cfg)
+    assert rep4["cache_used"] is True
+
+    monkeypatch.setattr(cache_mod, "compute_code_fingerprint", lambda: "simulated_new_code_hash")
+    rep5 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", cfg=alt_cfg)
+    assert rep5["cache_used"] is False

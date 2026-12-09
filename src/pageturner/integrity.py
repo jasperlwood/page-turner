@@ -123,6 +123,7 @@ def _verify_single_line_pixels(
     ownership_by_page: dict[int, PageOwnership],
     px_per_pt_x: float,
     px_per_pt_y: float,
+    conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
 ) -> np.ndarray:
     """Verify uniform scaling, staff-region containment, zero foreign ink, and pixel-for-pixel match."""
     xref = int(info["xref"])
@@ -182,24 +183,6 @@ def _verify_single_line_pixels(
                 f"bottom crop y={rec.src_yb} enters next staff y0={next_sys.line_ys[0]:.1f}."
             )
 
-    # Verify zero dark pixels touch top, bottom, or left crop edges (no clipped notes, slurs, or clefs)
-    top_clip = int((emb[0, :] < 200).sum())
-    bot_clip = int((emb[-1, :] < 200).sum())
-    left_clip = int((emb[:, 0] < 200).sum())
-    if top_clip > 0 or bot_clip > 0 or left_clip > 0:
-        edges = []
-        if top_clip > 0:
-            edges.append(f"top={top_clip}px")
-        if bot_clip > 0:
-            edges.append(f"bottom={bot_clip}px")
-        if left_clip > 0:
-            edges.append(f"left={left_clip}px")
-        raise ImageIntegrityError(
-            f"Crop edge clipping detected on output p{out_pg} line {rec.line_index} "
-            f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
-            f"dark pixels touch {', '.join(edges)}."
-        )
-
     src_h = rec.src_yb - rec.src_ya
     src_w = rec.src_xb - rec.src_xa
     if (
@@ -230,6 +213,50 @@ def _verify_single_line_pixels(
             f"{emb_music.shape} vs {exp_shape}."
         )
 
+    # Check ALL FOUR real cut edges of emb_music (never padded outer whitespace)
+    cur_sys = psys[rec.local_system_index]
+    cur_s = float(cur_sys.staff_space)
+    x_mid = 0.5 * (cur_sys.staff_x0 + cur_sys.staff_x1)
+    line_band = max(2, int(round(0.28 * cur_s)))
+
+    def _non_staff_edge_dark_count(col_pixels: np.ndarray, abs_x: int) -> int:
+        dy = cur_sys.staff_slope * (abs_x - x_mid)
+        allowed = np.zeros(len(col_pixels), dtype=bool)
+        for ly in cur_sys.line_ys:
+            ry = ly + dy - rec.src_ya
+            r0 = max(0, int(np.floor(ry)) - line_band)
+            r1 = min(len(col_pixels), int(np.ceil(ry)) + line_band + 1)
+            allowed[r0:r1] = True
+        return int(((col_pixels < 200) & (~allowed)).sum())
+
+    top_clip = int((emb_music[0, :] < 200).sum())
+    bot_clip = int((emb_music[-1, :] < 200).sum())
+    if rec.is_continuation:
+        left_clip = _non_staff_edge_dark_count(emb_music[:, 0], rec.src_xa)
+    else:
+        left_clip = int((emb_music[:, 0] < 200).sum())
+    is_mid_right_cut = rec.src_xb <= int(np.ceil(cur_sys.staff_x1))
+    if is_mid_right_cut:
+        right_clip = _non_staff_edge_dark_count(emb_music[:, -1], rec.src_xb - 1)
+    else:
+        right_clip = int((emb_music[:, -1] < 200).sum())
+
+    if top_clip > 0 or bot_clip > 0 or left_clip > 0 or right_clip > 0:
+        edges = []
+        if top_clip > 0:
+            edges.append(f"top={top_clip}px")
+        if bot_clip > 0:
+            edges.append(f"bottom={bot_clip}px")
+        if left_clip > 0:
+            edges.append(f"left={left_clip}px")
+        if right_clip > 0:
+            edges.append(f"right={right_clip}px")
+        raise ImageIntegrityError(
+            f"Crop edge clipping detected on output p{out_pg} line {rec.line_index} "
+            f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
+            f"dark pixels touch {', '.join(edges)}."
+        )
+
     owner_sub = own.owner_map[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
     if (rec.foreign_mask & (owner_sub == rec.local_system_index)).any():
         raise ImageIntegrityError(
@@ -246,6 +273,147 @@ def _verify_single_line_pixels(
                 f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
                 f"{int(leaked.sum())} foreign pixels < 250."
             )
+
+    # Independent pixel-connectivity verification against orig_page.gray (does NOT trust owner_map)
+    if conn_cache is None:
+        conn_cache = {}
+    if rec.orig_page not in conn_cache:
+        orig_bw = (orig_page.gray < 200).astype(np.uint8) * 255
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(orig_bw, connectivity=8)
+        n_cc = int(stats.shape[0])
+        sys_touch = np.zeros((n_cc, len(psys)), dtype=bool)
+        for si, s_obj in enumerate(psys):
+            band_y0 = max(0, int(np.floor(s_obj.line_ys[0] - 0.15 * s_obj.staff_space)))
+            band_y1 = min(orig_page.height, int(np.ceil(s_obj.line_ys[4] + 0.15 * s_obj.staff_space)) + 1)
+            band_x0 = max(0, int(np.floor(s_obj.staff_x0)))
+            band_x1 = min(orig_page.width, int(np.ceil(s_obj.staff_x1)) + 1)
+            if band_y1 > band_y0 and band_x1 > band_x0:
+                touched_ids = np.unique(labels[band_y0:band_y1, band_x0:band_x1])
+                touched_ids = touched_ids[touched_ids > 0]
+                if touched_ids.size > 0:
+                    sys_touch[touched_ids, si] = True
+        conn_cache[rec.orig_page] = (labels, stats, sys_touch)
+
+    labels, stats, sys_touch = conn_cache[rec.orig_page]
+    labels_sub = labels[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
+    touches_own = sys_touch[:, rec.local_system_index]
+    adj_indices = [si for si in (rec.local_system_index - 1, rec.local_system_index + 1) if 0 <= si < len(psys)]
+    touches_adj = np.zeros(sys_touch.shape[0], dtype=bool)
+    for si in adj_indices:
+        touches_adj |= sys_touch[:, si]
+
+    # 1. Check for wrong-staff note/component physically pasted into emb_music
+    pasted_dark = (emb_music < 200) & (labels_sub > 0)
+    if pasted_dark.any():
+        pasted_ids = np.unique(labels_sub[pasted_dark])
+        bad_adj_ids = pasted_ids[touches_adj[pasted_ids] & (~touches_own[pasted_ids])]
+        if bad_adj_ids.size > 0:
+            raise ImageIntegrityError(
+                f"Wrong-staff component leaked into output p{out_pg} line {rec.line_index} "
+                f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
+                f"{bad_adj_ids.size} component(s) attached to adjacent staff."
+            )
+        # Also catch isolated note/symbol closer to adjacent staff (both 5-line body AND local ink) than own staff
+        cur_body_y0 = cur_sys.line_ys[0] - 2.0 * cur_s
+        cur_body_y1 = cur_sys.line_ys[4] + 2.0 * cur_s
+        iso_ids = pasted_ids[(~touches_own[pasted_ids]) & (~touches_adj[pasted_ids])]
+        if iso_ids.size > 0:
+            own_mask_page = touches_own[labels]
+            adj_masks_page = {si: sys_touch[:, si][labels] for si in adj_indices}
+        for cid in iso_ids:
+            if int(stats[cid, cv2.CC_STAT_AREA]) < 6:
+                continue
+            cx0 = int(stats[cid, cv2.CC_STAT_LEFT])
+            cy0 = float(stats[cid, cv2.CC_STAT_TOP])
+            cx1 = cx0 + int(stats[cid, cv2.CC_STAT_WIDTH])
+            cy1 = cy0 + float(stats[cid, cv2.CC_STAT_HEIGHT])
+            cmy = 0.5 * (cy0 + cy1)
+            if cur_body_y0 <= cmy <= cur_body_y1:
+                continue
+            own_dist = max(0.0, cur_sys.line_ys[0] - cy1, cy0 - cur_sys.line_ys[4])
+            # Refine against actual own staff-connected notes/ledgers/slurs in local horizontal window,
+            # walking ledger/slur gaps (<= 1.0 * s) from own staff-touching ink.
+            lx0 = max(0, cx0 - int(round(2.0 * cur_s)))
+            lx1 = min(orig_page.width, cx1 + int(round(2.0 * cur_s)))
+            own_rows = np.where(own_mask_page[:, lx0:lx1].any(axis=1))[0]
+            if own_rows.size > 0:
+                hop_limit = max(3.0, 1.02 * cur_s)
+                loc_ids = np.unique(labels[:, lx0:lx1])
+                loc_iso = [
+                    int(lid)
+                    for lid in loc_ids
+                    if lid > 0
+                    and (not touches_own[lid])
+                    and (not touches_adj[lid])
+                    and int(stats[lid, cv2.CC_STAT_AREA]) >= 6
+                ]
+                o_min = float(own_rows.min())
+                o_max = float(own_rows.max())
+                grew = True
+                while grew:
+                    grew = False
+                    rem: list[int] = []
+                    for lid in loc_iso:
+                        ly0 = float(stats[lid, cv2.CC_STAT_TOP])
+                        ly1 = ly0 + float(stats[lid, cv2.CC_STAT_HEIGHT])
+                        d_chain = max(0.0, o_min - ly1, ly0 - o_max)
+                        if d_chain <= hop_limit:
+                            o_min = min(o_min, ly0)
+                            o_max = max(o_max, ly1)
+                            grew = True
+                        else:
+                            rem.append(lid)
+                    loc_iso = rem
+                own_local_dist = max(0.0, o_min - cy1, cy0 - o_max)
+            else:
+                own_local_dist = own_dist
+            own_eff = min(own_dist, own_local_dist)
+            for si in adj_indices:
+                adj_s = psys[si]
+                adj_dist = max(0.0, adj_s.line_ys[0] - cy1, cy0 - adj_s.line_ys[4])
+                adj_rows = np.where(adj_masks_page[si][:, lx0:lx1].any(axis=1))[0]
+                adj_local_dist = (
+                    float(np.min(np.maximum(0.0, np.maximum(adj_rows - cy1, cy0 - adj_rows))))
+                    if adj_rows.size > 0
+                    else adj_dist
+                )
+                adj_eff = min(adj_dist, adj_local_dist)
+                if (
+                    adj_dist <= 1.35 * cur_s
+                    and own_dist >= 2.2 * cur_s
+                    and adj_eff + 0.65 * cur_s < own_eff
+                ):
+                    raise ImageIntegrityError(
+                        f"Wrong-staff isolated symbol leaked into output p{out_pg} line {rec.line_index} "
+                        f"(orig p{rec.orig_page} S{rec.orig_system}, y=[{int(cy0)}..{int(cy1)}])."
+                    )
+
+    # 2. Check for own note wrongly assigned to another staff (erased by rec.foreign_mask)
+    if rec.foreign_mask.any():
+        src_patch_raw = orig_page.gray[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
+        erased_dark = rec.foreign_mask & (src_patch_raw < 190) & (labels_sub > 0)
+        if erased_dark.any():
+            erased_ids = np.unique(labels_sub[erased_dark])
+            bad_own_ids = erased_ids[touches_own[erased_ids] & (~touches_adj[erased_ids])]
+            if bad_own_ids.size > 0:
+                raise ImageIntegrityError(
+                    f"Staff's own ink wrongly masked as foreign on output p{out_pg} line {rec.line_index} "
+                    f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
+                    f"{bad_own_ids.size} component(s) attached to own staff."
+                )
+            # Inside own 5-line interior, an unattached component not touching adj staff must not be erased
+            inner_y0 = max(0, int(np.ceil(cur_sys.line_ys[0] + 0.15 * cur_s)) - rec.src_ya)
+            inner_y1 = min(src_h, int(np.floor(cur_sys.line_ys[4] - 0.15 * cur_s)) - rec.src_ya)
+            if inner_y1 > inner_y0:
+                inner_erased = erased_dark[inner_y0:inner_y1, :]
+                if inner_erased.any():
+                    inner_ids = np.unique(labels_sub[inner_y0:inner_y1, :][inner_erased])
+                    bad_inner = inner_ids[~touches_adj[inner_ids]]
+                    if bad_inner.size > 0:
+                        raise ImageIntegrityError(
+                            f"Own interior staff symbol wrongly erased on output p{out_pg} line {rec.line_index} "
+                            f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end})."
+                        )
 
     src_patch = orig_page.gray[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
     keep_mask = ~rec.foreign_mask
@@ -283,6 +451,14 @@ def _verify_single_line_pixels(
             raise ImageIntegrityError(
                 f"Output p{out_pg} line {rec.line_index}: continuation header shape mismatch "
                 f"{emb_hdr.shape} vs {hdr_src.shape}."
+            )
+        hdr_top_clip = int((emb_hdr[0, :] < 200).sum())
+        hdr_bot_clip = int((emb_hdr[-1, :] < 200).sum())
+        hdr_left_clip = int((emb_hdr[:, 0] < 200).sum())
+        if hdr_top_clip > 0 or hdr_bot_clip > 0 or hdr_left_clip > 0:
+            raise ImageIntegrityError(
+                f"Continuation header clipping detected on output p{out_pg} line {rec.line_index} "
+                f"(bars {rec.bar_start}-{rec.bar_end})."
             )
         hdr_keep = np.ones(emb_hdr.shape, dtype=bool)
         if rec.hdr_foreign_mask is not None:
@@ -391,6 +567,7 @@ def verify_image_integrity(
         recs_by_page.setdefault(r.output_page, []).append(r)
 
     verified_lines = 0
+    conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         if len(doc) != len(recs_by_page):
             raise ImageIntegrityError(
@@ -421,6 +598,7 @@ def verify_image_integrity(
                     ownership_by_page=ownership_by_page,
                     px_per_pt_x=px_per_pt_x,
                     px_per_pt_y=px_per_pt_y,
+                    conn_cache=conn_cache,
                 )
                 _verify_line_bar_number(
                     out_pg=out_pg,

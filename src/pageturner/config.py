@@ -75,6 +75,7 @@ class Config:
     #                       | score_rest_2_beats_base (2.0..<3.5) |   +160.0
     #                       | score_rest_2_beats_per_beat         |    +60.0
     #                       | score_rest_whole_bar (3.5..<7.0b)   |   +360.0
+    #                       | score_full_bar_rest_bonus           |    +45.0
     #                       | score_rest_2_bars (7.0..<11.0b)     |   +480.0
     #                       | score_rest_3_bars (11.0..<15.0b)    |   +560.0
     #                       | score_rest_4plus_bars_base (>=15b)  |   +620.0
@@ -96,7 +97,10 @@ class Config:
     #                       | penalty_inside_repeat               |    -85.0
     #                       | penalty_mid_line_cut                |    -16.0
     # Whole-part DP layout  | penalty_page_count                  |   -780.0
-    #                       | penalty_short_page_per_line (4..7)  |    -12.0
+    #   (convex short-page  | penalty_short_page_7_lines          |    -18.0
+    #    ladder discourages | penalty_short_page_6_lines          |    -48.0
+    #    4-5 line splits)   | penalty_short_page_5_lines          |   -115.0
+    #                       | penalty_short_page_4_lines          |   -260.0
     #                       | penalty_sub4_page (<4 lines)        |  -1200.0
     #                       | penalty_stub_before_section_end_1   |   -280.0
     #                       | penalty_stub_before_section_end_2   |   -140.0
@@ -109,6 +113,7 @@ class Config:
     score_rest_2_beats_base: float = 160.0
     score_rest_2_beats_per_beat: float = 60.0
     score_rest_whole_bar: float = 360.0
+    score_full_bar_rest_bonus: float = 45.0
     score_rest_2_bars: float = 480.0
     score_rest_3_bars: float = 560.0
     score_rest_4plus_bars_base: float = 620.0
@@ -133,6 +138,10 @@ class Config:
     penalty_mid_line_cut: float = -16.0
 
     penalty_page_count: float = -780.0
+    penalty_short_page_7_lines: float = -18.0
+    penalty_short_page_6_lines: float = -48.0
+    penalty_short_page_5_lines: float = -115.0
+    penalty_short_page_4_lines: float = -260.0
     penalty_short_page_per_line: float = -12.0
     penalty_sub4_page: float = -1200.0
     penalty_stub_before_section_end_1: float = -280.0

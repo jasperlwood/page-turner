@@ -22,24 +22,16 @@ class ManualTurnError(ValueError):
 
 
 def _effective_trailing_beats(m: Measure) -> float:
-    if m.has_multibar_rest:
-        return max(float(m.trailing_rest_beats), 4.0 * float(max(2, m.multibar_count)))
-    if m.has_whole_rest or m.is_cue_rest:
-        return max(float(m.trailing_rest_beats), 4.0)
-    if m.has_half_rest and not m.has_pickup_in_last_beat:
-        return max(float(m.trailing_rest_beats), 2.0)
-    if m.has_trailing_rest and not m.has_pickup_in_last_beat:
-        return max(float(m.trailing_rest_beats), 1.5)
+    if m.has_multibar_rest and m.trailing_rest_beats <= 0.0:
+        return float(m.beats_per_bar * max(2, m.multibar_count))
     return float(m.trailing_rest_beats)
 
 
 def _effective_leading_beats(m: Measure | None) -> float:
     if m is None:
         return 0.0
-    if m.has_multibar_rest:
-        return max(float(m.leading_rest_beats), 4.0 * float(max(2, m.multibar_count)))
-    if m.has_whole_rest or m.is_cue_rest:
-        return max(float(m.leading_rest_beats), 4.0)
+    if m.has_multibar_rest and m.leading_rest_beats <= 0.0:
+        return float(m.beats_per_bar * max(2, m.multibar_count))
     return float(m.leading_rest_beats)
 
 
@@ -47,20 +39,19 @@ def _contiguous_rest_beats(
     flat_measures: list[tuple[int, int, System, Measure]],
     fm_i: int,
 ) -> tuple[float, float, float]:
-    """Sum contiguous rest beats backward from `fm_i` and forward from `fm_i + 1`."""
+    """Sum unbroken note-to-note silence backward from `fm_i` and forward from `fm_i + 1`."""
     cur_mvt = flat_measures[fm_i][3].movement_index
 
     def _is_all_rest_bar(bar_m: Measure) -> bool:
         return bool(
-            bar_m.has_multibar_rest
-            or bar_m.has_whole_rest
-            or bar_m.is_cue_rest
-            or (bar_m.note_count == 0 and bar_m.trailing_rest_beats >= 3.5)
+            bar_m.is_full_rest_bar
+            or bar_m.has_multibar_rest
+            or (bar_m.note_count == 0 and (bar_m.has_whole_rest or bar_m.is_cue_rest))
         )
 
     trail = 0.0
     m0 = flat_measures[fm_i][3]
-    if not m0.has_pickup_in_last_beat or _is_all_rest_bar(m0):
+    if _is_all_rest_bar(m0) or not m0.has_pickup_in_last_beat:
         trail += _effective_trailing_beats(m0)
         if _is_all_rest_bar(m0):
             k = fm_i - 1
@@ -128,14 +119,22 @@ def _measure_turn_score(
         else round(trail_beats + lead_beats, 2)
     )
     slur_cross = bool(m.has_slur_crossing_barline)
-    pickup_end = bool(m.has_pickup_in_last_beat and not m.is_cue_rest and not m.has_whole_rest)
+    pickup_end = bool(m.has_pickup_in_last_beat and not m.is_full_rest_bar)
 
     if is_mvt_end:
         score += cfg.score_movement_end
         reasons.append("end of movement")
         flags.append("movement_end")
 
-    # Main factor: contiguous rest duration across barline (steeply rising curve)
+    # Main factor: unbroken note-to-note silence across barline (steeply rising curve)
+    has_adjacent_full_bar = bool(
+        m.is_full_rest_bar
+        or m.has_multibar_rest
+        or (
+            same_mvt_next is not None
+            and (same_mvt_next.is_full_rest_bar or same_mvt_next.has_multibar_rest)
+        )
+    )
     if not slur_cross and not pickup_end:
         if combined_beats >= 15.0:
             extra_bars = min(4.0, (combined_beats - 15.0) / 4.0)
@@ -160,6 +159,8 @@ def _measure_turn_score(
             flags.append("multibar_rest")
         elif combined_beats >= cfg.excellent_rest_beats_threshold:
             score += cfg.score_rest_whole_bar
+            if has_adjacent_full_bar:
+                score += cfg.score_full_bar_rest_bonus
             if m.is_cue_rest and lead_beats < 0.5:
                 reasons.append("cue rest bar")
                 flags.append("cue_rest")
@@ -176,7 +177,15 @@ def _measure_turn_score(
             score += cfg.score_rest_2_beats_base + cfg.score_rest_2_beats_per_beat * (
                 combined_beats - 2.0
             )
-            if trail_beats < 0.5 and lead_beats >= 1.5:
+            if has_adjacent_full_bar:
+                score += cfg.score_full_bar_rest_bonus
+            if m.is_cue_rest and lead_beats < 0.5:
+                reasons.append("cue rest bar")
+                flags.append("cue_rest")
+            elif m.has_whole_rest and lead_beats < 0.5:
+                reasons.append(f"whole rest ({combined_beats:.1f}b)")
+                flags.append("whole_rest")
+            elif trail_beats < 0.5 and lead_beats >= 1.5:
                 reasons.append(f"next page starts with {lead_beats:.1f}-beat rest")
                 flags.append("starts_with_rest")
             else:
@@ -227,7 +236,7 @@ def _measure_turn_score(
         reasons.append("slur/tie crosses turn")
         flags.append("slur_crossing")
 
-    if pickup_end and not is_mvt_end and not m.has_multibar_rest and not m.has_whole_rest and not m.is_cue_rest:
+    if pickup_end and not is_mvt_end and not m.has_multibar_rest and not m.is_full_rest_bar:
         score += cfg.penalty_pickup_last_beat
         reasons.append("pickup in last beat")
         flags.append("pickup_last_beat")
@@ -368,10 +377,10 @@ def build_turn_candidates(
             ld_beats_override=ld_ov,
         )
         is_multi_bar = bool(m.has_multibar_rest and m.multibar_count >= 2) or (
-            (m.has_whole_rest or m.is_cue_rest)
+            (m.is_full_rest_bar or m.has_whole_rest or m.is_cue_rest)
             and prev_m is not None
             and prev_m.movement_index == m.movement_index
-            and (prev_m.has_multibar_rest or prev_m.has_whole_rest or prev_m.is_cue_rest)
+            and (prev_m.is_full_rest_bar or prev_m.has_multibar_rest or prev_m.has_whole_rest or prev_m.is_cue_rest)
         )
         is_good_rest_turn = bool(
             is_piece_end
@@ -379,7 +388,7 @@ def build_turn_candidates(
             or is_req
             or (
                 not m.has_slur_crossing_barline
-                and (not m.has_pickup_in_last_beat or m.is_cue_rest or m.has_whole_rest)
+                and (not m.has_pickup_in_last_beat or m.is_full_rest_bar)
                 and (
                     is_multi_bar
                     or comb_beats >= cfg.min_acceptable_rest_beats
@@ -767,9 +776,14 @@ def _run_dp_pass(
             and not is_forced
             and n_lines < cfg.min_lines_normal_page
         ):
-            short_pen = cfg.penalty_short_page_per_line * (
-                cfg.min_lines_normal_page - n_lines
-            )
+            if n_lines <= 4:
+                short_pen = cfg.penalty_short_page_4_lines
+            elif n_lines == 5:
+                short_pen = cfg.penalty_short_page_5_lines
+            elif n_lines == 6:
+                short_pen = cfg.penalty_short_page_6_lines
+            elif n_lines == 7:
+                short_pen = cfg.penalty_short_page_7_lines
 
         # Avoid leaving a 1- or 2-line stub at page top right before a section end
         stub_pen = 0.0

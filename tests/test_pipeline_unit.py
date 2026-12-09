@@ -351,3 +351,50 @@ def test_parse_manual_turns_movement_prefixes_and_validation() -> None:
     for bad_spec in ("", "1", "50,50", "80,70", "105", "II:1,1", "III:10", "II:bad"):
         with pytest.raises(ManualTurnError):
             parse_manual_turns(bad_spec, mvts)
+
+
+def test_independent_barline_counter_catches_dropped_or_extra_measure(tmp_path: Path) -> None:
+    """verify_bar_counts with pages rejects any disagreement vs independent pixel barline count."""
+    from pathlib import Path as _P
+    from pageturner.barlines import (
+        detect_printed_bar_number_presence,
+        detect_printed_system_bar_number,
+        detect_system_barlines,
+        reconcile_movements_and_bar_numbers,
+    )
+    from pageturner.render import render_pdf
+    from pageturner.staffs import detect_all_systems
+    from pageturner.symbols import analyze_systems_symbols
+    from pageturner.turns import plan_pages
+    from tests.synthetic.engraver import engrave_mscx_to_pdf
+
+    synth_mscx = _P(__file__).parent / "synthetic" / "part1_rests_and_turns.mscx"
+    pdf_path = tmp_path / "ind_check.pdf"
+    engrave_mscx_to_pdf(synth_mscx, pdf_path, target_dpi=150)
+
+    cfg = Config()
+    pages = render_pdf(pdf_path, dpi="auto", cfg=cfg)
+    page_map = {p.page_number: p for p in pages}
+    systems = detect_all_systems(pages, cfg=cfg)
+    for sys in systems:
+        p = page_map[sys.orig_page]
+        sys.barlines = detect_system_barlines(p, sys, cfg=cfg)
+        bn, _, bbox = detect_printed_system_bar_number(p, sys, cfg=cfg)
+        sys.printed_bar_number = bn
+        sys.printed_bar_number_bbox = bbox
+        vis, _ = detect_printed_bar_number_presence(p, sys)
+        sys.has_printed_bar_number = vis
+    analyze_systems_symbols(pages, systems, cfg=cfg)
+    movements = reconcile_movements_and_bar_numbers(pages, systems)
+    plans = plan_pages(pages, systems, movements, cfg=cfg)
+
+    # Matching real pages passes clean
+    verify_bar_counts(systems, plans, movements, pages=pages)
+
+    # Falsify system 0 by dropping one measure while forging bar_end to preserve bar count
+    systems[0].measures[-2].bar_end = systems[0].measures[-1].bar_end
+    systems[0].measures[-2].bar_span += systems[0].measures[-1].bar_span
+    systems[0].measures.pop()
+    with pytest.raises(BarCountMismatchError) as exc_ind:
+        verify_bar_counts(systems, plans, movements, pages=pages)
+    assert "independent barline count mismatch" in str(exc_ind.value).lower()

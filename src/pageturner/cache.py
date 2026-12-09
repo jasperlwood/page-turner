@@ -2,14 +2,35 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
+from pageturner import __version__ as PACKAGE_VERSION
+from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 4
+CACHE_SCHEMA_VERSION = 5
+
+
+def compute_code_fingerprint() -> str:
+    """Compute SHA-256 over package version and all Python source files in `pageturner`."""
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    h.update(PACKAGE_VERSION.encode("utf-8"))
+    for py_path in sorted(pkg_dir.glob("*.py")):
+        h.update(py_path.name.encode("utf-8"))
+        h.update(py_path.read_bytes())
+    return h.hexdigest()
+
+
+def compute_config_sha256(cfg: Config) -> str:
+    """Compute canonical SHA-256 digest of all settings in `Config`."""
+    raw = dataclasses.asdict(cfg)
+    canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), default=list)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -125,6 +146,9 @@ def _measure_to_dict(m: Measure) -> dict[str, Any]:
         "tempo_is_fast": bool(m.tempo_is_fast),
         "is_section_end": bool(m.is_section_end),
         "has_key_change_after": bool(m.has_key_change_after),
+        "is_full_rest_bar": bool(m.is_full_rest_bar),
+        "time_sig": str(m.time_sig),
+        "beats_per_bar": float(m.beats_per_bar),
     }
 
 
@@ -164,6 +188,9 @@ def _measure_from_dict(d: dict[str, Any]) -> Measure:
         tempo_is_fast=bool(d.get("tempo_is_fast", False)),
         is_section_end=bool(d.get("is_section_end", False)),
         has_key_change_after=bool(d.get("has_key_change_after", False)),
+        is_full_rest_bar=bool(d.get("is_full_rest_bar", False)),
+        time_sig=str(d.get("time_sig", "4/4")),
+        beats_per_bar=float(d.get("beats_per_bar", 4.0)),
     )
 
 
@@ -186,6 +213,8 @@ def _system_to_dict(s: System) -> dict[str, Any]:
         "has_printed_bar_number": bool(s.has_printed_bar_number),
         "opening_clef": s.opening_clef,
         "opening_key": int(s.opening_key),
+        "opening_time_sig": s.opening_time_sig,
+        "opening_beats_per_bar": s.opening_beats_per_bar,
         "header_bbox": _bbox_to_dict(s.header_bbox),
         "movement_index": int(s.movement_index),
         "first_bar": int(s.first_bar),
@@ -218,6 +247,12 @@ def _system_from_dict(d: dict[str, Any]) -> System:
         has_printed_bar_number=bool(d.get("has_printed_bar_number", False)),
         opening_clef=str(d.get("opening_clef", "treble")),
         opening_key=int(d.get("opening_key", 0)),
+        opening_time_sig=d.get("opening_time_sig"),
+        opening_beats_per_bar=(
+            float(d["opening_beats_per_bar"])
+            if d.get("opening_beats_per_bar") is not None
+            else None
+        ),
         header_bbox=_bbox_from_dict(d.get("header_bbox")),
         movement_index=int(d["movement_index"]),
         first_bar=int(d["first_bar"]),
@@ -266,6 +301,7 @@ def save_analysis_cache(
     movements: list[Movement],
     page_plans: list[PagePlan],
     report_data: dict[str, Any],
+    cfg: Config = Config(),
 ) -> Path:
     """Save detected barlines, bar numbers, rests, staff geometry, and chosen turns to JSON."""
     mvt_labels = {m.index: m.label for m in movements}
@@ -314,6 +350,9 @@ def save_analysis_cache(
 
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
+        "code_version": PACKAGE_VERSION,
+        "code_fingerprint": compute_code_fingerprint(),
+        "config_sha256": compute_config_sha256(cfg),
         "source_file": source_path.name,
         "source_sha256": source_sha256,
         "source_size_bytes": int(source_path.stat().st_size),
@@ -334,8 +373,9 @@ def load_analysis_cache(
     cache_path: Path,
     source_sha256: str,
     dpi_arg: str,
+    cfg: Config = Config(),
 ) -> dict[str, Any] | None:
-    """Load cached analysis if present and matching the exact source PDF hash and DPI mode."""
+    """Load cached analysis if matching source PDF, DPI mode, code version/fingerprint, and config."""
     if not cache_path.is_file():
         return None
     try:
@@ -346,6 +386,12 @@ def load_analysis_cache(
     if not isinstance(data, dict):
         return None
     if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+        return None
+    if data.get("code_version") != PACKAGE_VERSION:
+        return None
+    if data.get("code_fingerprint") != compute_code_fingerprint():
+        return None
+    if data.get("config_sha256") != compute_config_sha256(cfg):
         return None
     if data.get("source_sha256") != source_sha256:
         return None
