@@ -43,6 +43,55 @@ def _effective_leading_beats(m: Measure | None) -> float:
     return float(m.leading_rest_beats)
 
 
+def _contiguous_rest_beats(
+    flat_measures: list[tuple[int, int, System, Measure]],
+    fm_i: int,
+) -> tuple[float, float, float]:
+    """Sum contiguous rest beats backward from `fm_i` and forward from `fm_i + 1`."""
+    cur_mvt = flat_measures[fm_i][3].movement_index
+
+    def _is_all_rest_bar(bar_m: Measure) -> bool:
+        return bool(
+            bar_m.has_multibar_rest
+            or bar_m.has_whole_rest
+            or bar_m.is_cue_rest
+            or (bar_m.note_count == 0 and bar_m.trailing_rest_beats >= 3.5)
+        )
+
+    trail = 0.0
+    m0 = flat_measures[fm_i][3]
+    if not m0.has_pickup_in_last_beat or _is_all_rest_bar(m0):
+        trail += _effective_trailing_beats(m0)
+        if _is_all_rest_bar(m0):
+            k = fm_i - 1
+            while k >= 0:
+                mk = flat_measures[k][3]
+                if mk.movement_index != cur_mvt:
+                    break
+                if _is_all_rest_bar(mk):
+                    trail += _effective_trailing_beats(mk)
+                    k -= 1
+                else:
+                    if not mk.has_pickup_in_last_beat:
+                        trail += _effective_trailing_beats(mk)
+                    break
+
+    lead = 0.0
+    k = fm_i + 1
+    while k < len(flat_measures):
+        mk = flat_measures[k][3]
+        if mk.movement_index != cur_mvt:
+            break
+        if _is_all_rest_bar(mk):
+            lead += _effective_leading_beats(mk)
+            k += 1
+        else:
+            lead += _effective_leading_beats(mk)
+            break
+
+    return (round(trail + lead, 2), round(trail, 2), round(lead, 2))
+
+
 def _measure_turn_score(
     m: Measure,
     next_m: Measure | None,
@@ -51,8 +100,11 @@ def _measure_turn_score(
     is_mvt_end: bool,
     mid_line: bool,
     cfg: Config,
+    comb_beats_override: float | None = None,
+    tr_beats_override: float | None = None,
+    ld_beats_override: float | None = None,
 ) -> tuple[float, str, tuple[str, ...], float, float, float, bool]:
-    """Compute shape-based turn score primarily from combined rests across the barline."""
+    """Compute shape-based turn score from steeply rising contiguous rest and section structure."""
     reasons: list[str] = []
     flags: list[str] = []
     score = 0.0
@@ -62,73 +114,109 @@ def _measure_turn_score(
         if (next_m is not None and next_m.movement_index == sys.movement_index)
         else None
     )
-    trail_beats = _effective_trailing_beats(m)
-    lead_beats = _effective_leading_beats(same_mvt_next)
-    combined_beats = round(trail_beats + lead_beats, 2)
+    trail_beats = (
+        tr_beats_override if tr_beats_override is not None else _effective_trailing_beats(m)
+    )
+    lead_beats = (
+        ld_beats_override
+        if ld_beats_override is not None
+        else _effective_leading_beats(same_mvt_next)
+    )
+    combined_beats = (
+        comb_beats_override
+        if comb_beats_override is not None
+        else round(trail_beats + lead_beats, 2)
+    )
     slur_cross = bool(m.has_slur_crossing_barline)
-    pickup_end = bool(m.has_pickup_in_last_beat)
+    pickup_end = bool(m.has_pickup_in_last_beat and not m.is_cue_rest and not m.has_whole_rest)
 
     if is_mvt_end:
-        score += cfg.score_movement_end if is_orig_page_end else 85.0
+        score += cfg.score_movement_end
         reasons.append("end of movement")
         flags.append("movement_end")
 
-    # Main factor: combined rests (trailing end of bar m + leading start of bar m+1)
+    # Main factor: contiguous rest duration across barline (steeply rising curve)
     if not slur_cross and not pickup_end:
-        if m.has_multibar_rest:
-            score += 220.0 + 18.0 * min(8.0, float(m.multibar_count)) + 10.0 * min(4.0, lead_beats)
-            reasons.append(f"{m.multibar_count}-bar rest")
-            flags.append("multibar_rest")
-        elif combined_beats >= 8.0:
-            score += 195.0 + 4.5 * min(32.0, combined_beats)
+        if combined_beats >= 15.0:
+            extra_bars = min(4.0, (combined_beats - 15.0) / 4.0)
+            score += cfg.score_rest_4plus_bars_base + cfg.score_rest_4plus_bars_per_bar * extra_bars
             reasons.append(f"{combined_beats:.1f}-beat rest ({trail_beats:.1f} end + {lead_beats:.1f} start)")
             flags.append("multibar_rest")
-        elif combined_beats >= 3.0:
-            score += 145.0 + 18.0 * combined_beats
+        elif combined_beats >= 11.0:
+            score += cfg.score_rest_3_bars
+            reasons.append(
+                f"{m.multibar_count}-bar rest"
+                if m.has_multibar_rest and lead_beats < 0.5
+                else f"{combined_beats:.1f}-beat rest ({trail_beats:.1f} end + {lead_beats:.1f} start)"
+            )
+            flags.append("multibar_rest")
+        elif combined_beats >= 7.0:
+            score += cfg.score_rest_2_bars
+            reasons.append(
+                f"{m.multibar_count}-bar rest"
+                if m.has_multibar_rest and lead_beats < 0.5
+                else f"{combined_beats:.1f}-beat rest ({trail_beats:.1f} end + {lead_beats:.1f} start)"
+            )
+            flags.append("multibar_rest")
+        elif combined_beats >= cfg.excellent_rest_beats_threshold:
+            score += cfg.score_rest_whole_bar
             if m.is_cue_rest and lead_beats < 0.5:
                 reasons.append("cue rest bar")
                 flags.append("cue_rest")
             elif m.has_whole_rest and lead_beats < 0.5:
                 reasons.append("whole rest")
                 flags.append("whole_rest")
-            elif trail_beats < 0.5 and lead_beats >= 1.5:
+            elif trail_beats < 0.5 and lead_beats >= 3.5:
                 reasons.append(f"next page starts with {lead_beats:.1f}-beat rest")
                 flags.append("starts_with_rest")
             else:
                 reasons.append(f"{combined_beats:.1f}-beat rest ({trail_beats:.1f} end + {lead_beats:.1f} start)")
                 flags.append("combined_rest")
-        elif combined_beats >= 1.5:
-            score += 85.0 + 22.0 * combined_beats
+        elif combined_beats >= 2.0:
+            score += cfg.score_rest_2_beats_base + cfg.score_rest_2_beats_per_beat * (
+                combined_beats - 2.0
+            )
             if trail_beats < 0.5 and lead_beats >= 1.5:
                 reasons.append(f"next page starts with {lead_beats:.1f}-beat rest")
                 flags.append("starts_with_rest")
             else:
                 reasons.append(f"{combined_beats:.1f}-beat rest ({trail_beats:.1f} end + {lead_beats:.1f} start)")
                 flags.append("combined_rest")
+        elif combined_beats >= 1.25:
+            short_mult = cfg.fast_tempo_short_rest_factor if m.tempo_is_fast else 1.0
+            score += cfg.score_rest_1_5_beats * short_mult
+            reasons.append(f"{combined_beats:.1f}-beat partial rest ({trail_beats:.1f} end + {lead_beats:.1f} start)")
+            flags.append("partial_rest")
         elif combined_beats >= 0.5:
-            score += 25.0 + 20.0 * combined_beats
+            short_mult = cfg.fast_tempo_short_rest_factor if m.tempo_is_fast else 1.0
+            score += cfg.score_rest_1_beat * short_mult
             reasons.append(f"{combined_beats:.1f}-beat partial rest ({trail_beats:.1f} end + {lead_beats:.1f} start)")
             flags.append("partial_rest")
 
-    # Musical phrase/stop fallbacks & least-bad tiebreakers
-    if m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end")):
-        score += cfg.score_held_note_fermata + 45.0
+    # Section-end & fermata preferences
+    if m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "double")):
+        score += cfg.score_held_note_fermata
         reasons.append("held note with fermata")
         flags.append("fermata")
-    elif m.ends_with_kind == "repeat_end":
-        score += 65.0
-        reasons.append("repeat section end")
-        flags.append("repeat_end")
-    elif m.has_held_note and not m.is_busy_running and not slur_cross:
-        score += cfg.score_held_note + 16.0
+    elif m.has_held_note and not m.is_busy_running and not slur_cross and not m.is_cue_rest:
+        score += cfg.score_held_note
         reasons.append("held note")
         flags.append("held_note")
 
-    if m.ends_with_kind == "double" and not slur_cross:
-        score += 18.0
-        if "repeat_end" not in flags:
-            reasons.append("phrase double bar")
-        flags.append("section_double_bar")
+    if m.is_section_end and not is_mvt_end:
+        if combined_beats >= 1.5 and not slur_cross and not pickup_end:
+            score += cfg.score_section_end_with_rest
+        elif combined_beats >= 0.5 and not slur_cross and not pickup_end:
+            score += cfg.score_section_end_partial_rest
+        else:
+            score += cfg.score_section_end_no_rest
+        if m.ends_with_kind == "repeat_end":
+            reasons.append("repeat section end")
+        elif m.has_key_change_after:
+            reasons.append("section end / key change")
+        else:
+            reasons.append("section end")
+        flags.append("section_end")
 
     if lead_beats >= 1.5:
         flags.append("rest_follows")
@@ -149,6 +237,7 @@ def _measure_turn_score(
         and not is_mvt_end
         and not m.has_multibar_rest
         and not m.has_whole_rest
+        and not m.is_cue_rest
         and combined_beats < 1.0
         and m.ends_with_kind != "repeat_end"
     ):
@@ -265,8 +354,18 @@ def build_turn_candidates(
                 or (next_m is not None and next_m.movement_index != sys.movement_index)
             )
         )
+        comb_ov, tr_ov, ld_ov = _contiguous_rest_beats(flat_measures, fm_i)
         sc, reason, flags, comb_beats, tr_beats, ld_beats, is_hard = _measure_turn_score(
-            m, next_m, sys, is_orig_page_end, is_mvt_end, mid_line, cfg
+            m,
+            next_m,
+            sys,
+            is_orig_page_end,
+            is_mvt_end,
+            mid_line,
+            cfg,
+            comb_beats_override=comb_ov,
+            tr_beats_override=tr_ov,
+            ld_beats_override=ld_ov,
         )
         is_multi_bar = bool(m.has_multibar_rest and m.multibar_count >= 2) or (
             (m.has_whole_rest or m.is_cue_rest)
@@ -280,12 +379,11 @@ def build_turn_candidates(
             or is_req
             or (
                 not m.has_slur_crossing_barline
-                and not m.has_pickup_in_last_beat
+                and (not m.has_pickup_in_last_beat or m.is_cue_rest or m.has_whole_rest)
                 and (
                     is_multi_bar
                     or comb_beats >= cfg.min_acceptable_rest_beats
                     or m.has_fermata
-                    or m.ends_with_kind == "repeat_end"
                 )
             )
         )
@@ -328,6 +426,7 @@ def build_turn_candidates(
                 has_pickup=m.has_pickup_in_last_beat,
                 has_slur_crossing=m.has_slur_crossing_barline,
                 is_hard_turn=is_hard,
+                is_section_end=bool(m.is_section_end),
             )
         )
 
@@ -517,6 +616,11 @@ def _explain_scaled_page(
             f"staying at 100% would create a < {min_req}-line page or overflow 100% capacity; "
             f"scaled {n_lines} lines to {scale_pct}%"
         )
+    if c_end.combined_rest_beats >= cfg.excellent_rest_beats_threshold or c_end.is_section_end:
+        return (
+            f"no acceptable rest turn at 100%; scaled {n_lines} lines to {scale_pct}% "
+            f"to reach {c_end.combined_rest_beats:.1f}-beat rest ({c_end.reason})"
+        )
     return (
         f"no good rest turn available at 100% without creating a < {min_req}-line page; "
         f"scaled {n_lines} lines to {scale_pct}%"
@@ -576,13 +680,62 @@ def _run_dp_pass(
     strict_100: bool,
     fixes: ResolvedFixes | None = None,
 ) -> tuple[list[int], dict[int, float], dict[int, float]] | None:
-    """Execute one DP pass over candidates; returns (path, scale_at, gap_at) or None."""
+    """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at) or None."""
     n_c = len(candidates)
     next_req_after, req_set, forbidden_set, locked_jump = _build_fix_constraints(
         candidates, fixes
     )
     no_shrink = bool(fixes and fixes.no_shrink)
     ok_shrink_pages = fixes.ok_to_shrink_pages if fixes is not None else set()
+    sys_by_idx = {sys.global_index: sys for sys in all_systems}
+
+    def _slice_ends_section(sl: LineSlice, next_sl: LineSlice | None) -> bool:
+        if next_sl is not None and next_sl.movement_index != sl.movement_index:
+            return True
+        sys_obj = sys_by_idx.get(sl.global_system_index)
+        if sys_obj is None:
+            return False
+        for mm in sys_obj.measures:
+            if mm.bar_end >= sl.bar_start and mm.bar_start <= sl.bar_end and mm.is_section_end:
+                return True
+        return False
+
+    # Precompute for each start i whether an acceptable (>= 2b/fermata) >=4-line turn fits at 100% scale.
+    has_acceptable_100_at: list[bool] = [False] * n_c
+    for ii in range(n_c - 1):
+        cs = candidates[ii]
+        for kk in range(ii + 1, n_c - 1):
+            ck = candidates[kk]
+            if ck.global_system_index - cs.global_system_index > 16:
+                break
+            if kk in forbidden_set and kk != locked_jump.get(ii, -1):
+                continue
+            if not ck.is_good_rest_turn:
+                continue
+            sls = _slice_system_span(all_systems, cs, ck)
+            if len(sls) < cfg.min_lines_without_scaling and not ck.is_movement_end:
+                continue
+            fits_k, sc_k, _ = compute_page_fit(sls, page_h, cfg, title_height_px=0.0)
+            if fits_k and sc_k >= 1.0 - 1e-6:
+                has_acceptable_100_at[ii] = True
+                break
+
+    def _has_valid_100_split(i: int, j: int) -> bool:
+        cs, ce = candidates[i], candidates[j]
+        for kk in range(i + 1, j):
+            if kk in forbidden_set or not candidates[kk].is_good_rest_turn:
+                continue
+            sl1 = _slice_system_span(all_systems, cs, candidates[kk])
+            sl2 = _slice_system_span(all_systems, candidates[kk], ce)
+            if (
+                len(sl1) < cfg.min_lines_without_scaling and not candidates[kk].is_movement_end
+            ) or len(sl2) < cfg.min_lines_without_scaling:
+                continue
+            f1, s1, _ = compute_page_fit(sl1, page_h, cfg, title_height_px=0.0)
+            f2, s2, _ = compute_page_fit(sl2, page_h, cfg, title_height_px=0.0)
+            if f1 and s1 >= 1.0 - 1e-6 and f2 and s2 >= 1.0 - 1e-6:
+                return True
+        return False
 
     def _score_transition(
         i: int,
@@ -600,85 +753,72 @@ def _run_dp_pass(
             return None
 
         page_ok_shrink = next_page_num in ok_shrink_pages
-        if strict_100:
-            if scale < 1.0 - 1e-6 and not page_ok_shrink:
-                return None
-            if not c_end.is_good_rest_turn and not is_forced:
-                return None
-            if n_lines < cfg.min_lines_without_scaling and not is_single_span and not is_forced:
-                return None
-            short_pen = 0.0
-            if (
-                not c_end.is_piece_end
-                and not c_end.is_movement_end
-                and not is_forced
-                and n_lines < cfg.min_lines_normal_page
-            ):
-                short_pen = cfg.penalty_short_page_per_line * (
-                    cfg.min_lines_normal_page - n_lines
-                )
-            scale_pen = (
-                (160.0 - 10.0 * max(0.0, 1.0 - scale))
-                if (page_ok_shrink and scale < 1.0 - 1e-6)
-                else 0.0
+        is_sub4 = (
+            (n_lines < cfg.min_lines_without_scaling)
+            and not is_single_span
+            and not is_forced
+        )
+        short_pen = 0.0
+        if is_sub4:
+            short_pen = cfg.penalty_sub4_page
+        elif (
+            not c_end.is_piece_end
+            and not c_end.is_movement_end
+            and not is_forced
+            and n_lines < cfg.min_lines_normal_page
+        ):
+            short_pen = cfg.penalty_short_page_per_line * (
+                cfg.min_lines_normal_page - n_lines
             )
-        else:
-            is_sub4 = (
-                (n_lines < cfg.min_lines_without_scaling)
-                and not is_single_span
-                and not is_forced
-            )
-            short_pen = 0.0
-            if is_sub4:
-                short_pen = cfg.penalty_sub4_page
-            elif (
-                not c_end.is_piece_end
-                and not c_end.is_movement_end
-                and not is_forced
-                and n_lines < cfg.min_lines_normal_page
-            ):
-                short_pen = cfg.penalty_short_page_per_line * (
-                    cfg.min_lines_normal_page - n_lines
-                )
-            if scale < 1.0 - 1e-6:
-                if page_ok_shrink:
-                    scale_pen = 160.0 - 10.0 * (1.0 - scale)
-                else:
-                    # Never shrink just to avoid a hard turn when >= 4 lines fit at 100%
-                    has_interior_good = any(
-                        k not in forbidden_set
-                        and candidates[k].is_good_rest_turn
-                        and not candidates[k].is_piece_end
-                        for k in range(i + 1, j)
-                    )
-                    if (
-                        not is_forced
-                        and (
-                            (
-                                c_end.is_hard_turn
-                                and not c_end.is_good_rest_turn
-                                and not is_single_span
-                                and n_lines >= cfg.min_lines_without_scaling
-                            )
-                            or (
-                                (c_end.is_piece_end or c_end.is_movement_end)
-                                and n_lines >= 2 * cfg.min_lines_without_scaling
-                                and not has_interior_good
-                            )
-                        )
-                    ):
-                        return None
-                    scale_pen = cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * (
-                        1.0 - scale
-                    )
-            else:
-                scale_pen = 0.0
 
-        fill_bonus = 0.6 * min(n_lines, cfg.target_lines_per_page)
+        # Avoid leaving a 1- or 2-line stub at page top right before a section end
+        stub_pen = 0.0
+        if i > 0 and not is_forced and n_lines >= 2:
+            if _slice_ends_section(slices[0], slices[1]):
+                stub_pen = cfg.penalty_stub_before_section_end_1
+            elif n_lines >= 3 and _slice_ends_section(slices[1], slices[2]):
+                stub_pen = cfg.penalty_stub_before_section_end_2
+
+        if scale < 1.0 - 1e-6:
+            if page_ok_shrink:
+                scale_pen = 220.0 - 10.0 * (1.0 - scale)
+            elif strict_100:
+                return None
+            else:
+                has_interior_good = any(
+                    k not in forbidden_set
+                    and candidates[k].is_good_rest_turn
+                    and not candidates[k].is_piece_end
+                    for k in range(i + 1, j)
+                )
+                is_excellent_target = bool(
+                    c_end.combined_rest_beats >= cfg.excellent_rest_beats_threshold
+                    or (c_end.is_section_end and c_end.combined_rest_beats >= 1.5 and not c_end.is_hard_turn)
+                    or ("fermata" in c_end.flags and not c_end.is_hard_turn)
+                )
+                if c_end.is_piece_end or c_end.is_movement_end:
+                    # Prefer 100% split if one exists with >= 4 lines; never shrink continuous no-rest spans
+                    if not is_forced:
+                        if _has_valid_100_split(i, j):
+                            return None
+                        if n_lines >= 2 * cfg.min_lines_without_scaling and not has_interior_good:
+                            return None
+                elif not is_forced:
+                    # Only scale an interior turn down if 100% offered NO acceptable turn AND target is excellent
+                    if has_acceptable_100_at[i] or not is_excellent_target or n_lines < cfg.min_lines_without_scaling:
+                        return None
+                scale_pen = cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * (
+                    1.0 - scale
+                )
+        else:
+            scale_pen = 0.0
+
+        fill_bonus = cfg.page_fill_bonus_per_line * min(n_lines, cfg.target_lines_per_page)
         turn_reward = 0.0 if c_end.is_piece_end else c_end.score
         return (
             turn_reward
             + short_pen
+            + stub_pen
             + scale_pen
             + fill_bonus
             + cfg.penalty_page_count
@@ -866,17 +1006,10 @@ def _plan_auto_segment(
     if len(candidates) < 2:
         return []
 
-    dp_res = None
-    # Pass 1: Strict 100%-scale DP unless user explicitly authorized `ok to shrink page <n>`
-    if fixes is None or not fixes.ok_to_shrink_pages:
-        dp_res = _run_dp_pass(
-            all_systems, candidates, page_h, cfg, strict_100=True, fixes=fixes
-        )
-    # Pass 2: Fall back to 100%-preferred DP allowing >= 90% scaling where permitted/needed
-    if dp_res is None:
-        dp_res = _run_dp_pass(
-            all_systems, candidates, page_h, cfg, strict_100=False, fixes=fixes
-        )
+    # Unified whole-part DP over all candidates (prefers 100% scale, unlocks scaling when needed)
+    dp_res = _run_dp_pass(
+        all_systems, candidates, page_h, cfg, strict_100=False, fixes=fixes
+    )
     if dp_res is None:
         if fixes is not None:
             raise FixesError(

@@ -129,6 +129,10 @@ class Measure:
     has_pickup_in_last_beat: bool = False
     has_slur_crossing_barline: bool = False
     note_count: int = 0
+    has_tempo_change_start: bool = False
+    tempo_is_fast: bool = False
+    is_section_end: bool = False
+    has_key_change_after: bool = False
 
 
 @dataclass
@@ -205,6 +209,7 @@ class TurnCandidate:
     has_pickup: bool = False
     has_slur_crossing: bool = False
     is_hard_turn: bool = False
+    is_section_end: bool = False
 
 
 @dataclass

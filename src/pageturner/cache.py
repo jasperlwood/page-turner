@@ -9,7 +9,7 @@ from typing import Any
 
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -121,6 +121,10 @@ def _measure_to_dict(m: Measure) -> dict[str, Any]:
         "has_pickup_in_last_beat": bool(m.has_pickup_in_last_beat),
         "has_slur_crossing_barline": bool(m.has_slur_crossing_barline),
         "note_count": int(m.note_count),
+        "has_tempo_change_start": bool(m.has_tempo_change_start),
+        "tempo_is_fast": bool(m.tempo_is_fast),
+        "is_section_end": bool(m.is_section_end),
+        "has_key_change_after": bool(m.has_key_change_after),
     }
 
 
@@ -156,6 +160,10 @@ def _measure_from_dict(d: dict[str, Any]) -> Measure:
         has_pickup_in_last_beat=bool(d.get("has_pickup_in_last_beat", False)),
         has_slur_crossing_barline=bool(d.get("has_slur_crossing_barline", False)),
         note_count=int(d.get("note_count", 0)),
+        has_tempo_change_start=bool(d.get("has_tempo_change_start", False)),
+        tempo_is_fast=bool(d.get("tempo_is_fast", False)),
+        is_section_end=bool(d.get("is_section_end", False)),
+        has_key_change_after=bool(d.get("has_key_change_after", False)),
     )
 
 

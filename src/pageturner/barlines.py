@@ -811,6 +811,29 @@ def reconcile_movements_and_bar_numbers(
             for b, m in zip(non_start_bars, sys.measures):
                 b.cut_after_bar = m.bar_end
 
+        # Finalize key-change and section-end flags now that movement boundaries are exact
+        for k, sys in enumerate(sub):
+            if not sys.measures:
+                continue
+            if k == 0:
+                sys.measures[0].has_tempo_change_start = False
+            if k + 1 < len(sub) and sub[k + 1].opening_key != sys.opening_key:
+                last_m = sys.measures[-1]
+                last_m.has_key_change_after = True
+                last_m.is_section_end = True
+            if k == len(sub) - 1:
+                sys.measures[-1].is_section_end = True
+            for m_i, m in enumerate(sys.measures):
+                next_m = (
+                    sys.measures[m_i + 1]
+                    if m_i + 1 < len(sys.measures)
+                    else (sub[k + 1].measures[0] if (k + 1 < len(sub) and sub[k + 1].measures) else None)
+                )
+                if next_m is not None and next_m.has_tempo_change_start:
+                    m.is_section_end = True
+                if m.ends_with_kind in ("double", "repeat_end", "final") or m.has_key_change_after:
+                    m.is_section_end = True
+
         movements.append(
             Movement(
                 index=m_idx,

@@ -89,6 +89,51 @@ def _render_vector_score_pdf(
                         page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.6 * s_pt), color=(0, 0, 0), width=0.8)
                     beam_y = y0 + 1.5 * s_pt - 2.6 * s_pt
                     page.draw_line((xs[0] + 2.1, beam_y), (xs[-1] + 2.1, beam_y + 0.3 * s_pt), color=(0, 0, 0), width=2.2)
+                elif kind == "whole_rest":
+                    # Standard hanging whole rest below line 2 (y0 + s_pt)
+                    rx = bx0 + 0.5 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx - 0.50 * s_pt, y0 + 1.0 * s_pt, rx + 0.50 * s_pt, y0 + 1.48 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                elif kind == "short_rest":
+                    # Active notes through beat 3 + short ~1-beat empty space on beat 4
+                    for frac in (0.18, 0.44, 0.68):
+                        nx = bx0 + frac * bar_w
+                        ny = y0 + 2.0 * s_pt
+                        page.draw_oval(
+                            pymupdf.Rect(nx - 2.3, ny - 1.7, nx + 2.3, ny + 1.7),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                        )
+                        page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.4 * s_pt), color=(0, 0, 0), width=0.8)
+                elif kind == "cue_notes":
+                    # Small cue noteheads (~55% normal height) + optional shifted whole rest + instrument label
+                    xs = [bx0 + bar_w * frac for frac in (0.20, 0.42, 0.64, 0.84)]
+                    for idx_x, nx in enumerate(xs):
+                        ny = y0 + (2.5 + 0.5 * (idx_x % 2)) * s_pt
+                        page.draw_oval(
+                            pymupdf.Rect(nx - 1.35, ny - 0.95, nx + 1.35, ny + 0.95),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                        )
+                        page.draw_line((nx + 1.2, ny), (nx + 1.2, ny - 1.75 * s_pt), color=(0, 0, 0), width=0.55)
+                    # Shifted whole-rest block near bottom line
+                    rx = bx0 + 0.5 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx - 0.46 * s_pt, y4 + 0.35 * s_pt, rx + 0.46 * s_pt, y4 + 0.78 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    if spec.get("cue_label"):
+                        page.insert_text(
+                            (bx0 + 2.0, y0 - 0.65 * s_pt),
+                            str(spec["cue_label"]),
+                            fontname="tiit",
+                            fontsize=8.0,
+                            color=(0, 0, 0),
+                        )
                 elif kind == "trailing_rest":
                     # Note on beat 1 followed by a half/quarter rest at beats 3-4
                     nx = bx0 + 0.18 * bar_w
@@ -151,6 +196,18 @@ def _render_vector_score_pdf(
                     )
                     page.draw_line((nx + 2.2, ny), (nx + 2.2, ny - 2.5 * s_pt), color=(0, 0, 0), width=0.8)
 
+                if spec.get("double_bar"):
+                    # Engraving double barline at right bar edge
+                    page.draw_line((bx1 - 1.8, y0), (bx1 - 1.8, y4), color=(0, 0, 0), width=0.75)
+                    page.draw_line((bx1, y0), (bx1, y4), color=(0, 0, 0), width=0.75)
+                if spec.get("tempo_header"):
+                    page.insert_text(
+                        (bx0 + 1.0, y0 - 1.55 * s_pt),
+                        str(spec["tempo_header"]),
+                        fontname="tibo",
+                        fontsize=9.0,
+                        color=(0, 0, 0),
+                    )
                 if spec.get("slur_out"):
                     # Smooth bezier slur crossing right barline (bx1) just above y0
                     shape = page.new_shape()
@@ -337,3 +394,116 @@ def test_continuous_no_rest_never_shrinks_and_lists_needs_your_decision(tmp_path
     assert "## Needs Your Decision" in md_text
     assert "chosen because:" in md_text
     assert "turn after " in md_text
+
+
+def test_longer_rest_away_beats_shorter_rest_at_ideal_page_length(tmp_path: Path) -> None:
+    """Longer whole-bar rest 3-4 lines away beats a short ~1-beat rest at ideal page length."""
+    # With dpi=150 and sys_step_pt=82, ~10 systems fill a page @ 100%:
+    # - Bar 24 (system 6, line 6) has a full whole_rest (+360 minus small short-page penalty).
+    # - Bar 40 (system 10, ideal line 10) has only a weak short_rest (~1b = +20).
+    # Wait: remaining 9 systems (10..18 -> 12 systems? use 15 total systems so p2 has 9 <= 10 lines @ 100%).
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(15)]
+    specs[5][3] = {"kind": "whole_rest"}   # bar 24: full whole-bar rest (line 6)
+    specs[9][3] = {"kind": "short_rest"}   # bar 40: weak 1-beat rest at full 10-line page
+
+    pdf_path = tmp_path / "longer_rest_away.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8)
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_longer", dpi="auto")
+    assert len(rep["turns"]) == 1
+    turn = rep["turns"][0]
+    assert turn["cut_after_bar"] == 24
+    assert turn["combined_rest_beats"] >= 4.0
+    assert turn["score"] >= 300.0
+    assert turn["runner_up"] is not None
+
+    md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
+    assert "| Combined Rest | Score | Runner-Up |" in md_text
+
+
+def test_cue_notes_counted_as_rest(tmp_path: Path) -> None:
+    """Small cue noteheads + instrument label count as rest time and drive the turn choice."""
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(15)]
+    specs[6][2] = {"kind": "cue_notes", "cue_label": "Vla."}  # bar 27: cue bar 1
+    specs[6][3] = {"kind": "cue_notes"}                       # bar 28: cue bar 2 -> 8.0b contiguous cue rest!
+    specs[9][3] = {"kind": "short_rest"}                      # bar 40: weak short rest at ideal page length
+
+    pdf_path = tmp_path / "cue_rests.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8)
+
+    _, systems, _ = _analyze_score(pdf_path)
+    assert systems[6].measures[2].is_cue_rest is True
+    assert systems[6].measures[3].is_cue_rest is True
+    assert systems[6].measures[3].trailing_rest_beats >= 4.0
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_cue", dpi="auto")
+    assert len(rep["turns"]) == 1
+    turn = rep["turns"][0]
+    assert turn["cut_after_bar"] == 28
+    assert turn["combined_rest_beats"] >= 8.0
+    assert turn["score"] >= 450.0
+
+
+def test_section_end_preference_with_rest(tmp_path: Path) -> None:
+    """A section end (double bar) with a rest beats an equal rest at a normal barline."""
+    specs = [
+        [
+            {"kind": "trailing_rest"},                        # bar 1: ~3b rest, normal barline
+            {"kind": "busy", "double_bar": True},             # bar 2: double bar WITHOUT rest
+            {"kind": "trailing_rest", "double_bar": True},    # bar 3: equal rest + double-bar section end
+            {"kind": "busy"},                                 # bar 4: piece end
+        ]
+    ]
+    pdf_path = tmp_path / "section_end.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8)
+
+    _, systems, movements = _analyze_score(pdf_path)
+    assert systems[0].measures[0].is_section_end is False
+    assert systems[0].measures[1].is_section_end is True
+    assert systems[0].measures[2].is_section_end is True
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    assert cand_by_bar[3].is_section_end is True
+    assert cand_by_bar[3].score > cand_by_bar[1].score + 50.0
+    assert cand_by_bar[3].score > cand_by_bar[2].score + 200.0
+    assert cand_by_bar[1].score > cand_by_bar[2].score + 200.0
+
+
+def test_no_stub_line_before_section_end(tmp_path: Path) -> None:
+    """Whole-part DP avoids leaving a 1-line stub at the top of a page right before a section end."""
+    # 15 systems:
+    # - System 6 (line 7, bar 28): whole_rest (+360), right before System 7!
+    # - System 7 (line 8, bar 32): whole_rest + double_bar section end (+360 + 95 = +455).
+    # Turning after bar 28 would strand System 7 as a 1-line stub at the top of page 2 right before bar 32.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(15)]
+    specs[6][3] = {"kind": "whole_rest"}
+    specs[7][3] = {"kind": "whole_rest", "double_bar": True}
+    specs[8][0] = {"kind": "busy", "tempo_header": "Allegro"}
+
+    pdf_path = tmp_path / "no_stub.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8)
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_nostub", dpi="auto")
+    assert len(rep["turns"]) == 1
+    assert rep["turns"][0]["cut_after_bar"] == 32
+
+
+def test_scaling_to_reach_excellent_turn_beats_weak_turn_at_100(tmp_path: Path) -> None:
+    """When 100% scale only offers a weak ~1.5b rest, scaling < 100% reaches an excellent whole-bar rest."""
+    # Under default render, 9 systems fit at 100% and 10 systems fit at ~94% (>= 90% floor!).
+    # Put a weak short_rest at system 9 (bar 36, fits 100%, < 2.0b) and an excellent whole_rest at
+    # system 10 (bar 40, needs scaling ~94% to fit p1), followed by 6 busy systems on p2.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(16)]
+    specs[8][3] = {"kind": "short_rest"}   # bar 36 (line 9, fits 100%, weak rest)
+    specs[9][3] = {"kind": "whole_rest"}   # bar 40 (line 10, needs scaling ~94% to fit p1, excellent 4.0b rest!)
+
+    pdf_path = tmp_path / "scale_to_excellent.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8)
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_scale_exc", dpi="auto")
+    assert len(rep["turns"]) == 1
+    p1 = rep["pages"][0]
+    assert rep["turns"][0]["cut_after_bar"] == 40
+    assert 0.90 <= p1["scale"] < 1.0
+    assert "4.0-beat" in p1["scale_reason"] or "whole rest" in p1["scale_reason"]

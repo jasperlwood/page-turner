@@ -313,23 +313,24 @@ def format_report_markdown(data: dict) -> str:
         [
             "",
             "## Turn List",
-            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Combined Rest | Runner-Up | Reason |",
-            "|---:|---:|---|---|---:|---|---:|---|---|",
+            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Combined Rest | Score | Runner-Up | Reason |",
+            "|---:|---:|---|---|---:|---|---:|---:|---|---|",
         ]
     )
     for t in data["turns"]:
         mid = "yes" if t["mid_line"] else "no"
         comb = f"{t.get('combined_rest_beats', 0.0):.1f}b"
+        sc_str = f"{t.get('score', 0.0):.0f}"
         ru = t.get("runner_up")
         ru_str = (
-            f"{ru['movement_label']}:{ru['cut_after_bar']} ({ru['combined_rest_beats']:.1f}b)"
+            f"{ru['movement_label']}:{ru['cut_after_bar']} ({ru['combined_rest_beats']:.1f}b, sc={ru['score']:.0f})"
             if ru is not None
             else "—"
         )
         lines.append(
             f"| {t['turn']} | {t['output_page']} | {t['movement_index']} | "
             f"p{t['orig_page']} S{t['orig_system']} | {t['cut_after_bar']} | {mid} | "
-            f"{comb} | {ru_str} | {t['reason']} |"
+            f"{comb} | {sc_str} | {ru_str} | {t['reason']} |"
         )
 
     lines.extend(
