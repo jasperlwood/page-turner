@@ -12,7 +12,7 @@ from pageturner import __version__ as PACKAGE_VERSION
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 
 
 def compute_code_fingerprint() -> str:
@@ -149,6 +149,10 @@ def _measure_to_dict(m: Measure) -> dict[str, Any]:
         "is_full_rest_bar": bool(m.is_full_rest_bar),
         "time_sig": str(m.time_sig),
         "beats_per_bar": float(m.beats_per_bar),
+        "tempo_bpm": float(m.tempo_bpm),
+        "tempo_label": str(m.tempo_label),
+        "tempo_source": str(m.tempo_source),
+        "beat_unit": str(m.beat_unit),
     }
 
 
@@ -191,6 +195,10 @@ def _measure_from_dict(d: dict[str, Any]) -> Measure:
         is_full_rest_bar=bool(d.get("is_full_rest_bar", False)),
         time_sig=str(d.get("time_sig", "4/4")),
         beats_per_bar=float(d.get("beats_per_bar", 4.0)),
+        tempo_bpm=float(d.get("tempo_bpm", 100.0)),
+        tempo_label=str(d.get("tempo_label", "Moderato (default)")),
+        tempo_source=str(d.get("tempo_source", "default")),
+        beat_unit=str(d.get("beat_unit", "quarter")),
     )
 
 

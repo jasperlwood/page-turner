@@ -136,6 +136,10 @@ class Measure:
     time_sig: str = "4/4"
     beats_per_bar: float = 4.0
     is_full_rest_bar: bool = False
+    tempo_bpm: float = 100.0
+    tempo_label: str = "Moderato (default)"
+    tempo_source: str = "default"
+    beat_unit: str = "quarter"
 
 
 @dataclass
@@ -215,6 +219,10 @@ class TurnCandidate:
     has_slur_crossing: bool = False
     is_hard_turn: bool = False
     is_section_end: bool = False
+    silence_seconds: float = 0.0
+    turn_grade: str = "bad"
+    grade_rank: int = 0
+    tempo_bpm: float = 100.0
 
 
 @dataclass

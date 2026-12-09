@@ -17,6 +17,46 @@ from pageturner.models import (
 )
 
 
+def _build_tempo_sections(
+    systems: list[System],
+    mvt_label_map: dict[int, str],
+) -> list[dict]:
+    """Summarize contiguous tempo/meter sections so users can inspect or override via fixes."""
+    sections: list[dict] = []
+    for sys in systems:
+        m_lbl = mvt_label_map.get(sys.movement_index, str(sys.movement_index))
+        for m in sys.measures:
+            if m.bar_span == 0 and m.bar_start == 0:
+                continue
+            bpm = round(float(getattr(m, "tempo_bpm", 100.0)), 1)
+            lbl = str(getattr(m, "tempo_label", "Moderato (default)"))
+            src = str(getattr(m, "tempo_source", "default"))
+            bunit = str(getattr(m, "beat_unit", "quarter"))
+            ts = str(getattr(m, "time_sig", "4/4"))
+            key = (m.movement_index, ts, bunit, bpm, lbl, src)
+            if sections and sections[-1]["_key"] == key:
+                sections[-1]["bar_end"] = int(m.bar_end)
+            else:
+                sections.append(
+                    {
+                        "_key": key,
+                        "movement_index": int(m.movement_index),
+                        "movement_label": m_lbl,
+                        "bar_start": int(m.bar_start),
+                        "bar_end": int(m.bar_end),
+                        "time_sig": ts,
+                        "beat_unit": bunit,
+                        "tempo_bpm": bpm,
+                        "tempo_label": lbl,
+                        "tempo_source": src,
+                        "fix_directive": f"tempo {m_lbl}:{m.bar_start} {int(round(bpm))}",
+                    }
+                )
+    for sec in sections:
+        sec.pop("_key", None)
+    return sections
+
+
 def _compute_changes_vs_last_run(
     previous_run: dict | None,
     current_turns: list[dict],
@@ -124,6 +164,8 @@ def build_report_data(
             "next_start_bar": c.cut_after_bar + 1 if not c.is_movement_end else 1,
             "mid_line": bool(c.mid_line),
             "combined_rest_beats": round(float(c.combined_rest_beats), 2),
+            "silence_seconds": round(float(getattr(c, "silence_seconds", 0.0)), 2),
+            "turn_grade": str(getattr(c, "turn_grade", "bad")),
             "score": round(float(c.score), 2),
             "reason": c.reason,
             "fix_directive": f"turn after {m_lbl}:{c.cut_after_bar}",
@@ -152,6 +194,9 @@ def build_report_data(
             "next_start_bar": next_first.bar_start if next_first else (t.cut_after_bar + 1),
             "mid_line": bool(t.mid_line),
             "score": round(t.score, 2),
+            "silence_seconds": round(float(getattr(t, "silence_seconds", 0.0)), 2),
+            "turn_grade": str(getattr(t, "turn_grade", "bad")),
+            "tempo_bpm": round(float(getattr(t, "tempo_bpm", cfg.default_tempo_bpm)), 1),
             "combined_rest_beats": round(float(t.combined_rest_beats), 2),
             "trailing_rest_beats": round(float(t.trailing_rest_beats), 2),
             "leading_rest_beats": round(float(t.leading_rest_beats), 2),
@@ -175,6 +220,8 @@ def build_report_data(
                     "orig_page": t.orig_page,
                     "orig_system": t.orig_system,
                     "combined_rest_beats": t_dict["combined_rest_beats"],
+                    "silence_seconds": t_dict["silence_seconds"],
+                    "turn_grade": t_dict["turn_grade"],
                     "why_chosen": t.reason,
                     "alternatives": alts_dicts,
                 }
@@ -252,6 +299,7 @@ def build_report_data(
             for m in movements
         ],
         "bar_count_checks": [c.to_dict() for c in bar_checks],
+        "tempo_sections": _build_tempo_sections(systems, mvt_label_map),
         "turns": turns_list,
         "needs_decision": needs_decision,
         "pages": page_scales,
@@ -312,25 +360,42 @@ def format_report_markdown(data: dict) -> str:
     lines.extend(
         [
             "",
+            "## Assumed Tempos per Section",
+            "| Movement | Bars | Time Sig | Beat Unit | Assumed BPM | Source / Marking | Fixes Override |",
+            "|---|---|---|---|---:|---|---|",
+        ]
+    )
+    for sec in data.get("tempo_sections", []):
+        lines.append(
+            f"| {sec['movement_label']} | {sec['bar_start']}-{sec['bar_end']} | "
+            f"{sec['time_sig']} | {sec['beat_unit']} | {sec['tempo_bpm']:.1f} | "
+            f"{sec['tempo_label']} ({sec['tempo_source']}) | `{sec['fix_directive']}` |"
+        )
+
+    lines.extend(
+        [
+            "",
             "## Turn List",
-            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Combined Rest | Score | Runner-Up | Reason |",
-            "|---:|---:|---|---|---:|---|---:|---:|---|---|",
+            "| Turn | Output Page | Movement | Original Page/System | Cut After Bar | Mid-Line | Silence | Grade | Combined Rest | Score | Runner-Up | Reason |",
+            "|---:|---:|---|---|---:|---|---:|---|---:|---:|---|---|",
         ]
     )
     for t in data["turns"]:
         mid = "yes" if t["mid_line"] else "no"
+        secs_str = f"~{t.get('silence_seconds', 0.0):.1f}s"
+        grade_str = str(t.get("turn_grade", "bad"))
         comb = f"{t.get('combined_rest_beats', 0.0):.1f}b"
         sc_str = f"{t.get('score', 0.0):.0f}"
         ru = t.get("runner_up")
         ru_str = (
-            f"{ru['movement_label']}:{ru['cut_after_bar']} ({ru['combined_rest_beats']:.1f}b, sc={ru['score']:.0f})"
+            f"{ru['movement_label']}:{ru['cut_after_bar']} (~{ru.get('silence_seconds', 0.0):.1f}s/{ru.get('turn_grade', 'bad')}, {ru['combined_rest_beats']:.1f}b, sc={ru['score']:.0f})"
             if ru is not None
             else "—"
         )
         lines.append(
             f"| {t['turn']} | {t['output_page']} | {t['movement_index']} | "
             f"p{t['orig_page']} S{t['orig_system']} | {t['cut_after_bar']} | {mid} | "
-            f"{comb} | {sc_str} | {ru_str} | {t['reason']} |"
+            f"{secs_str} | {grade_str} | {comb} | {sc_str} | {ru_str} | {t['reason']} |"
         )
 
     lines.extend(
@@ -418,13 +483,14 @@ def format_report_markdown(data: dict) -> str:
             lines.append(
                 f"- **Turn {nd['turn']} (Output p.{nd['output_page']}, Mvt {nd['movement_label']} "
                 f"bar {nd['cut_after_bar']}, p{nd['orig_page']} S{nd['orig_system']}):** "
-                f"{nd['combined_rest_beats']:.1f} beats rest — chosen because: {nd['why_chosen']}."
+                f"~{nd.get('silence_seconds', 0.0):.1f}s ({nd['combined_rest_beats']:.1f}b, "
+                f"grade={nd.get('turn_grade', 'bad')}) — chosen because: {nd['why_chosen']}."
             )
             alts = nd.get("alternatives") or []
             if alts:
                 for a in alts[:2]:
                     lines.append(
-                        f"  - Alternative: `{a['fix_directive']}`  # {a['combined_rest_beats']:.1f} beats rest — {a['reason']}"
+                        f"  - Alternative: `{a['fix_directive']}`  # ~{a.get('silence_seconds', 0.0):.1f}s ({a.get('turn_grade', 'bad')}, {a['combined_rest_beats']:.1f}b) — {a['reason']}"
                     )
             else:
                 lines.append("  - Alternatives: none fitting cleanly within 90%–100% page constraints.")

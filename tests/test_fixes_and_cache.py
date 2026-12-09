@@ -233,6 +233,9 @@ def test_fixes_ok_to_shrink_and_no_shrink(tmp_path: Path) -> None:
         ("turn after 999\n", "does not exist"),
         ("turn after 20\nno turn after 20\n", "Conflicting"),
         ("no shrink\nok to shrink page 1\n", "Conflicting"),
+        ("tempo 1 500\n", "bpm"),
+        ("tempo 999 80\n", "does not exist"),
+        ("tempo 1 60\ntempo 1 90\n", "Conflicting"),
     ],
 )
 def test_fixes_invalid_syntax_and_conflicts_fail_loudly_no_pdf(
@@ -284,3 +287,31 @@ def test_cache_invalidates_on_config_or_code_fingerprint_change(
     monkeypatch.setattr(cache_mod, "compute_code_fingerprint", lambda: "simulated_new_code_hash")
     rep5 = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", cfg=alt_cfg)
     assert rep5["cache_used"] is False
+
+
+def test_fixes_tempo_override_updates_seconds_and_preserves_raw_cache(tmp_path: Path) -> None:
+    """`tempo <bar> <bpm>` applies cleanly on cached rerun without mutating cached raw analysis."""
+    pdf_path = tmp_path / "tempo_fix.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+    out_dir = tmp_path / "out_tempo_fix"
+
+    rep_base = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep_base["cache_used"] is False
+    base_sec = rep_base["turns"][0]["silence_seconds"]
+
+    fixes_path = tmp_path / "tempo_fix.fixes.txt"
+    fixes_path.write_text("tempo I:1 50\n", encoding="utf-8")
+    rep_slow = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", fixes=fixes_path)
+    assert rep_slow["cache_used"] is True
+    assert any(
+        sec["tempo_bpm"] == pytest.approx(50.0, abs=0.1) and sec["tempo_source"] == "fix"
+        for sec in rep_slow["tempo_sections"]
+    )
+    assert rep_slow["turns"][0]["silence_seconds"] > base_sec * 1.5
+    assert any("tempo I:1 50" in line for line in rep_slow["applied_fixes"])
+
+    # Removing fixes file and rerunning restores baseline BPM from untouched cache
+    fixes_path.unlink()
+    rep_restored = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert rep_restored["cache_used"] is True
+    assert rep_restored["turns"][0]["silence_seconds"] == pytest.approx(base_sec, abs=0.05)

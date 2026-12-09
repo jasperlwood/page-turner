@@ -22,6 +22,7 @@ from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.config import Config
 from pageturner.fixes import (
     FixesError,
+    apply_tempo_overrides,
     parse_fixes_file,
     resolve_fixes,
     resolve_fixes_path,
@@ -33,7 +34,13 @@ from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
-from pageturner.turns import ManualTurnError, plan_manual_pages, plan_pages
+from pageturner.turns import (
+    ManualTurnError,
+    MinimumLinesPerPageError,
+    plan_manual_pages,
+    plan_pages,
+    verify_min_lines_per_page,
+)
 
 
 def run_pipeline(
@@ -127,30 +134,45 @@ def run_pipeline(
         if parsed_fixes is not None
         else None
     )
+    planning_systems = (
+        apply_tempo_overrides(systems, resolved_fixes.tempo_overrides)
+        if (resolved_fixes is not None and resolved_fixes.tempo_overrides)
+        else systems
+    )
 
     # Step 4: Score barline candidates and plan pages via DP or manual turns
     if is_manual:
         assert turns is not None
         page_plans = plan_manual_pages(
-            pages, systems, movements, turns_spec=turns, cfg=active_cfg
+            pages, planning_systems, movements, turns_spec=turns, cfg=active_cfg
         )
     else:
         if resolved_fixes is not None:
             page_plans = plan_pages(
-                pages, systems, movements, cfg=active_cfg, fixes=resolved_fixes
+                pages, planning_systems, movements, cfg=active_cfg, fixes=resolved_fixes
             )
         else:
-            page_plans = plan_pages(pages, systems, movements, cfg=active_cfg)
+            page_plans = plan_pages(pages, planning_systems, movements, cfg=active_cfg)
+
+    allow_short_explicit = bool(
+        is_manual or (resolved_fixes is not None and bool(resolved_fixes.forced_cuts))
+    )
+    verify_min_lines_per_page(
+        page_plans,
+        planning_systems,
+        cfg=active_cfg,
+        allow_explicit_short_pages=allow_short_explicit,
+    )
 
     # Pre-render bar-count check (fail loudly before writing output PDF)
-    verify_bar_counts(systems, page_plans, movements, pages=pages)
+    verify_bar_counts(planning_systems, page_plans, movements, pages=pages)
 
     # Step 5 & 6a: Compose output PDF, verify pixel-exact integrity, and render missing bar numbers
     out_pdf_path = out_path / f"{stem}_ipad.pdf"
     integrity_summary: dict = {}
     rendered_metrics, flagged_crossings, max_x_dev_px = compose_output_pdf(
         pages=pages,
-        systems=systems,
+        systems=planning_systems,
         page_plans=page_plans,
         header_library=header_library,
         out_pdf_path=out_pdf_path,
@@ -161,14 +183,14 @@ def run_pipeline(
 
     # Step 6b: Independent post-render bar-count verification
     bar_checks = verify_bar_counts(
-        systems, page_plans, movements, rendered_metrics=rendered_metrics, pages=pages
+        planning_systems, page_plans, movements, rendered_metrics=rendered_metrics, pages=pages
     )
 
     # Step 6c: Build & write deterministic JSON + Markdown reports
     report_data = build_report_data(
         source_name=pdf_path.name,
         pages=pages,
-        systems=systems,
+        systems=planning_systems,
         movements=movements,
         page_plans=page_plans,
         rendered_metrics=rendered_metrics,
@@ -283,6 +305,9 @@ def main(argv: list[str] | None = None) -> int:
     except TimeSignatureError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 7
+    except MinimumLinesPerPageError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 8
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

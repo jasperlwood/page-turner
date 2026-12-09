@@ -66,48 +66,65 @@ class Config:
     continuation_bar_num_height_s: float = 1.45
 
     # =========================================================================
-    # Turn-Choice Weights Table (all values general; no part-specific rules)
+    # Turn-Choice Weights & Fullness Table (all general; no part-specific rules)
     # -------------------------------------------------------------------------
     # Category              | Parameter                           | Default
     # ----------------------|-------------------------------------|----------
-    # Contiguous rests      | score_rest_1_beat (0.5..<1.25b)     |    +20.0
-    #                       | score_rest_1_5_beats (1.25..<2.0b)  |    +55.0
-    #                       | score_rest_2_beats_base (2.0..<3.5) |   +160.0
-    #                       | score_rest_2_beats_per_beat         |    +60.0
-    #                       | score_rest_whole_bar (3.5..<7.0b)   |   +360.0
-    #                       | score_full_bar_rest_bonus           |    +45.0
-    #                       | score_rest_2_bars (7.0..<11.0b)     |   +480.0
-    #                       | score_rest_3_bars (11.0..<15.0b)    |   +560.0
-    #                       | score_rest_4plus_bars_base (>=15b)  |   +620.0
-    #                       | score_rest_4plus_bars_per_bar       |    +15.0
-    #                       | fast_tempo_short_rest_factor        |      0.5
-    #                       | excellent_rest_beats_threshold      |      3.5
-    #                       | min_acceptable_rest_beats           |      2.0
-    #                       | hard_turn_rest_threshold            |      1.5
-    # Section & musical     | score_movement_end                  |   +380.0
-    #                       | score_section_end_with_rest (>=1.5) |    +95.0
-    #                       | score_section_end_partial_rest      |    +35.0
-    #                       | score_section_end_no_rest (tie)     |    +15.0
-    #                       | score_held_note_fermata             |   +120.0
-    #                       | score_held_note                     |    +20.0
-    #                       | score_original_good_turn_bonus      |    +14.0
-    # Turn hazards          | penalty_slur_crossing_turn          |   -220.0
-    #                       | penalty_pickup_last_beat            |   -160.0
-    #                       | penalty_running_passage             |   -180.0
-    #                       | penalty_inside_repeat               |    -85.0
-    #                       | penalty_mid_line_cut                |    -16.0
-    # Whole-part DP layout  | penalty_page_count                  |   -780.0
-    #   (convex short-page  | penalty_short_page_7_lines          |    -18.0
-    #    ladder discourages | penalty_short_page_6_lines          |    -48.0
-    #    4-5 line splits)   | penalty_short_page_5_lines          |   -115.0
-    #                       | penalty_short_page_4_lines          |   -260.0
-    #                       | penalty_sub4_page (<4 lines)        |  -1200.0
-    #                       | penalty_stub_before_section_end_1   |   -280.0
-    #                       | penalty_stub_before_section_end_2   |   -140.0
-    #                       | penalty_scaled_page_base            |   -210.0
-    #                       | penalty_scale_below_one             |   -250.0
-    #                       | page_fill_bonus_per_line            |     +0.6
+    # Seconds-based grading | default_tempo_bpm (quarter)         |   100.0
+    #   (moderate 4/4 ~2b   | poor_turn_min_seconds               |     1.8
+    #    = ~4.8s; >=4.5s    | good_turn_min_seconds               |     4.5
+    #    counts as "good")  | excellent_turn_min_seconds          |     8.0
+    #                       | score_grade_bad_partial_max         |   +25.0
+    #                       | score_grade_poor_base               |  +240.0
+    #                       | score_grade_poor_top                |  +360.0
+    #                       | score_grade_good_base               |  +480.0
+    #                       | score_grade_good_top                |  +620.0
+    #                       | score_grade_excellent_base          |  +740.0
+    #                       | score_grade_excellent_per_sec       |   +12.0
+    #                       | score_grade_excellent_max           |  +900.0
+    #                       | score_full_bar_rest_bonus           |   +45.0
+    #                       | fast_tempo_short_rest_factor        |     0.5
+    #                       | excellent_rest_beats_threshold      |     3.5
+    #                       | min_acceptable_rest_beats           |     2.0
+    #                       | hard_turn_rest_threshold            |     1.5
+    # Section & musical     | score_movement_end                  |  +380.0
+    #                       | score_section_end_with_rest (>=1.5) |   +95.0
+    #                       | score_section_end_partial_rest      |   +35.0
+    #                       | score_section_end_no_rest (tie)     |   +15.0
+    #                       | score_held_note_fermata             |  +120.0
+    #                       | score_held_note                     |   +20.0
+    #                       | score_original_good_turn_bonus      |   +14.0
+    # Turn hazards          | penalty_bad_turn (<1.8s / hazard)   |  -340.0
+    #                       | penalty_slur_crossing_turn          |  -220.0
+    #                       | penalty_pickup_last_beat            |  -160.0
+    #                       | penalty_running_passage             |  -180.0
+    #                       | penalty_inside_repeat               |   -85.0
+    #                       | penalty_mid_line_cut                |   -16.0
+    # Fullness & DP layout  | penalty_page_count                  |  -780.0
+    #   (hard >=4 lines/pg; | full_page_slack_lines               |     2
+    #    half-empty <=0.62  | half_empty_max_frac                 |    0.62
+    #    only if no fuller  | empty_line_penalties (0..5 empty)   | 0,-8,-24,-52,-95,-155
+    #    "good" turn & +1   | penalty_short_page_7..4_lines       | -18/-48/-115/-260
+    #    grade; scaling =   | penalty_stub_before_section_end_1/2 | -280/-140
+    #    last resort >=90%) | penalty_scaled_page_base            |  -180.0
+    #                       | penalty_scale_below_one             |  -250.0
     # =========================================================================
+    default_tempo_bpm: float = 100.0
+    poor_turn_min_seconds: float = 1.8
+    good_turn_min_seconds: float = 4.5
+    excellent_turn_min_seconds: float = 8.0
+    score_grade_bad_partial_max: float = 25.0
+    score_grade_poor_base: float = 240.0
+    score_grade_poor_top: float = 360.0
+    score_grade_good_base: float = 480.0
+    score_grade_good_top: float = 620.0
+    score_grade_excellent_base: float = 740.0
+    score_grade_excellent_per_sec: float = 12.0
+    score_grade_excellent_max: float = 900.0
+    full_page_slack_lines: int = 2
+    half_empty_max_frac: float = 0.62
+    empty_line_penalties: tuple[float, ...] = (0.0, -8.0, -24.0, -52.0, -95.0, -155.0)
+
     score_rest_1_beat: float = 20.0
     score_rest_1_5_beats: float = 55.0
     score_rest_2_beats_base: float = 160.0
@@ -131,6 +148,7 @@ class Config:
     score_held_note: float = 20.0
     score_original_good_turn_bonus: float = 14.0
 
+    penalty_bad_turn: float = -340.0
     penalty_slur_crossing_turn: float = -220.0
     penalty_pickup_last_beat: float = -160.0
     penalty_running_passage: float = -180.0
@@ -146,7 +164,7 @@ class Config:
     penalty_sub4_page: float = -1200.0
     penalty_stub_before_section_end_1: float = -280.0
     penalty_stub_before_section_end_2: float = -140.0
-    penalty_scaled_page_base: float = -210.0
+    penalty_scaled_page_base: float = -180.0
     penalty_scale_below_one: float = -250.0
     page_fill_bonus_per_line: float = 0.6
     min_lines_without_scaling: int = 4

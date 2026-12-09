@@ -16,10 +16,97 @@ from pageturner.barlines import (
 )
 from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
+from pageturner.fixes import FixesError
+from pageturner.models import LineSlice, PagePlan
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
-from pageturner.turns import build_turn_candidates
+from pageturner.tempo import quarter_bpm_to_beat_bpm, resolve_tempo_from_words
+from pageturner.turns import MinimumLinesPerPageError, build_turn_candidates, plan_pages
+
+
+def _draw_cue_clef(page: pymupdf.Page, cx: float, y0: float, s_pt: float, clef: str) -> float:
+    """Draw a vector bass or alto clef inside a cue bar and return width consumed."""
+    y4 = y0 + 4.0 * s_pt
+    if clef == "bass":
+        # Stylized F-clef spanning y0..y0+3.1*s_pt + two dots in spaces 1 & 2
+        shape = page.new_shape()
+        shape.draw_oval(pymupdf.Rect(cx + 0.5, y0 + 0.35 * s_pt, cx + 0.72 * s_pt, y0 + 1.10 * s_pt))
+        shape.finish(fill=(0, 0, 0), color=(0, 0, 0))
+        shape.commit()
+        arc = page.new_shape()
+        arc.draw_bezier(
+            pymupdf.Point(cx + 0.15 * s_pt, y0 + 0.75 * s_pt),
+            pymupdf.Point(cx + 0.85 * s_pt, y0 - 0.15 * s_pt),
+            pymupdf.Point(cx + 1.55 * s_pt, y0 + 0.65 * s_pt),
+            pymupdf.Point(cx + 0.25 * s_pt, y0 + 3.05 * s_pt),
+        )
+        arc.finish(color=(0, 0, 0), width=1.6)
+        arc.commit()
+        for dy in (0.52 * s_pt, 1.50 * s_pt):
+            page.draw_oval(
+                pymupdf.Rect(cx + 1.65 * s_pt, y0 + dy - 0.18 * s_pt, cx + 2.02 * s_pt, y0 + dy + 0.18 * s_pt),
+                fill=(0, 0, 0),
+                color=(0, 0, 0),
+            )
+        return 2.4 * s_pt
+    if clef == "alto":
+        # Symmetric C-clef spanning y0..y4 with thick double left bar
+        page.draw_line((cx + 0.25 * s_pt, y0), (cx + 0.25 * s_pt, y4), color=(0, 0, 0), width=1.8)
+        page.draw_line((cx + 0.70 * s_pt, y0), (cx + 0.70 * s_pt, y4), color=(0, 0, 0), width=1.0)
+        for sign in (-1.0, 1.0):
+            y_mid = y0 + 2.0 * s_pt
+            c = page.new_shape()
+            c.draw_bezier(
+                pymupdf.Point(cx + 0.82 * s_pt, y_mid),
+                pymupdf.Point(cx + 1.65 * s_pt, y_mid + sign * 0.45 * s_pt),
+                pymupdf.Point(cx + 1.65 * s_pt, y_mid + sign * 1.55 * s_pt),
+                pymupdf.Point(cx + 0.90 * s_pt, y_mid + sign * 1.92 * s_pt),
+            )
+            c.finish(color=(0, 0, 0), width=1.45)
+            c.commit()
+        return 2.1 * s_pt
+    return 0.0
+
+
+def _draw_metronome_mark(page: pymupdf.Page, x: float, y_base: float, s_pt: float, bpm: int) -> None:
+    """Draw a vector metronome mark `[quarter note] = <bpm>` cleanly above staff."""
+    # Quarter notehead + stem (>= 0.85*s tall)
+    ny = y_base - 0.28 * s_pt
+    page.draw_oval(
+        pymupdf.Rect(x, ny - 0.30 * s_pt, x + 0.72 * s_pt, ny + 0.24 * s_pt),
+        fill=(0, 0, 0),
+        color=(0, 0, 0),
+    )
+    page.draw_line(
+        (x + 0.66 * s_pt, ny),
+        (x + 0.66 * s_pt, ny - 1.65 * s_pt),
+        color=(0, 0, 0),
+        width=0.9,
+    )
+    # Isolated '=' sign (two thin sharp horizontal bars separated by >= 0.34*s)
+    eq_x0 = x + 1.15 * s_pt
+    eq_w = 0.85 * s_pt
+    page.draw_rect(
+        pymupdf.Rect(eq_x0, y_base - 0.72 * s_pt, eq_x0 + eq_w, y_base - 0.57 * s_pt),
+        fill=(0, 0, 0),
+        color=(0, 0, 0),
+        width=0,
+    )
+    page.draw_rect(
+        pymupdf.Rect(eq_x0, y_base - 0.25 * s_pt, eq_x0 + eq_w, y_base - 0.10 * s_pt),
+        fill=(0, 0, 0),
+        color=(0, 0, 0),
+        width=0,
+    )
+    # Baseline-aligned BPM number right of '='
+    page.insert_text(
+        (eq_x0 + eq_w + 0.55 * s_pt, y_base + 0.08 * s_pt),
+        str(bpm),
+        fontname="tiro",
+        fontsize=10.5,
+        color=(0, 0, 0),
+    )
 
 
 def _render_vector_score_pdf(
@@ -30,6 +117,8 @@ def _render_vector_score_pdf(
     systems_per_page: int = 8,
     bars_per_system_bn: bool = True,
     time_sig: str | None = "4/4",
+    system_tempos: dict[int, str] | None = None,
+    system_metronomes: dict[int, int] | None = None,
 ) -> None:
     """Render a crisp rasterized violin scan PDF from structured bar specifications."""
     page_w_pt = 612.0
@@ -57,7 +146,19 @@ def _render_vector_score_pdf(
             page.draw_line((sx0_pt, y0), (sx0_pt, y4), color=(0, 0, 0), width=0.9)
             is_final = (p_start + k) == len(system_specs) - 1
             page.draw_line((sx1_pt, y0), (sx1_pt, y4), color=(0, 0, 0), width=2.2 if is_final else 0.9)
-            page.insert_text((sx0_pt + 3.0, y4 - 3.0), "G", fontname="tibo", fontsize=15, color=(0, 0, 0))
+            # Vector G-clef spanning above y0 (>= 0.8*s_pt) and below y4 (>= 0.8*s_pt)
+            cx_g = sx0_pt + 1.0 * s_pt
+            page.draw_line(
+                (cx_g + 0.15 * s_pt, y0 - 0.95 * s_pt),
+                (cx_g + 0.15 * s_pt, y4 + 0.95 * s_pt),
+                color=(0, 0, 0),
+                width=1.3,
+            )
+            page.draw_oval(
+                pymupdf.Rect(cx_g - 0.55 * s_pt, y0 + 1.55 * s_pt, cx_g + 0.85 * s_pt, y0 + 3.05 * s_pt),
+                color=(0, 0, 0),
+                width=1.25,
+            )
 
             if (p_start + k == 0) and time_sig is not None:
                 ts_x = sx0_pt + 2.8 * s_pt
@@ -81,6 +182,24 @@ def _render_vector_score_pdf(
                     fontname="tiit",
                     fontsize=7.5,
                     color=(0, 0, 0),
+                )
+
+            sys_idx_abs = p_start + k
+            if system_tempos and sys_idx_abs in system_tempos:
+                page.insert_text(
+                    (sx0_pt + 2.0, y0 - 2.35 * s_pt),
+                    str(system_tempos[sys_idx_abs]),
+                    fontname="tibo",
+                    fontsize=10.0,
+                    color=(0, 0, 0),
+                )
+            if system_metronomes and sys_idx_abs in system_metronomes:
+                _draw_metronome_mark(
+                    page,
+                    sx0_pt + 2.0,
+                    y0 - 2.05 * s_pt,
+                    s_pt,
+                    int(system_metronomes[sys_idx_abs]),
                 )
 
             bar_w = (sx1_pt - hdr_end) / float(len(bars))
@@ -129,24 +248,32 @@ def _render_vector_score_pdf(
                         fill=(0, 0, 0),
                         color=(0, 0, 0),
                     )
-                elif kind == "cue_notes":
+                elif kind in ("cue_notes", "cue_notes_only"):
                     # Distinctly small cue noteheads (~52% normal size) + cue label (no tall stems)
-                    xs = [bx0 + bar_w * frac for frac in (0.20, 0.42, 0.64, 0.84)]
+                    cue_clef = spec.get("cue_clef")
+                    clef_off = 0.0
+                    if cue_clef in ("bass", "alto"):
+                        clef_off = _draw_cue_clef(page, bx0 + 0.35 * s_pt, y0, s_pt, str(cue_clef))
+                    note_bx0 = bx0 + clef_off
+                    note_bar_w = max(8.0, bx1 - note_bx0)
+                    xs = [note_bx0 + note_bar_w * frac for frac in (0.20, 0.42, 0.64, 0.84)]
                     for idx_x, nx in enumerate(xs):
                         ny = y0 + (2.5 + 0.5 * (idx_x % 2)) * s_pt
                         page.draw_oval(
-                            pymupdf.Rect(nx - 1.85, ny - 1.75, nx + 1.85, ny + 1.75),
+                            pymupdf.Rect(nx - 1.55, ny - 1.45, nx + 1.55, ny + 1.45),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                            width=0,
+                        )
+                        page.draw_line((nx + 1.40, ny), (nx + 1.40, ny - 1.35 * s_pt), color=(0, 0, 0), width=0.55)
+                    if kind == "cue_notes":
+                        # Standard hanging cue whole-rest block below line 2
+                        rx = note_bx0 + 0.5 * note_bar_w
+                        page.draw_rect(
+                            pymupdf.Rect(rx - 0.48 * s_pt, y0 + 1.0 * s_pt, rx + 0.48 * s_pt, y0 + 1.45 * s_pt),
                             fill=(0, 0, 0),
                             color=(0, 0, 0),
                         )
-                        page.draw_line((nx + 1.65, ny), (nx + 1.65, ny - 1.45 * s_pt), color=(0, 0, 0), width=0.55)
-                    # Standard hanging cue whole-rest block below line 2 + optional cue label above staff
-                    rx = bx0 + 0.5 * bar_w
-                    page.draw_rect(
-                        pymupdf.Rect(rx - 0.48 * s_pt, y0 + 1.0 * s_pt, rx + 0.48 * s_pt, y0 + 1.45 * s_pt),
-                        fill=(0, 0, 0),
-                        color=(0, 0, 0),
-                    )
                     if spec.get("cue_label"):
                         page.insert_text(
                             (bx0 + 2.0, y0 - 1.05 * s_pt),
@@ -707,3 +834,225 @@ def test_missing_time_signature_fails_loudly_no_pdf(tmp_path: Path) -> None:
     rc = cli_main([str(pdf_path), "--out-dir", str(out_dir)])
     assert rc == 7
     assert list(out_dir.glob("*.pdf")) == []
+
+
+def test_small_cue_notes_with_label_count_as_rest_per_page(tmp_path: Path) -> None:
+    """Small cue noteheads + label count as cue rest without a whole-rest block; normal notes do not."""
+    specs = [
+        [
+            {"kind": "busy"},
+            {"kind": "cue_notes_only", "cue_label": "Vc."},
+            {"kind": "cue_notes_only", "cue_label": "Vc."},
+            {"kind": "busy"},
+        ],
+        [{"kind": "busy"} for _ in range(4)],
+    ]
+    pdf_path = tmp_path / "cue_only.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    bars = systems[0].measures
+    assert bars[0].is_cue_rest is False
+    assert bars[1].is_cue_rest is True
+    assert bars[2].is_cue_rest is True
+    assert bars[3].is_cue_rest is False
+    assert bars[1].trailing_rest_beats == pytest.approx(4.0, abs=0.05)
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    assert cand_by_bar[1].combined_rest_beats == pytest.approx(8.0, abs=0.1)
+    assert cand_by_bar[2].combined_rest_beats == pytest.approx(8.0, abs=0.1)
+
+
+def test_cue_clef_does_not_change_part_clef(tmp_path: Path) -> None:
+    """Bass/alto clefs embedded inside cue passages belong to the cue and must not alter part clef."""
+    specs = [
+        [
+            {"kind": "busy"},
+            {"kind": "cue_notes_only", "cue_label": "Vc.", "cue_clef": "bass"},
+            {"kind": "cue_notes_only", "cue_label": "Vla.", "cue_clef": "alto"},
+            {"kind": "busy"},
+        ],
+        [{"kind": "busy"} for _ in range(4)],
+    ]
+    pdf_path = tmp_path / "cue_clefs.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, _ = _analyze_score(pdf_path)
+    assert systems[0].opening_clef == "treble"
+    for m in systems[0].measures:
+        assert m.clef_after == "treble"
+    assert systems[1].opening_clef == "treble"
+    assert all(m.clef_after == "treble" for m in systems[1].measures)
+
+
+def test_planner_compares_full_page_window_picks_longer_silence(tmp_path: Path) -> None:
+    """Planner evaluates the entire page window and picks a much longer silence over an earlier short one."""
+    # Page 1 fits up to 9 systems at 100%.
+    # Line 7 (bar 28) has a weak/poor 2.0b rest; line 9 (bar 36) + line 10 start have a full 8.0b rest.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs[6][3] = {"kind": "trailing_rest"}  # bar 28: 2.0b rest
+    specs[8][3] = {"kind": "whole_rest"}     # bar 36: 4.0b + bar 37 4.0b = 8.0b silence!
+    specs[9][0] = {"kind": "whole_rest"}
+
+    pdf_path = tmp_path / "full_window.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_full_win", dpi="auto")
+    assert len(rep["turns"]) == 1
+    assert rep["turns"][0]["cut_after_bar"] == 36
+    assert rep["pages"][0]["scale"] == 1.0
+
+
+def test_hard_four_line_minimum_enforced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pages under 4 lines are rejected in auto planning and fail loudly with no PDF written."""
+    # (a) Auto mode must refuse a 3-line page even with a huge rest on line 3, choosing line 6 instead
+    specs_skip3 = [[{"kind": "busy"} for _ in range(4)] for _ in range(11)]
+    specs_skip3[2] = [{"kind": "whole_rest"} for _ in range(4)]  # bars 9..12 (line 3)
+    specs_skip3[5][3] = {"kind": "whole_rest"}                    # bar 24 (line 6)
+    pdf_skip3 = tmp_path / "no_three_line.pdf"
+    _render_vector_score_pdf(pdf_skip3, specs_skip3, systems_per_page=8, time_sig="4/4")
+    rep_ok = run_pipeline(pdf_skip3, out_dir=tmp_path / "out_no3", dpi="auto")
+    assert all(p["line_count"] >= 4 for p in rep_ok["pages"])
+    assert rep_ok["turns"][0]["cut_after_bar"] != 12
+
+    # (b) 7 systems with `no shrink` or a forced 3-line page layout raises MinimumLinesPerPageError (CLI exit 8)
+    import pageturner.cli as cli_mod
+
+    def _bad_plan_pages(pages_in, systems_in, movements_in, cfg=None, fixes=None):
+        cands = build_turn_candidates(systems_in, movements_in, cfg or Config())
+        end_c = next(c for c in cands if c.global_system_index == 2 and not c.mid_line)
+        slices_p1 = [
+            LineSlice(
+                orig_page=s.orig_page,
+                orig_system=s.orig_system,
+                global_system_index=s.global_index,
+                movement_index=s.movement_index,
+                x_start=s.staff_x0,
+                x_end=s.staff_x1,
+                staff_x0=s.staff_x0,
+                staff_x1=s.staff_x1,
+                crop_y0=s.crop_y0,
+                crop_y1=s.crop_y1,
+                line_ys=s.line_ys,
+                staff_space=s.staff_space,
+                bar_start=s.first_bar,
+                bar_end=s.last_bar,
+            )
+            for s in systems_in[:3]
+        ]
+        slices_p2 = [
+            LineSlice(
+                orig_page=s.orig_page,
+                orig_system=s.orig_system,
+                global_system_index=s.global_index,
+                movement_index=s.movement_index,
+                x_start=s.staff_x0,
+                x_end=s.staff_x1,
+                staff_x0=s.staff_x0,
+                staff_x1=s.staff_x1,
+                crop_y0=s.crop_y0,
+                crop_y1=s.crop_y1,
+                line_ys=s.line_ys,
+                staff_space=s.staff_space,
+                bar_start=s.first_bar,
+                bar_end=s.last_bar,
+            )
+            for s in systems_in[3:]
+        ]
+        return [
+            PagePlan(output_page=1, include_title=True, scale=1.0, system_gap_px=20.0, lines=slices_p1, turn_after=end_c),
+            PagePlan(output_page=2, include_title=False, scale=1.0, system_gap_px=20.0, lines=slices_p2, turn_after=cands[-1]),
+        ]
+
+    out_err = tmp_path / "out_err_3lines"
+    monkeypatch.setattr(cli_mod, "plan_pages", _bad_plan_pages)
+    with pytest.raises(MinimumLinesPerPageError):
+        run_pipeline(pdf_skip3, out_dir=out_err, dpi="auto")
+    assert list(out_err.glob("*.pdf")) == []
+
+    out_cli = tmp_path / "out_cli_3lines"
+    rc = cli_main([str(pdf_skip3), "--out-dir", str(out_cli)])
+    assert rc == 8
+    assert list(out_cli.glob("*.pdf")) == []
+
+
+def test_tempo_words_modifiers_and_seconds_grading(tmp_path: Path) -> None:
+    """Tempo table, modifiers, beat conversion, printed metronome marks, and seconds grading work."""
+    # Unit checks for words + modifiers + meter beat conversion
+    assert resolve_tempo_from_words("Adagio", []) == (60.0, "Adagio")
+    assert resolve_tempo_from_words("Andante", ["con moto"])[0] > 84.0
+    assert resolve_tempo_from_words("Allegro", ["ma non troppo"])[0] < 132.0
+    assert resolve_tempo_from_words("Adagio", ["un poco"])[0] > 60.0
+    assert resolve_tempo_from_words("Presto", ["molto"])[0] > 176.0
+    assert resolve_tempo_from_words("Presto", ["meno"])[0] < 176.0
+    assert resolve_tempo_from_words("Tempo", ["I"], current_quarter_bpm=140.0, mvt_opening_quarter_bpm=64.0) == (
+        64.0,
+        "Tempo I",
+    )
+    assert quarter_bpm_to_beat_bpm(120.0, "4/4") == pytest.approx(120.0)
+    assert quarter_bpm_to_beat_bpm(120.0, "3/4") == pytest.approx(120.0)
+    assert quarter_bpm_to_beat_bpm(120.0, "2/4") == pytest.approx(120.0)
+    assert quarter_bpm_to_beat_bpm(120.0, "6/8") == pytest.approx(80.0)
+    assert quarter_bpm_to_beat_bpm(120.0, "9/8") == pytest.approx(80.0)
+    assert quarter_bpm_to_beat_bpm(120.0, "C|") == pytest.approx(60.0)
+
+    # Printed word: same 2-bar whole rest (8 beats in 4/4) is "excellent" in Adagio (8.0s) vs "poor" in Presto (~2.7s)
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(12)]
+    specs[6][3] = {"kind": "whole_rest"}  # bar 28
+    specs[7][0] = {"kind": "whole_rest"}  # bar 29
+
+    pdf_slow = tmp_path / "adagio.pdf"
+    _render_vector_score_pdf(pdf_slow, specs, systems_per_page=8, time_sig="4/4", system_tempos={0: "Adagio"})
+    rep_slow = run_pipeline(pdf_slow, out_dir=tmp_path / "out_adagio", dpi="auto")
+
+    pdf_fast = tmp_path / "presto.pdf"
+    _render_vector_score_pdf(pdf_fast, specs, systems_per_page=8, time_sig="4/4", system_tempos={0: "Presto"})
+    rep_fast = run_pipeline(pdf_fast, out_dir=tmp_path / "out_presto", dpi="auto")
+
+    assert rep_slow["tempo_sections"][0]["tempo_bpm"] == pytest.approx(60.0, abs=1.0)
+    assert rep_slow["turns"][0]["turn_grade"] == "excellent"
+    assert rep_slow["turns"][0]["silence_seconds"] >= 8.0
+
+    assert rep_fast["tempo_sections"][0]["tempo_bpm"] == pytest.approx(176.0, abs=1.0)
+    assert rep_fast["turns"][0]["turn_grade"] == "poor"
+    assert rep_fast["turns"][0]["silence_seconds"] < 4.5
+
+    # Printed metronome mark (`q = 60`) takes precedence
+    pdf_mm = tmp_path / "metronome_60.pdf"
+    _render_vector_score_pdf(pdf_mm, specs, systems_per_page=8, time_sig="4/4", system_metronomes={0: 60})
+    rep_mm = run_pipeline(pdf_mm, out_dir=tmp_path / "out_mm60", dpi="auto")
+    assert rep_mm["tempo_sections"][0]["tempo_source"] == "metronome"
+    assert rep_mm["tempo_sections"][0]["tempo_bpm"] == pytest.approx(60.0, abs=1.0)
+
+
+def test_fullness_keeps_page_full_when_good_turn_exists_else_allows_half_empty(
+    tmp_path: Path,
+) -> None:
+    """Half-empty pages are blocked if a fuller 'good' turn exists, and allowed if no fuller 'good' turn exists."""
+    # Capacity at 100% is 9 lines; half-empty zone (<= 0.62 * 9 = 5) is line 5; fuller lines are 6..9.
+    # Case A: line 5 has an 'excellent' 16-beat rest (4 bars ending bar 20) while fuller line 9 has a 'good' 8-beat rest (2 bars).
+    # Must keep page full and turn at line 9 (bar 36), NOT half-empty line 5 (bar 20).
+    specs_a = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs_a[4] = [{"kind": "whole_rest"} for _ in range(4)]  # bars 17..20 on line 5 (9.6s silence at bar 20)
+    specs_a[8][3] = {"kind": "whole_rest"}                    # bar 36 (line 9) + bar 37 (line 10 start) = 4.8s ('good')
+    specs_a[9][0] = {"kind": "whole_rest"}
+    pdf_a = tmp_path / "full_over_half.pdf"
+    _render_vector_score_pdf(pdf_a, specs_a, systems_per_page=8, time_sig="4/4")
+    rep_a = run_pipeline(pdf_a, out_dir=tmp_path / "out_full_over_half", dpi="auto")
+    assert rep_a["turns"][0]["cut_after_bar"] == 36
+    assert rep_a["pages"][0]["line_count"] == 9
+
+    # Case B: fuller lines 6..9 have continuous busy notes ('bad', grade 0), while half-empty line 5 has a
+    # 'good' 8-beat rest (gains >= 1 whole grade). Allows 5-line page at 100% instead of shrinking or bad turn.
+    specs_b = [[{"kind": "busy"} for _ in range(4)] for _ in range(12)]
+    specs_b[4][2] = {"kind": "whole_rest"}  # bar 19 (line 5)
+    specs_b[4][3] = {"kind": "whole_rest"}  # bar 20 (line 5 end -> 8.0b / 4.8s 'good')
+    pdf_b = tmp_path / "half_empty_when_needed.pdf"
+    _render_vector_score_pdf(pdf_b, specs_b, systems_per_page=8, time_sig="4/4")
+    rep_b = run_pipeline(pdf_b, out_dir=tmp_path / "out_half_allowed", dpi="auto")
+    assert rep_b["turns"][0]["cut_after_bar"] == 20
+    assert rep_b["pages"][0]["line_count"] == 5
+    assert rep_b["pages"][0]["scale"] == 1.0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,11 +20,12 @@ _RE_NO_TURN_AFTER = re.compile(r"^no turn after ([A-Za-z0-9]+:[0-9]+|[0-9]+)$")
 _RE_KEEP_PAGES = re.compile(r"^keep pages ([0-9]+)-([0-9]+)$")
 _RE_OK_SHRINK_PAGE = re.compile(r"^ok to shrink page ([0-9]+)$")
 _RE_NO_SHRINK = re.compile(r"^no shrink$")
+_RE_TEMPO = re.compile(r"^tempo ([A-Za-z0-9]+:[0-9]+|[0-9]+) ([0-9]+(?:\.[0-9]+)?)$")
 
 _SYNTAX_HELP = (
     "Supported directives (one per line, # for comments): "
     "'turn after <bar>', 'no turn after <bar>', 'keep pages <a>-<b>', "
-    "'ok to shrink page <n>', 'no shrink'."
+    "'ok to shrink page <n>', 'no shrink', 'tempo <bar> <bpm>'."
 )
 
 
@@ -34,10 +36,11 @@ class RawFixEntry:
     line_no: int
     raw_line: str
     normalized: str
-    kind: str  # "turn_after", "no_turn_after", "keep_pages", "ok_shrink_page", "no_shrink"
+    kind: str  # "turn_after", "no_turn_after", "keep_pages", "ok_shrink_page", "no_shrink", "tempo"
     bar_ref: str = ""
     page_start: int = 0
     page_end: int = 0
+    bpm: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,7 @@ class ResolvedFixes:
     ok_to_shrink_pages: set[int] = field(default_factory=set)
     no_shrink: bool = False
     forced_reasons: dict[tuple[int, int], str] = field(default_factory=dict)
+    tempo_overrides: list[tuple[int, int, float]] = field(default_factory=list)
 
 
 def resolve_fixes_path(
@@ -174,6 +178,26 @@ def parse_fixes_file(path: Path) -> ParsedFixes:
             )
             continue
 
+        m_tempo = _RE_TEMPO.match(content)
+        if m_tempo:
+            bpm_val = float(m_tempo.group(2))
+            if not (20.0 <= bpm_val <= 300.0):
+                raise FixesError(
+                    f"Invalid BPM on line {line_no} of {path.name}: {raw_line.strip()!r}. "
+                    "Expected BPM between 20 and 300."
+                )
+            entries.append(
+                RawFixEntry(
+                    line_no=line_no,
+                    raw_line=raw_line.strip(),
+                    normalized=content,
+                    kind="tempo",
+                    bar_ref=m_tempo.group(1),
+                    bpm=bpm_val,
+                )
+            )
+            continue
+
         raise FixesError(
             f"Invalid syntax on line {line_no} of {path.name}: {raw_line.strip()!r}. {_SYNTAX_HELP}"
         )
@@ -245,6 +269,7 @@ def resolve_fixes(
     explicit_forced: set[tuple[int, int]] = set()
     locked_boundaries: set[tuple[int, int]] = set()
     locked_by_prev_page: dict[int, tuple[tuple[int, int] | None, tuple[int, int] | None, int]] = {}
+    tempo_override_map: dict[tuple[int, int], float] = {}
 
     for entry in parsed.entries:
         resolved.applied_lines.append(entry.normalized)
@@ -334,6 +359,21 @@ def resolve_fixes(
         elif entry.kind == "no_shrink":
             resolved.no_shrink = True
 
+        elif entry.kind == "tempo":
+            mvt_idx, bar_num, mvt_lbl = _resolve_bar_ref(
+                entry.bar_ref, movements, entry.line_no, entry.raw_line, file_name
+            )
+            key = (mvt_idx, bar_num)
+            if key in tempo_override_map and abs(tempo_override_map[key] - entry.bpm) > 1e-4:
+                raise FixesError(
+                    f"Conflicting fixes in {file_name}: multiple 'tempo' values specified for "
+                    f"{mvt_lbl}:{bar_num}."
+                )
+            tempo_override_map[key] = float(entry.bpm)
+
+    resolved.tempo_overrides = [
+        (k[0], k[1], tempo_override_map[k]) for k in sorted(tempo_override_map)
+    ]
     resolved.locked_pages = [locked_by_prev_page[k] for k in sorted(locked_by_prev_page)]
 
     # Check logical contradictions across directives
@@ -364,3 +404,46 @@ def resolve_fixes(
         )
 
     return resolved
+
+
+def apply_tempo_overrides(
+    systems: list[System],
+    tempo_overrides: list[tuple[int, int, float]],
+) -> list[System]:
+    """Return a planning copy of `systems` with `tempo <bar> <bpm>` overrides applied forward."""
+    if not tempo_overrides:
+        return systems
+
+    copied = copy.deepcopy(systems)
+    overrides_by_mvt: dict[int, list[tuple[int, float]]] = {}
+    for mvt_idx, bar_num, bpm in tempo_overrides:
+        overrides_by_mvt.setdefault(mvt_idx, []).append((bar_num, float(bpm)))
+    for ovs in overrides_by_mvt.values():
+        ovs.sort(key=lambda t: t[0])
+
+    for mvt_idx, ovs in overrides_by_mvt.items():
+        flat_m: list[Measure] = [
+            m
+            for sys in copied
+            if sys.movement_index == mvt_idx
+            for m in sys.measures
+            if not (m.bar_span == 0 and m.bar_start == 0)
+        ]
+        orig_change = [bool(m.has_tempo_change_start) for m in flat_m]
+        for ov_idx, (start_bar, new_bpm) in enumerate(ovs):
+            next_ov_bar = ovs[ov_idx + 1][0] if ov_idx + 1 < len(ovs) else None
+            active = False
+            for m_idx, m in enumerate(flat_m):
+                if next_ov_bar is not None and m.bar_start >= next_ov_bar:
+                    break
+                in_target = m.bar_start <= start_bar <= m.bar_end
+                if not active and (in_target or m.bar_start > start_bar):
+                    active = True
+                elif active and orig_change[m_idx]:
+                    break
+                if active:
+                    m.tempo_bpm = float(new_bpm)
+                    m.tempo_label = f"fix tempo={new_bpm:g}"
+                    m.tempo_source = "fix"
+                    m.tempo_is_fast = new_bpm >= 128.0
+    return copied

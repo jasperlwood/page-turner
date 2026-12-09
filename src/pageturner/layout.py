@@ -299,6 +299,66 @@ def _draw_continuous_staff_bridge(
     return tuple(0.5 * (hdr_ys_rel[k] + music_ys_rel[k]) for k in range(5))
 
 
+def _allowed_staff_mask(
+    ya: int,
+    yb: int,
+    abs_x: int,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> tuple[np.ndarray, list[float]]:
+    """Return boolean mask of pixels inside the 5 staff-line bands at column `abs_x`."""
+    dy = cur_slope * (abs_x - x_mid_s)
+    local_lys = [ly + dy - ya for ly in ln.line_ys]
+    allowed = np.zeros(max(0, yb - ya), dtype=bool)
+    for ly_rel in local_lys:
+        r0 = max(0, int(np.floor(ly_rel)) - line_band)
+        r1 = min(yb - ya, int(np.ceil(ly_rel)) + line_band + 1)
+        allowed[r0:r1] = True
+    return allowed, local_lys
+
+
+def _extend_half_left_right_edge(
+    src_page: PageImage,
+    own_map: np.ndarray,
+    local_k: int,
+    ya: int,
+    yb: int,
+    right_edge: float,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> int:
+    """Compute clean right crop bound `xb` for a mid-line cut without slicing overhangs."""
+    s = ln.staff_space
+    base_xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
+    xb = base_xb
+    # Step 1: Step past up to 4 cols of vertical barline stroke inside [y0..y4]
+    for _ in range(4):
+        if xb >= src_page.width:
+            break
+        allowed, local_lys = _allowed_staff_mask(ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band)
+        r_c0 = max(0, int(np.floor(local_lys[0])))
+        r_c1 = min(yb - ya, int(np.ceil(local_lys[4])) + 1)
+        col_dark = src_page.gray[ya:yb, xb - 1] < 200
+        if r_c1 > r_c0 and (col_dark[r_c0:r_c1] & (~allowed[r_c0:r_c1])).any():
+            xb += 1
+        else:
+            break
+    # Step 2: Extend up to 1.6s past barline while owned non-staff ink touches the right edge
+    max_r_ext = min(src_page.width, base_xb + max(4, int(round(1.6 * s))))
+    while xb < max_r_ext:
+        allowed, _ = _allowed_staff_mask(ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band)
+        col_dark = (src_page.gray[ya:yb, xb - 1] < 200) & (~allowed) & (own_map[ya:yb, xb - 1] == local_k)
+        if col_dark.any():
+            xb += 1
+        else:
+            break
+    return xb
+
+
 def _compose_line_crop(
     ln: LineSlice,
     systems: list[System],
@@ -314,6 +374,9 @@ def _compose_line_crop(
     own = ownership_by_page[ln.orig_page]
     local_k = local_idx_map[(ln.orig_page, ln.global_system_index)]
     s = ln.staff_space
+    cur_slope = src_sys.staff_slope
+    x_mid_s = 0.5 * (ln.staff_x0 + ln.staff_x1)
+    line_band = max(2, int(round(0.28 * s)))
 
     ya = max(0, int(round(ln.crop_y0)))
     yb = min(src_page.height, int(round(ln.crop_y1)))
@@ -340,16 +403,9 @@ def _compose_line_crop(
             xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
         if ln.is_half_left:
             right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-            xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
-            for _ in range(3):
-                if xb >= src_page.width:
-                    break
-                r_c0 = max(0, int(round(ln.line_ys[0])))
-                r_c1 = min(src_page.height, int(round(ln.line_ys[4])) + 1)
-                if r_c1 > r_c0 and (src_page.gray[r_c0:r_c1, xb - 1] < 200).any():
-                    xb += 1
-                else:
-                    break
+            xb = _extend_half_left_right_edge(
+                src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
+            )
         else:
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
@@ -395,16 +451,9 @@ def _compose_line_crop(
     music_xa = max(0, int(np.ceil(cut_xr)) + 1)
     if ln.is_half_left:
         right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-        music_xb = min(src_page.width, int(np.ceil(right_edge)) + 1)
-        for _ in range(3):
-            if music_xb >= src_page.width:
-                break
-            r_c0 = max(0, int(round(ln.line_ys[0])))
-            r_c1 = min(src_page.height, int(round(ln.line_ys[4])) + 1)
-            if r_c1 > r_c0 and (src_page.gray[r_c0:r_c1, music_xb - 1] < 200).any():
-                music_xb += 1
-            else:
-                break
+        music_xb = _extend_half_left_right_edge(
+            src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
+        )
     else:
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
@@ -416,29 +465,39 @@ def _compose_line_crop(
         ).any():
             music_xb += 1
 
-    # Strip up to 4 columns of residual vertical cut-barline ink inside inter-line spaces
-    cur_sys = next((s_obj for s_obj in systems if s_obj.global_index == ln.global_system_index), None)
-    cur_slope = cur_sys.staff_slope if cur_sys is not None else 0.0
-    x_mid_s = 0.5 * (ln.staff_x0 + ln.staff_x1)
-    line_band = max(2, int(round(0.28 * s)))
+    # Strip up to 4 cols of residual vertical cut-barline ink inside inter-line spaces,
+    # then step cleanly past any overhanging above/below-staff glyph at the left cut edge.
     for _ in range(4):
         if music_xa + 4 >= music_xb:
             break
-        dy = cur_slope * (music_xa - x_mid_s)
-        local_lys = [ly + dy - ya for ly in ln.line_ys]
+        allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
         dark_rel = src_page.gray[ya:yb, music_xa] < 200
-        allowed = np.zeros(yb - ya, dtype=bool)
-        for ly_rel in local_lys:
-            r0 = max(0, int(np.floor(ly_rel)) - line_band)
-            r1 = min(yb - ya, int(np.ceil(ly_rel)) + line_band + 1)
-            allowed[r0:r1] = True
-        sp_dark = int((dark_rel & (~allowed)).sum())
-        if sp_dark == 0:
-            break
         out_r0 = max(0, int(np.floor(local_lys[0])) - 2)
         out_r1 = min(yb - ya, int(np.ceil(local_lys[4])) + 3)
+        sp_dark_in_staff = int((dark_rel[out_r0:out_r1] & (~allowed[out_r0:out_r1])).sum())
+        if sp_dark_in_staff == 0 and not (dark_rel & (~allowed)).any():
+            break
+        unmasked_in_staff = int((~allowed[out_r0:out_r1]).sum())
+        tall_barline_edge = (
+            unmasked_in_staff > 0
+            and sp_dark_in_staff >= max(3, int(round(0.55 * unmasked_in_staff)))
+        )
         outside_dark = dark_rel[:out_r0].any() or dark_rel[out_r1:].any()
-        if not outside_dark:
+        if tall_barline_edge or (sp_dark_in_staff > 0 and not outside_dark):
+            music_xa += 1
+        else:
+            break
+
+    max_l_trim = min(music_xb - 4, music_xa + max(4, int(round(1.6 * s))))
+    while music_xa < max_l_trim:
+        allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
+        dark_rel = (src_page.gray[ya:yb, music_xa] < 200) & (~allowed) & (own.owner_map[ya:yb, music_xa] == local_k)
+        if not dark_rel.any():
+            break
+        band_r0 = max(0, int(np.floor(local_lys[0] - 0.5 * s)))
+        band_r1 = min(yb - ya, int(np.ceil(local_lys[4] + 0.5 * s)))
+        inside_band_dark = dark_rel[band_r0:band_r1].any() if band_r1 > band_r0 else False
+        if not inside_band_dark:
             music_xa += 1
         else:
             break

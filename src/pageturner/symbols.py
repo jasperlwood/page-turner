@@ -8,10 +8,16 @@ import cv2
 import numpy as np
 import pymupdf
 
-from pageturner.barlines import match_digit_component_with_margin, read_number_from_crop
+from pageturner.barlines import find_movement_start_indices, match_digit_component_with_margin, read_number_from_crop
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
 from pageturner.staffs import binarize_gray
+from pageturner.tempo import (
+    beat_unit_for_time_sig,
+    detect_tempo_in_region,
+    metronome_bpm_to_beat_bpm,
+    quarter_bpm_to_beat_bpm,
+)
 
 
 class TimeSignatureError(RuntimeError):
@@ -22,10 +28,15 @@ CUE_LABELS: tuple[str, ...] = (
     "Vla",
     "Vc.",
     "Vc",
+    "Vcl.",
+    "Vcl",
+    "Br.",
     "Pno.",
     "Pno",
     "Klav.",
     "Klav",
+    "Klavier",
+    "Cemb.",
     "Ob.",
     "Ob",
     "Fl.",
@@ -210,20 +221,25 @@ def _read_stacked_ts_number(
     clean_half: np.ndarray,
     s: float,
     x_group: list[tuple[int, int, int, int]],
+    *,
+    strict: bool = False,
 ) -> tuple[int, float, int, int] | None:
     """Match a 1- or 2-digit stacked time-signature numeral."""
     if not x_group or len(x_group) > 2:
         return None
     x_group.sort(key=lambda b: b[0])
     allow_zero = len(x_group) == 2
+    min_ch = (1.25 * s) if strict else (0.95 * s)
+    max_ch = (2.15 * s) if strict else (2.45 * s)
+    min_sc = 0.56 if strict else 0.42
     digits: list[str] = []
     scores: list[float] = []
     for i_d, (cx, cy, cw, ch) in enumerate(x_group):
-        if ch < 0.95 * s or ch > 2.45 * s or cw < 0.32 * s or cw > 2.2 * s:
+        if ch < min_ch or ch > max_ch or cw < 0.32 * s or cw > 2.2 * s:
             return None
         sub = clean_half[cy : cy + ch, cx : cx + cw]
         d, sc = _match_ts_digit(sub, allow_zero=(allow_zero and i_d > 0))
-        if d == "?" or sc < 0.42:
+        if d == "?" or sc < min_sc:
             return None
         digits.append(d)
         scores.append(sc)
@@ -289,8 +305,9 @@ def read_time_signature_in_window(
         return grps
 
     best_frac: tuple[str, float, float, float, float] | None = None
+    center_tol = (0.55 * s) if strict_mid_measure else (0.95 * s)
     for tg in _group_h(top_comps):
-        num_res = _read_stacked_ts_number(clean, s, tg)
+        num_res = _read_stacked_ts_number(clean, s, tg, strict=strict_mid_measure)
         if num_res is None:
             continue
         num_val, n_sc, tx0, tx1 = num_res
@@ -298,14 +315,14 @@ def read_time_signature_in_window(
             continue
         tcx = 0.5 * (tx0 + tx1)
         for bg in _group_h(bot_comps):
-            den_res = _read_stacked_ts_number(clean, s, bg)
+            den_res = _read_stacked_ts_number(clean, s, bg, strict=strict_mid_measure)
             if den_res is None:
                 continue
             den_val, d_sc, bx0, bx1 = den_res
             if den_val not in (1, 2, 4, 8, 16):
                 continue
             bcx = 0.5 * (bx0 + bx1)
-            if abs(tcx - bcx) > 0.95 * s:
+            if abs(tcx - bcx) > center_tol:
                 continue
             if strict_mid_measure and min(tx0, bx0) > 1.8 * s:
                 continue
@@ -408,22 +425,26 @@ def _extract_solid_noteheads(clean_bw: np.ndarray, s: float) -> list[tuple[int, 
     return heads
 
 
-def _estimate_median_notehead_size(
+def _estimate_page_notehead_sizes(
     bw_cache: dict[int, np.ndarray],
     systems: list[System],
-) -> tuple[float, float]:
-    """Estimate normal printed notehead (height_px, width_px) robustly across the score."""
+) -> tuple[dict[int, tuple[float, float]], tuple[float, float]]:
+    """Estimate normal printed notehead (height_px, width_px) separately per page."""
     if not systems:
-        return (10.0, 11.5)
-    step = max(1, len(systems) // 20)
-    sampled = systems[::step][:20]
-    heights: list[int] = []
-    widths: list[int] = []
-    for sys in sampled:
+        return ({}, (10.0, 11.5))
+
+    by_page_h: dict[int, list[int]] = {}
+    by_page_w: dict[int, list[int]] = {}
+    by_page_s: dict[int, list[float]] = {}
+    all_heights: list[int] = []
+    all_widths: list[int] = []
+
+    for sys in systems:
         bw = bw_cache.get(sys.orig_page)
         if bw is None:
             continue
         s = sys.staff_space
+        by_page_s.setdefault(sys.orig_page, []).append(s)
         ya = max(0, int(round(sys.line_ys[0] - 1.5 * s)))
         yb = min(bw.shape[0], int(round(sys.line_ys[4] + 1.5 * s)))
         xa = max(0, int(round(sys.content_x0 if sys.content_x0 > 0 else sys.staff_x0 + 3.0 * s)))
@@ -434,13 +455,34 @@ def _estimate_median_notehead_size(
         rel_ys = tuple(ly - ya for ly in sys.line_ys)
         clean = erase_staff_lines(sub, rel_ys, s)
         for cw, ch in _extract_solid_noteheads(clean, s):
-            if ch >= 0.55 * s:
-                widths.append(cw)
-                heights.append(ch)
-    ref_s = float(np.median([sys.staff_space for sys in sampled]))
-    if len(heights) < 6:
-        return (0.90 * ref_s, 1.05 * ref_s)
-    return (float(np.percentile(heights, 60)), float(np.percentile(widths, 60)))
+            if ch >= 0.58 * s and cw >= 0.65 * s:
+                by_page_w.setdefault(sys.orig_page, []).append(cw)
+                by_page_h.setdefault(sys.orig_page, []).append(ch)
+                all_widths.append(cw)
+                all_heights.append(ch)
+
+    ref_s = float(np.median([sys.staff_space for sys in systems]))
+    if len(all_heights) >= 6:
+        global_size = (
+            float(np.percentile(all_heights, 60)),
+            float(np.percentile(all_widths, 60)),
+        )
+    else:
+        global_size = (0.90 * ref_s, 1.05 * ref_s)
+
+    per_page: dict[int, tuple[float, float]] = {}
+    for p_num, s_list in by_page_s.items():
+        hs = by_page_h.get(p_num, [])
+        ws = by_page_w.get(p_num, [])
+        if len(hs) >= 6:
+            per_page[p_num] = (float(np.percentile(hs, 60)), float(np.percentile(ws, 60)))
+        else:
+            p_s = float(np.median(s_list))
+            per_page[p_num] = (
+                global_size[0] if len(all_heights) >= 6 else 0.90 * p_s,
+                global_size[1] if len(all_widths) >= 6 else 1.05 * p_s,
+            )
+    return (per_page, global_size)
 
 
 def _detect_mid_line_key_change(bw: np.ndarray, system: System, cut_x: float) -> bool:
@@ -707,8 +749,8 @@ def _detect_mid_system_clef_change(
     system: System,
     m_x0: float,
     m_x1: float,
-) -> str | None:
-    """Detect genuine full-size mid-measure clef changes (ignoring cue clefs and chords)."""
+) -> tuple[str, float] | None:
+    """Detect genuine full-size mid-measure clef changes; returns `(clef, abs_x)` or None."""
     h, w = bw.shape
     s = system.staff_space
     y0, y1, y2, y3, y4 = system.line_ys
@@ -783,7 +825,9 @@ def _detect_mid_system_clef_change(
                 if d1 >= 2 and d2 >= 2 and d34 <= 2 and cx > best_x:
                     best_x = float(cx)
                     detected_clef = "bass"
-    return detected_clef
+    if detected_clef is None:
+        return None
+    return (detected_clef, float(xa + best_x))
 
 
 def _analyze_measure_contents(
@@ -1005,11 +1049,13 @@ def _analyze_measure_contents(
             has_multibar_rest = True
             multibar_count = tall_cnt
 
-    # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2)
+    # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2),
+    # plus cue rests placed under/above the staff ([y0-1.5s..y0] or [y4..y4+1.5s]).
     has_whole_rest = False
     has_half_rest = False
+    has_cue_edge_rest = False
     max_rest_h = cfg.whole_half_rest_max_height_s * s + 1.0
-    num_l, _, stats, _ = cv2.connectedComponentsWithStats(staff_clean, connectivity=8)
+    num_l, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
     for lbl in range(1, num_l):
         rx, ry, rw, rh, area = [int(v) for v in stats[lbl]]
         if (
@@ -1017,16 +1063,18 @@ def _analyze_measure_contents(
             and cfg.whole_half_rest_min_height_s * s <= rh <= max_rest_h
             and area >= 0.55 * rw * rh
         ):
-            abs_cy = y0 + ry + 0.5 * rh
+            abs_cy = ya + ry + 0.5 * rh
             if abs(abs_cy - (y1 + 0.30 * s)) <= 0.35 * s:
                 has_whole_rest = True
             elif abs(abs_cy - (y2 - 0.30 * s)) <= 0.35 * s:
                 has_half_rest = True
+            elif (y0 - 1.55 * s <= abs_cy <= y0 + 0.10 * s) or (y4 - 0.10 * s <= abs_cy <= y4 + 1.55 * s):
+                has_cue_edge_rest = True
 
-    # 3. Strict cue-note detection:
-    # Only consider a played-looking measure to be a cue passage when noteheads are CLEARLY
-    # smaller than normal printed noteheads on the staff, zero normal-sized/hollow noteheads
-    # or tall normal stems appear, AND either a whole rest or a cue instrument label confirms it.
+    # 3. Strict per-page cue-note detection:
+    # A cue requires noteheads CLEARLY smaller than the page's normal noteheads,
+    # zero normal-sized/hollow noteheads or tall stems, AND a corroborating rest under/alongside
+    # or an instrument label (Vla., Vc., Pno., Ob., etc.).
     staff_ink_dens = float((staff_clean > 0).mean()) if staff_clean.size > 0 else 0.0
     med_nh_h, med_nh_w = med_nh_size if med_nh_size is not None else (0.90 * s, 1.05 * s)
 
@@ -1060,26 +1108,24 @@ def _analyze_measure_contents(
         if scw <= int(round(2.8 * s)) and sch > max_stem_h:
             max_stem_h = sch
 
+    has_normal_solid_nh = any(
+        ch >= 0.76 * med_nh_h or cw >= 0.82 * med_nh_w for (cw, ch) in nh_blobs
+    )
     small_cue_ovals = [
         (cw, ch)
         for (cw, ch) in nh_blobs
         if (
-            0.36 * s <= ch <= 0.68 * med_nh_h
-            and 0.42 * s <= cw <= 0.72 * med_nh_w
+            max(3, int(round(0.34 * s))) <= ch <= 0.68 * med_nh_h
+            and max(3, int(round(0.38 * s))) <= cw <= 0.72 * med_nh_w
             and 0.72 <= (cw / float(max(1, ch))) <= 1.65
         )
     ]
-    has_small_cue_notes = bool(
-        not has_held_note
-        and len(small_cue_ovals) >= 2
-        and len(nh_heights) > 0
-        and max(nh_heights) < 0.78 * med_nh_h
-        and max(nh_widths) < 0.85 * med_nh_w
-        and max_stem_h < int(round(2.65 * s))
-    )
 
+    # Check instrument cue label above or below staff if candidate small noteheads or whole-rest + ink
     has_cue_label = False
-    if has_small_cue_notes or (has_whole_rest and staff_ink_dens > 0.06 and not has_held_note):
+    if (not has_held_note and not has_normal_solid_nh and max_stem_h < int(round(2.65 * s))) and (
+        len(small_cue_ovals) >= 1 or (has_whole_rest and staff_ink_dens > 0.04)
+    ):
         below_y0 = max(0, int(round(y4 - 0.25 * s)))
         below_y1 = min(h, int(round(y4 + 3.0 * s)))
         below_crop = gray[below_y0:below_y1, xa:xb] if below_y1 > below_y0 else gray[0:0, 0:0]
@@ -1091,18 +1137,29 @@ def _analyze_measure_contents(
         )
         has_cue_label = (cue_lbl_above is not None) or (cue_lbl_below is not None)
 
+    has_small_cue_notes = bool(
+        not has_held_note
+        and not has_normal_solid_nh
+        and max_stem_h < int(round(2.65 * s))
+        and (len(small_cue_ovals) >= 2 or (len(small_cue_ovals) >= 1 and has_cue_label))
+        and len(nh_heights) > 0
+        and max(nh_heights) < 0.76 * med_nh_h
+        and max(nh_widths) < 0.82 * med_nh_w
+    )
+
+    has_cue_rest_marker = bool(has_whole_rest or has_half_rest or has_cue_edge_rest)
     is_cue_rest = bool(
         not has_multibar_rest
         and not has_held_note
+        and not has_normal_solid_nh
         and (
-            (has_whole_rest and has_small_cue_notes)
-            or (has_small_cue_notes and has_cue_label)
+            (has_small_cue_notes and (has_cue_rest_marker or has_cue_label))
             or (
                 has_whole_rest
                 and has_cue_label
                 and staff_ink_dens > 0.04
                 and max_stem_h < int(round(2.65 * s))
-                and (not nh_heights or max(nh_heights) < 0.78 * med_nh_h)
+                and (not nh_heights or max(nh_heights) < 0.76 * med_nh_h)
             )
         )
     )
@@ -1384,7 +1441,7 @@ def analyze_systems_symbols(
     systems: list[System],
     cfg: Config = Config(),
 ) -> dict[tuple[str, int], ClefKeyState]:
-    """Detect clefs, key signatures, rests, holds, and busy runs across systems.
+    """Detect clefs, key signatures, rests, holds, cues, tempos, and busy runs across systems.
 
     Returns a dictionary mapping (clef, key_accidentals) -> representative ClefKeyState
     with clean engraved header coordinates for mid-line continuations.
@@ -1393,20 +1450,14 @@ def analyze_systems_symbols(
     bw_cache = {p.page_number: binarize_gray(p.gray) for p in pages}
     header_library: dict[tuple[str, int], ClefKeyState] = {}
 
-    med_nh_size = _estimate_median_notehead_size(bw_cache, systems)
-    cur_clef = "treble"
-    cur_key = 0
-    cur_ts_label = "4/4"
-    cur_bpb = 4.0
-    inside_repeat = False
-    cur_tempo_is_fast = False
+    mvt_start_indices = find_movement_start_indices(pages, systems)
 
-    for sys in systems:
+    # Pass 0: Opening clef, key signature, and opening time signature per system
+    for sys_i, sys in enumerate(systems):
         page = page_map[sys.orig_page]
         bw = bw_cache[sys.orig_page]
         s = sys.staff_space
 
-        # Opening clef and key signature
         op_clef, op_key, content_x0, clef_bbox, keysig_bbox = _detect_opening_clef_and_key(
             bw, sys, cfg
         )
@@ -1426,18 +1477,15 @@ def analyze_systems_symbols(
             sys,
             max(sys.staff_x0, content_x0 - 0.30 * s),
             content_x0 + 3.2 * s,
+            strict_mid_measure=(sys_i not in mvt_start_indices),
         )
         if ts_res is not None:
             ts_label, ts_bpb, ts_x1 = ts_res
             sys.opening_time_sig = ts_label
             sys.opening_beats_per_bar = ts_bpb
-            cur_ts_label = ts_label
-            cur_bpb = ts_bpb
             content_x0 = max(content_x0, ts_x1 + 0.30 * s)
 
         sys.content_x0 = content_x0
-
-        # Register into header library (prefer full clean headers)
         sig_key = (op_clef, op_key)
         if sig_key not in header_library:
             header_library[sig_key] = ClefKeyState(
@@ -1451,20 +1499,101 @@ def analyze_systems_symbols(
                 staff_line_ys=sys.line_ys,
             )
 
-        cur_clef = op_clef
-        cur_key = op_key
-        if sys.starts_new_movement:
-            cur_tempo_is_fast = False
+    # Measure normal notehead sizes per page (after exact content_x0 is known)
+    page_nh_sizes, global_nh_size = _estimate_page_notehead_sizes(bw_cache, systems)
 
-        # Build Measure objects between consecutive non-start barlines
-        # First bar content starts after opening header (clef + key + optional time sig)
+    cur_ts_label = "4/4"
+    cur_bpb = 4.0
+    inside_repeat = False
+    cur_quarter_bpm = float(cfg.default_tempo_bpm)
+    mvt_opening_quarter_bpm = float(cfg.default_tempo_bpm)
+    cur_tempo_label = f"Moderato (default {int(round(cfg.default_tempo_bpm))})"
+    cur_tempo_source = "default"
+    cur_metronome_unit = "quarter"
+    cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
+    cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
+
+    sys_measure_small_cue: list[list[bool]] = []
+    sys_provisional_mvt: list[int] = []
+    cur_mvt_num = 0
+
+    # Pass 1: Analyze measures, cues, and tempo/meter changes
+    for sys_i, sys in enumerate(systems):
+        page = page_map[sys.orig_page]
+        bw = bw_cache[sys.orig_page]
+        s = sys.staff_space
+        med_nh_size = page_nh_sizes.get(sys.orig_page, global_nh_size)
+
+        is_mvt_start = sys_i in mvt_start_indices
+        if is_mvt_start:
+            cur_mvt_num += 1
+            sys.starts_new_movement = True
+            cur_quarter_bpm = float(cfg.default_tempo_bpm)
+            mvt_opening_quarter_bpm = cur_quarter_bpm
+            cur_tempo_label = f"Moderato (default {int(round(cfg.default_tempo_bpm))})"
+            cur_tempo_source = "default"
+            cur_metronome_unit = "quarter"
+        sys_provisional_mvt.append(cur_mvt_num)
+
+        if sys.opening_time_sig is not None and sys.opening_beats_per_bar is not None:
+            cur_ts_label = sys.opening_time_sig
+            cur_bpb = sys.opening_beats_per_bar
+
+        prev_same_page_sys = (
+            systems[sys_i - 1]
+            if sys_i > 0 and systems[sys_i - 1].orig_page == sys.orig_page
+            else None
+        )
+        prev_y_floor = (
+            prev_same_page_sys.line_ys[4] + 1.2 * prev_same_page_sys.staff_space
+            if prev_same_page_sys is not None
+            else 0.0
+        )
+
+        # Check movement/system-start tempo heading above system opening
+        open_tempo = detect_tempo_in_region(
+            page.gray,
+            sys,
+            max(0.0, sys.staff_x0 - 1.5 * s),
+            min(float(page.width), sys.staff_x0 + 36.0 * s),
+            is_movement_start=is_mvt_start,
+            prev_system_y_floor=prev_y_floor,
+            current_quarter_bpm=cur_quarter_bpm,
+            mvt_opening_quarter_bpm=mvt_opening_quarter_bpm,
+        )
+        sys_start_has_tempo = False
+        if open_tempo is not None:
+            cur_quarter_bpm = open_tempo.quarter_bpm
+            cur_tempo_label = open_tempo.label
+            cur_tempo_source = open_tempo.source
+            cur_metronome_unit = open_tempo.metronome_unit
+            if is_mvt_start:
+                mvt_opening_quarter_bpm = cur_quarter_bpm
+            else:
+                sys_start_has_tempo = True
+
+        cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
+        if cur_tempo_source == "metronome":
+            cur_beat_bpm = metronome_bpm_to_beat_bpm(
+                cur_quarter_bpm
+                / (1.5 if cur_metronome_unit == "dotted-quarter" else (2.0 if cur_metronome_unit == "half" else 1.0)),
+                cur_metronome_unit,
+                cur_ts_label,
+            )
+        else:
+            cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
+        cur_tempo_is_fast = cur_quarter_bpm >= 128.0
+
         non_start_bars = [b for b in sys.barlines if not b.is_system_start]
         if not non_start_bars:
+            sys_measure_small_cue.append([])
             continue
 
-        left_x = content_x0
-        analysis_left_x = content_x0
+        left_x = sys.content_x0
+        analysis_left_x = sys.content_x0
         measures: list[Measure] = []
+        small_cue_flags: list[bool] = []
+
         for idx, bar in enumerate(non_start_bars):
             right_x = bar.x
             analysis_right_x = min(right_x, float(bar.x_left)) if bar.x_left > 0 else right_x
@@ -1472,7 +1601,6 @@ def analyze_systems_symbols(
                 (right_x - left_x) < 1.2 * s
                 or (bar.kind == "repeat_start" and (right_x - left_x) <= 2.6 * s)
             ):
-                # Skip tiny spurious barline inside time signature or opening '|:' repeat sign
                 left_x = max(left_x, right_x)
                 analysis_left_x = max(analysis_left_x, float(bar.x_right) if bar.x_right > 0 else right_x)
                 continue
@@ -1488,6 +1616,8 @@ def analyze_systems_symbols(
                 )
                 if mid_ts is not None:
                     cur_ts_label, cur_bpb, ts_x1 = mid_ts
+                    cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
+                    cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
                     analysis_left_x = max(
                         analysis_left_x, min(analysis_right_x - 0.2 * s, ts_x1 + 0.25 * s)
                     )
@@ -1503,7 +1633,8 @@ def analyze_systems_symbols(
                 time_sig=_parse_ts_nums(cur_ts_label),
                 beats_per_bar=cur_bpb,
             )
-            # Propagate multi-bar cue passages cleanly across adjacent cue bars
+
+            # Propagate multi-bar cue passages within system
             if (
                 not info["is_cue_rest"]
                 and not info["has_multibar_rest"]
@@ -1521,41 +1652,32 @@ def analyze_systems_symbols(
                 info["is_busy_running"] = False
                 info["note_count"] = 0
 
-            # Tempo heading check at system start or section boundaries
             prev_kind = measures[-1].ends_with_kind if measures else None
-            has_tempo_start = False
-            if (not measures and sys.orig_system >= 1) or prev_kind in (
-                "double",
-                "repeat_end",
-                "repeat_start",
-            ):
-                t_xa = int(round(sys.staff_x0 if not measures else max(0.0, left_x - 0.6 * s)))
-                t_xb = min(page.width, int(round(max(t_xa + 12.0 * s, right_x))))
-                t_ya = max(0, int(round(sys.line_ys[0] - 4.0 * s)))
-                t_yb = max(t_ya + 1, int(round(sys.line_ys[0] - 0.15 * s)))
-                t_crop = page.gray[t_ya:t_yb, t_xa:t_xb]
-                slow_lbl = _match_label_in_crop(t_crop, SLOW_TEMPO_LABELS, s, min_score=0.56)
-                if slow_lbl is not None:
-                    cur_tempo_is_fast = False
-                    if measures or not sys.starts_new_movement:
-                        has_tempo_start = True
-                else:
-                    fast_lbl = _match_label_in_crop(t_crop, FAST_TEMPO_LABELS, s, min_score=0.56)
-                    if fast_lbl is not None:
-                        cur_tempo_is_fast = True
-                        if measures or not sys.starts_new_movement:
-                            has_tempo_start = True
-
-            # Never treat cue-clef inside a rest/cue measure as an instrument clef change
-            if not (info["is_cue_rest"] or info["has_whole_rest"] or info["has_multibar_rest"]):
-                mid_clef = _detect_mid_system_clef_change(bw, sys, left_x, right_x)
-                if mid_clef is not None:
-                    cur_clef = mid_clef
+            has_tempo_start = bool(sys_start_has_tempo and not measures)
+            if measures and prev_kind in ("double", "repeat_end", "repeat_start"):
+                mid_tempo = detect_tempo_in_region(
+                    page.gray,
+                    sys,
+                    max(0.0, left_x - 0.8 * s),
+                    min(float(page.width), max(left_x + 22.0 * s, right_x)),
+                    is_movement_start=False,
+                    prev_system_y_floor=prev_y_floor,
+                    current_quarter_bpm=cur_quarter_bpm,
+                    mvt_opening_quarter_bpm=mvt_opening_quarter_bpm,
+                )
+                if mid_tempo is not None:
+                    cur_quarter_bpm = mid_tempo.quarter_bpm
+                    cur_tempo_label = mid_tempo.label
+                    cur_tempo_source = mid_tempo.source
+                    cur_metronome_unit = mid_tempo.metronome_unit
+                    cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
+                    cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
+                    cur_tempo_is_fast = cur_quarter_bpm >= 128.0
+                    has_tempo_start = True
 
             if bar.kind == "repeat_start":
                 inside_repeat = True
-            bar.clef_in_force = cur_clef
-            bar.key_in_force = cur_key
+            bar.key_in_force = sys.opening_key
             bar.inside_repeat = inside_repeat
             if bar.kind == "repeat_end":
                 inside_repeat = False
@@ -1587,8 +1709,8 @@ def analyze_systems_symbols(
                 is_busy_running=info["is_busy_running"],
                 inside_repeat=bar.inside_repeat,
                 ends_with_kind=bar.kind,
-                clef_after=cur_clef,
-                key_after=cur_key,
+                clef_after=sys.opening_clef,
+                key_after=sys.opening_key,
                 trailing_rest_beats=info["trailing_rest_beats"],
                 leading_rest_beats=info["leading_rest_beats"],
                 has_pickup_in_last_beat=info["has_pickup_in_last_beat"],
@@ -1601,17 +1723,22 @@ def analyze_systems_symbols(
                 is_full_rest_bar=bool(info["is_full_rest_bar"]),
                 time_sig=cur_ts_label,
                 beats_per_bar=float(cur_bpb),
+                tempo_bpm=float(cur_beat_bpm),
+                tempo_label=cur_tempo_label,
+                tempo_source=cur_tempo_source,
+                beat_unit=cur_beat_unit,
             )
             measures.append(m)
+            small_cue_flags.append(bool(info["has_small_cue_notes"]))
             left_x = right_x
             analysis_left_x = float(bar.x_right) if bar.x_right > 0 else right_x
 
         # Filter trailing courtesy key-signature trailer after a double barline near staff_x1
-        # (e.g., key-change courtesy accidentals printed after the final barline of a system)
         if len(measures) >= 2 and measures[-2].ends_with_kind == "double":
             tail_m = measures[-1]
             if tail_m.bbox.width <= 6.8 * s and not tail_m.has_multibar_rest and not tail_m.has_whole_rest:
                 measures.pop()
+                small_cue_flags.pop()
                 measures[-1].has_key_change_after = True
                 measures[-1].is_section_end = True
                 for b in sys.barlines:
@@ -1621,11 +1748,62 @@ def analyze_systems_symbols(
                         b.is_system_end = False
 
         sys.measures = measures
-        # Filter barlines to keep system_start + those matching kept measures
+        sys_measure_small_cue.append(small_cue_flags)
         kept_xs = {round(m.right_barline_x, 2) for m in measures}
         sys.barlines = [
             b for b in sys.barlines if b.is_system_start or round(b.x, 2) in kept_xs
         ]
+
+    # Propagate multi-bar cue passages across system breaks within the same movement
+    flat_refs: list[tuple[int, int, System, Measure, bool]] = []
+    for sys_i, sys in enumerate(systems):
+        flags = sys_measure_small_cue[sys_i] if sys_i < len(sys_measure_small_cue) else []
+        mvt_n = sys_provisional_mvt[sys_i]
+        for m_i, m in enumerate(sys.measures):
+            has_sm = flags[m_i] if m_i < len(flags) else False
+            flat_refs.append((sys_i, mvt_n, sys, m, has_sm))
+
+    for k in range(1, len(flat_refs)):
+        _, prev_mvt, _, prev_m, _ = flat_refs[k - 1]
+        _, cur_mvt, _, cur_m, cur_sm = flat_refs[k]
+        if (
+            cur_mvt == prev_mvt
+            and prev_m.is_cue_rest
+            and not cur_m.is_cue_rest
+            and not cur_m.has_multibar_rest
+            and cur_sm
+        ):
+            cur_m.is_cue_rest = True
+            cur_m.is_full_rest_bar = True
+            cur_m.trailing_rest_beats = max(float(cur_m.beats_per_bar), float(cur_m.trailing_rest_beats))
+            cur_m.leading_rest_beats = max(float(cur_m.beats_per_bar), float(cur_m.leading_rest_beats))
+            cur_m.has_pickup_in_last_beat = False
+            cur_m.is_busy_running = False
+            cur_m.note_count = 0
+
+    # Pass 2: Mid-system clef tracking with cue-clef guard (cue/rest bars & preparatory cue clefs NEVER change part clef)
+    measure_idx_map = {(id(sys), id(m)): f_idx for f_idx, (_, _, sys, m, _) in enumerate(flat_refs)}
+    for sys in systems:
+        bw = bw_cache[sys.orig_page]
+        cur_clef = sys.opening_clef
+        non_start_bars = [b for b in sys.barlines if not b.is_system_start]
+        for bar, m in zip(non_start_bars, sys.measures):
+            if not (m.is_cue_rest or m.has_whole_rest or m.has_multibar_rest):
+                mid_clef = _detect_mid_system_clef_change(bw, sys, m.left_barline_x, m.right_barline_x)
+                if mid_clef is not None:
+                    det_clef, clef_x = mid_clef
+                    f_i = measure_idx_map.get((id(sys), id(m)), -1)
+                    next_is_cue = (
+                        0 <= f_i < len(flat_refs) - 1
+                        and flat_refs[f_i + 1][1] == flat_refs[f_i][1]
+                        and flat_refs[f_i + 1][3].is_cue_rest
+                    )
+                    bar_w = max(1.0, m.right_barline_x - m.left_barline_x)
+                    in_trailing_prep = (clef_x - m.left_barline_x) >= 0.58 * bar_w
+                    if not (next_is_cue and in_trailing_prep):
+                        cur_clef = det_clef
+            m.clef_after = cur_clef
+            bar.clef_in_force = cur_clef
 
     # Cross-system persistence filter: if a mid-system clef change to C != opening_clef
     # does not persist to the next system's opening clef, revert transient false positives.

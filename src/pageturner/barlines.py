@@ -709,22 +709,15 @@ def _detect_movement_heading_above(
     return False
 
 
-def reconcile_movements_and_bar_numbers(
+def find_movement_start_indices(
     pages: list[PageImage],
     systems: list[System],
-) -> list[Movement]:
-    """Assign movement indices and consistent bar numbers across all systems.
-
-    Uses structural measure spans (1 + multi-bar rest counts), final barlines,
-    movement heading gaps, and printed system-start bar numbers.
-    """
+) -> set[int]:
+    """Return 0-based indices into `systems` where each movement begins."""
     if not systems:
-        return []
-
+        return set()
     page_map = {p.page_number: p for p in pages}
-
-    # Step 1: Identify movement boundaries
-    movement_starts: list[int] = [0]
+    starts: set[int] = {0}
     for idx in range(1, len(systems)):
         prev_sys = systems[idx - 1]
         curr_sys = systems[idx]
@@ -746,7 +739,24 @@ def reconcile_movements_and_bar_numbers(
             and prev_sys.printed_bar_number > 40
         )
         if (prev_ended_final and (not same_page or has_heading_gap)) or is_explicit_reset:
-            movement_starts.append(idx)
+            starts.add(idx)
+    return starts
+
+
+def reconcile_movements_and_bar_numbers(
+    pages: list[PageImage],
+    systems: list[System],
+) -> list[Movement]:
+    """Assign movement indices and consistent bar numbers across all systems.
+
+    Uses structural measure spans (1 + multi-bar rest counts), final barlines,
+    movement heading gaps, and printed system-start bar numbers.
+    """
+    if not systems:
+        return []
+
+    # Step 1: Identify movement boundaries
+    movement_starts = sorted(find_movement_start_indices(pages, systems))
 
     # Split systems into movement slices
     mvt_ranges: list[tuple[int, int]] = []
