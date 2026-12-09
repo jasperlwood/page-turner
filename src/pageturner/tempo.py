@@ -283,7 +283,7 @@ def _build_tempo_word_template(word: str, font_name: str = "tibo") -> np.ndarray
     doc = pymupdf.open()
     page = doc.new_page(width=320, height=84)
     page.insert_text((8, 56), word, fontname=font_name, fontsize=28, color=(0, 0, 0))
-    pix = page.get_pixmap(dpi=144, colorspace=pymupdf.csGRAY)
+    pix = page.get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
     bw = (arr < 185).astype(np.uint8) * 255
     ys, xs = np.where(bw > 0)
@@ -416,6 +416,23 @@ def _detect_metronome_mark(
     return None
 
 
+@lru_cache(maxsize=2)
+def _get_tempo_templates() -> tuple[tuple[str, int, int, float, np.ndarray], ...]:
+    """Precompute normalized float32 templates for all tempo tokens and fonts."""
+    items: list[tuple[str, int, int, float, np.ndarray]] = []
+    for tok in _TEMPO_OCR_TOKENS:
+        for font in ("tibo", "tiro", "tiit"):
+            tmpl = _build_tempo_word_template(tok, font_name=font)
+            t_h, t_w = tmpl.shape
+            if t_h <= 0 or t_w <= 0:
+                continue
+            pad_t = tmpl.astype(np.float32)
+            if float(pad_t.std()) < 1e-3:
+                continue
+            items.append((tok, t_h, t_w, t_w / float(t_h), pad_t))
+    return tuple(items)
+
+
 def _match_word_clusters(
     bw_band: np.ndarray,
     staff_space: float,
@@ -428,6 +445,7 @@ def _match_word_clusters(
     dil = cv2.dilate(bw_band, cv2.getStructuringElement(cv2.MORPH_RECT, (k_w, 1)), iterations=1)
     n_cc, _, stats, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
 
+    templates = _get_tempo_templates()
     hits: list[tuple[int, int, str, float]] = []
     min_h = max(6, int(round(0.65 * s)))
     max_h = int(round(2.75 * s))
@@ -448,27 +466,22 @@ def _match_word_clusters(
         if th < 6 or tw < 6:
             continue
         cand_aspect = tw / float(th)
+        tight_f32 = tight.astype(np.float32)
 
         best_tok: str | None = None
         best_sc = min_score
-        for tok in _TEMPO_OCR_TOKENS:
-            for font in ("tibo", "tiro", "tiit"):
-                tmpl = _build_tempo_word_template(tok, font_name=font)
-                t_h, t_w = tmpl.shape
-                if t_h <= 0 or t_w <= 0:
-                    continue
-                tmpl_aspect = t_w / float(t_h)
-                if not (0.58 * tmpl_aspect <= cand_aspect <= 1.72 * tmpl_aspect):
-                    continue
-                resized = cv2.resize(tight, (t_w, t_h), interpolation=cv2.INTER_AREA)
-                pad_c = np.pad(resized.astype(np.float32), ((1, 1), (1, 1)))
-                pad_t = tmpl.astype(np.float32)
-                if float(pad_t.std()) < 1e-3 or float(pad_c.std()) < 1e-3:
-                    continue
-                sc = float(cv2.matchTemplate(pad_c, pad_t, cv2.TM_CCOEFF_NORMED).max())
-                if sc > best_sc:
-                    best_sc = sc
-                    best_tok = tok
+        for tok, t_h, t_w, tmpl_aspect, pad_t in templates:
+            if not (0.62 * tmpl_aspect <= cand_aspect <= 1.62 * tmpl_aspect):
+                continue
+            resized = cv2.resize(tight_f32, (t_w, t_h), interpolation=cv2.INTER_AREA)
+            if float(resized.std()) < 1e-3:
+                continue
+            pad_c = np.zeros((t_h + 2, t_w + 2), dtype=np.float32)
+            pad_c[1:-1, 1:-1] = resized
+            sc = float(cv2.matchTemplate(pad_c, pad_t, cv2.TM_CCOEFF_NORMED).max())
+            if sc > best_sc:
+                best_sc = sc
+                best_tok = tok
         if best_tok is not None:
             hits.append((cx, cy + ch // 2, best_tok, best_sc))
     return hits

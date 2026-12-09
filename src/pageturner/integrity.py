@@ -127,12 +127,20 @@ def _verify_single_line_pixels(
 ) -> np.ndarray:
     """Verify uniform scaling, staff-region containment, zero foreign ink, and pixel-for-pixel match."""
     xref = int(info["xref"])
-    img_dict = doc.extract_image(xref)
-    if not img_dict or "image" not in img_dict:
-        raise ImageIntegrityError(
-            f"Output p{out_pg} line {rec.line_index}: failed to extract embedded image xref={xref}."
-        )
-    emb = cv2.imdecode(np.frombuffer(img_dict["image"], np.uint8), cv2.IMREAD_GRAYSCALE)
+    emb: np.ndarray | None = None
+    try:
+        pix = pymupdf.Pixmap(doc, xref)
+        if pix.n == 1 and not pix.alpha:
+            emb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width).copy()
+    except Exception:
+        emb = None
+    if emb is None:
+        img_dict = doc.extract_image(xref)
+        if not img_dict or "image" not in img_dict:
+            raise ImageIntegrityError(
+                f"Output p{out_pg} line {rec.line_index}: failed to extract embedded image xref={xref}."
+            )
+        emb = cv2.imdecode(np.frombuffer(img_dict["image"], np.uint8), cv2.IMREAD_GRAYSCALE)
     if emb is None:
         raise ImageIntegrityError(
             f"Output p{out_pg} line {rec.line_index}: failed to decode embedded grayscale PNG."
@@ -317,9 +325,8 @@ def _verify_single_line_pixels(
         cur_body_y0 = cur_sys.line_ys[0] - 2.0 * cur_s
         cur_body_y1 = cur_sys.line_ys[4] + 2.0 * cur_s
         iso_ids = pasted_ids[(~touches_own[pasted_ids]) & (~touches_adj[pasted_ids])]
-        if iso_ids.size > 0:
-            own_mask_page = touches_own[labels]
-            adj_masks_page = {si: sys_touch[:, si][labels] for si in adj_indices}
+        own_mask_page: np.ndarray | None = None
+        adj_masks_page: dict[int, np.ndarray] | None = None
         for cid in iso_ids:
             if int(stats[cid, cv2.CC_STAT_AREA]) < 6:
                 continue
@@ -331,6 +338,19 @@ def _verify_single_line_pixels(
             if cur_body_y0 <= cmy <= cur_body_y1:
                 continue
             own_dist = max(0.0, cur_sys.line_ys[0] - cy1, cy0 - cur_sys.line_ys[4])
+            if own_dist < 2.2 * cur_s:
+                continue
+            cand_adjs = [
+                si
+                for si in adj_indices
+                if max(0.0, psys[si].line_ys[0] - cy1, cy0 - psys[si].line_ys[4]) <= 1.35 * cur_s
+            ]
+            if not cand_adjs:
+                continue
+            if own_mask_page is None:
+                own_mask_page = touches_own[labels]
+                adj_masks_page = {si: sys_touch[:, si][labels] for si in adj_indices}
+            assert adj_masks_page is not None
             # Refine against actual own staff-connected notes/ledgers/slurs in local horizontal window,
             # walking ledger/slur gaps (<= 1.0 * s) from own staff-touching ink.
             lx0 = max(0, cx0 - int(round(2.0 * cur_s)))
@@ -368,7 +388,7 @@ def _verify_single_line_pixels(
             else:
                 own_local_dist = own_dist
             own_eff = min(own_dist, own_local_dist)
-            for si in adj_indices:
+            for si in cand_adjs:
                 adj_s = psys[si]
                 adj_dist = max(0.0, adj_s.line_ys[0] - cy1, cy0 - adj_s.line_ys[4])
                 adj_rows = np.where(adj_masks_page[si][:, lx0:lx1].any(axis=1))[0]
@@ -378,11 +398,7 @@ def _verify_single_line_pixels(
                     else adj_dist
                 )
                 adj_eff = min(adj_dist, adj_local_dist)
-                if (
-                    adj_dist <= 1.35 * cur_s
-                    and own_dist >= 2.2 * cur_s
-                    and adj_eff + 0.65 * cur_s < own_eff
-                ):
+                if adj_eff + 0.65 * cur_s < own_eff:
                     raise ImageIntegrityError(
                         f"Wrong-staff isolated symbol leaked into output p{out_pg} line {rec.line_index} "
                         f"(orig p{rec.orig_page} S{rec.orig_system}, y=[{int(cy0)}..{int(cy1)}])."

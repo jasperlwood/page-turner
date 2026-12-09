@@ -255,7 +255,8 @@ def _render_vector_score_pdf(
                     if cue_clef in ("bass", "alto"):
                         clef_off = _draw_cue_clef(page, bx0 + 0.35 * s_pt, y0, s_pt, str(cue_clef))
                     note_bx0 = bx0 + clef_off
-                    note_bar_w = max(8.0, bx1 - note_bx0)
+                    end_pad = 2.1 * s_pt if spec.get("return_treble_end") else 0.0
+                    note_bar_w = max(8.0, bx1 - note_bx0 - end_pad)
                     xs = [note_bx0 + note_bar_w * frac for frac in (0.20, 0.42, 0.64, 0.84)]
                     for idx_x, nx in enumerate(xs):
                         ny = y0 + (2.5 + 0.5 * (idx_x % 2)) * s_pt
@@ -266,6 +267,19 @@ def _render_vector_score_pdf(
                             width=0,
                         )
                         page.draw_line((nx + 1.40, ny), (nx + 1.40, ny - 1.35 * s_pt), color=(0, 0, 0), width=0.55)
+                    if spec.get("return_treble_end"):
+                        rx_t = bx1 - 1.55 * s_pt
+                        page.draw_line(
+                            (rx_t + 0.25 * s_pt, y0 - 0.90 * s_pt),
+                            (rx_t + 0.25 * s_pt, y4 + 0.85 * s_pt),
+                            color=(0, 0, 0),
+                            width=1.25,
+                        )
+                        page.draw_oval(
+                            pymupdf.Rect(rx_t - 0.45 * s_pt, y0 + 1.50 * s_pt, rx_t + 0.85 * s_pt, y0 + 2.95 * s_pt),
+                            color=(0, 0, 0),
+                            width=1.2,
+                        )
                     if kind == "cue_notes":
                         # Standard hanging cue whole-rest block below line 2
                         rx = note_bx0 + 0.5 * note_bar_w
@@ -416,6 +430,28 @@ def _render_vector_score_pdf(
                         color=(0, 0, 0),
                     )
                     page.draw_line((nx + 2.2, ny), (nx + 2.2, ny - 2.5 * s_pt), color=(0, 0, 0), width=0.8)
+                elif kind == "note_then_rest_3":
+                    # Single played beat-1 quarter note followed by quarter + half rests (3 beats silence)
+                    nx = bx0 + 0.14 * bar_w
+                    ny = y0 + 2.0 * s_pt
+                    page.draw_oval(
+                        pymupdf.Rect(nx - 2.4, ny - 1.7, nx + 2.4, ny + 1.7),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    page.draw_line((nx + 2.2, ny), (nx + 2.2, ny - 2.5 * s_pt), color=(0, 0, 0), width=0.8)
+                    rx_q = bx0 + 0.36 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx_q - 0.18 * s_pt, y0 + 1.22 * s_pt, rx_q + 0.18 * s_pt, y0 + 2.75 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    rx_h = bx0 + 0.68 * bar_w
+                    page.draw_rect(
+                        pymupdf.Rect(rx_h - 0.45 * s_pt, y0 + 1.52 * s_pt, rx_h + 0.45 * s_pt, y0 + 2.0 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
 
                 if spec.get("double_bar"):
                     # Engraving double barline at right bar edge
@@ -1056,3 +1092,107 @@ def test_fullness_keeps_page_full_when_good_turn_exists_else_allows_half_empty(
     assert rep_b["turns"][0]["cut_after_bar"] == 20
     assert rep_b["pages"][0]["line_count"] == 5
     assert rep_b["pages"][0]["scale"] == 1.0
+
+
+def test_cut_must_sit_inside_silence_never_before_played_note_then_rests(
+    tmp_path: Path,
+) -> None:
+    """A played note followed by rests belongs BEFORE the turn, never after it."""
+    # Bar 29 (line 8 bar 1) starts with 1 played note on beat 1 followed by 3 beats of rest,
+    # then bars 30-31 are whole rests (total 11 beats silence AFTER bar 29, vs 0 leading before bar 29!).
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs[7][0] = {"kind": "note_then_rest_3"}  # bar 29 (beat-1 note + 3b rest)
+    specs[7][1] = {"kind": "whole_rest"}        # bar 30 (4b whole rest)
+    specs[7][2] = {"kind": "whole_rest"}        # bar 31 (4b whole rest)
+
+    pdf_path = tmp_path / "note_before_turn.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    m29 = systems[7].measures[0]
+    assert m29.leading_rest_beats == 0.0
+    assert m29.trailing_rest_beats >= 2.0
+    assert m29.is_full_rest_bar is False
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    # Cutting BEFORE bar 29 (after bar 28) has ZERO leading silence because beat-1 note sits between barline and rests
+    assert cand_by_bar[28].leading_rest_beats == 0.0
+    assert cand_by_bar[28].combined_rest_beats == 0.0
+    # Cutting AFTER bar 29 lands inside the 3 beats of trailing rest + 8 beats whole rests
+    assert cand_by_bar[29].combined_rest_beats >= 10.0
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_note_before_turn", dpi="auto")
+    assert rep["turns"][0]["cut_after_bar"] in (29, 30, 31)
+    assert rep["turns"][0]["cut_after_bar"] != 28
+
+
+def test_cue_passage_with_embedded_clef_change_and_return_to_part_clef(
+    tmp_path: Path,
+) -> None:
+    """Cue passage with bass clef change + trailing return treble clef ends where normal notes resume."""
+    specs = [
+        [
+            {"kind": "busy"},
+            {"kind": "cue_notes_only", "cue_label": "Vc.", "cue_clef": "bass"},
+            {"kind": "cue_notes_only", "return_treble_end": True},
+            {"kind": "busy"},
+        ],
+        [{"kind": "busy"} for _ in range(4)],
+    ]
+    pdf_path = tmp_path / "cue_clef_roundtrip.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    b1, b2, b3, b4 = systems[0].measures
+    assert b1.is_cue_rest is False
+    assert b2.is_cue_rest is True
+    assert b3.is_cue_rest is True
+    # Normal played notes resume in bar 4 -> cue ends at bar 3
+    assert b4.is_cue_rest is False
+    assert all(m.clef_after == "treble" for m in systems[0].measures)
+    assert all(m.clef_after == "treble" for m in systems[1].measures)
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    assert cand_by_bar[2].combined_rest_beats == pytest.approx(8.0, abs=0.1)
+
+
+def test_shrink_one_extra_line_for_good_turn_beats_bad_turn(tmp_path: Path) -> None:
+    """When 100% (9 lines) only offers 'bad' turns and 10 lines reaches a 'good' turn, shrink slightly."""
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(16)]
+    specs[9][2] = {"kind": "whole_rest"}   # bar 39 (10th line, needs slight shrink ~93% on p1)
+    specs[9][3] = {"kind": "whole_rest"}   # bar 40 (end of line 10 -> 4.8s 'good' turn!)
+
+    pdf_path = tmp_path / "shrink_one_line_good.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_shrink_good", dpi="auto")
+    assert len(rep["turns"]) == 1
+    assert rep["turns"][0]["cut_after_bar"] == 40
+    assert rep["turns"][0]["turn_grade"] == "good"
+    assert rep["turns"][0]["silence_seconds"] >= 4.5
+    assert 0.90 <= rep["pages"][0]["scale"] < 1.0
+    assert len(rep["scaled_pages"]) == 1
+    assert rep["scaled_pages"][0]["output_page"] == 1
+    md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
+    assert "Shrunk pages (< 100%):" in md_text
+    assert "| Silence | Grade |" in md_text
+
+
+def test_four_line_page_beats_bad_turn_when_improving_grade(tmp_path: Path) -> None:
+    """A clean 4-line 100% page is chosen over a fuller page with only a 'bad' turn."""
+    # Capacity is 9 lines. Line 4 (bar 16) has a 'good' 2-bar rest (4.8s); lines 5..9 are busy ('bad').
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(12)]
+    specs[3][2] = {"kind": "whole_rest"}  # bar 15
+    specs[3][3] = {"kind": "whole_rest"}  # bar 16 (end of line 4 -> 8.0b / 4.8s 'good')
+
+    pdf_path = tmp_path / "four_line_good.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_four_line_good", dpi="auto")
+    assert len(rep["turns"]) == 1
+    assert rep["turns"][0]["cut_after_bar"] == 16
+    assert rep["turns"][0]["turn_grade"] == "good"
+    assert rep["pages"][0]["line_count"] == 4
+    assert rep["pages"][0]["scale"] == 1.0

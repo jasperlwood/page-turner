@@ -103,11 +103,11 @@ class Config:
     # Fullness & DP layout  | penalty_page_count                  |  -780.0
     #   (hard >=4 lines/pg; | full_page_slack_lines               |     2
     #    half-empty <=0.62  | half_empty_max_frac                 |    0.62
-    #    only if no fuller  | empty_line_penalties (0..5 empty)   | 0,-8,-24,-52,-95,-155
-    #    "good" turn & +1   | penalty_short_page_7..4_lines       | -18/-48/-115/-260
-    #    grade; scaling =   | penalty_stub_before_section_end_1/2 | -280/-140
-    #    last resort >=90%) | penalty_scaled_page_base            |  -180.0
-    #                       | penalty_scale_below_one             |  -250.0
+    #    & shrink <100%     | empty_line_penalties (0..7 empty)   | 0,-8,-24,-52,-95,-155,-230,-320
+    #    both require >=+1  | penalty_short_page_7..4_lines       | -18/-48/-115/-260
+    #    grade gain & no    | penalty_stub_before_section_end_1/2 | -280/-140
+    #    full-page "good"   | penalty_scaled_page_base            |   -95.0
+    #    turn; floor=90%)   | penalty_scale_below_one             |  -600.0
     # =========================================================================
     default_tempo_bpm: float = 100.0
     poor_turn_min_seconds: float = 1.8
@@ -123,7 +123,7 @@ class Config:
     score_grade_excellent_max: float = 900.0
     full_page_slack_lines: int = 2
     half_empty_max_frac: float = 0.62
-    empty_line_penalties: tuple[float, ...] = (0.0, -8.0, -24.0, -52.0, -95.0, -155.0)
+    empty_line_penalties: tuple[float, ...] = (0.0, -8.0, -24.0, -52.0, -95.0, -155.0, -230.0, -320.0)
 
     score_rest_1_beat: float = 20.0
     score_rest_1_5_beats: float = 55.0
@@ -164,8 +164,8 @@ class Config:
     penalty_sub4_page: float = -1200.0
     penalty_stub_before_section_end_1: float = -280.0
     penalty_stub_before_section_end_2: float = -140.0
-    penalty_scaled_page_base: float = -180.0
-    penalty_scale_below_one: float = -250.0
+    penalty_scaled_page_base: float = -95.0
+    penalty_scale_below_one: float = -600.0
     page_fill_bonus_per_line: float = 0.6
     min_lines_without_scaling: int = 4
     min_lines_normal_page: int = 8

@@ -65,7 +65,7 @@ def _contiguous_rest_stats(
     trail = 0.0
     trail_secs = 0.0
     m0 = flat_measures[fm_i][3]
-    if _is_all_rest_bar(m0) or not m0.has_pickup_in_last_beat:
+    if _is_all_rest_bar(m0) or (not m0.has_pickup_in_last_beat and _effective_trailing_beats(m0) > 0.0):
         b0 = _effective_trailing_beats(m0)
         trail += b0
         trail_secs += _bar_secs(b0, m0)
@@ -81,7 +81,7 @@ def _contiguous_rest_stats(
                     trail_secs += _bar_secs(bk, mk)
                     k -= 1
                 else:
-                    if not mk.has_pickup_in_last_beat:
+                    if not mk.has_pickup_in_last_beat and _effective_trailing_beats(mk) > 0.0:
                         bk = _effective_trailing_beats(mk)
                         trail += bk
                         trail_secs += _bar_secs(bk, mk)
@@ -101,8 +101,9 @@ def _contiguous_rest_stats(
             k += 1
         else:
             bk = _effective_leading_beats(mk)
-            lead += bk
-            lead_secs += _bar_secs(bk, mk)
+            if bk > 0.0:
+                lead += bk
+                lead_secs += _bar_secs(bk, mk)
             break
 
     return (
@@ -728,10 +729,10 @@ def _explain_scaled_page(
             f"staying at 100% would create a < {min_req}-line page or overflow 100% capacity; "
             f"scaled {n_lines} lines to {scale_pct}%"
         )
-    if c_end.combined_rest_beats >= cfg.excellent_rest_beats_threshold or c_end.is_section_end:
+    if c_end.grade_rank >= 1:
         return (
-            f"no good turn at 100%; scaled {n_lines} lines to {scale_pct}% "
-            f"to reach {c_end.combined_rest_beats:.1f}-beat rest (~{c_end.silence_seconds:.1f}s, {c_end.turn_grade}: {c_end.reason})"
+            f"improved turn grade to {c_end.turn_grade} (~{c_end.silence_seconds:.1f}s, "
+            f"{c_end.combined_rest_beats:.1f}b: {c_end.reason}); scaled {n_lines} lines to {scale_pct}%"
         )
     return (
         f"no good rest turn available at 100% without creating a < {min_req}-line page; "
@@ -794,23 +795,108 @@ def _run_dp_pass(
 ) -> tuple[list[int], dict[int, float], dict[int, float]] | None:
     """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at) or None."""
     n_c = len(candidates)
+    n_sys = len(all_systems)
     next_req_after, req_set, forbidden_set, locked_jump = _build_fix_constraints(
         candidates, fixes
     )
     no_shrink = bool(fixes and fixes.no_shrink)
     ok_shrink_pages = fixes.ok_to_shrink_pages if fixes is not None else set()
-    sys_by_idx = {sys.global_index: sys for sys in all_systems}
 
-    def _slice_ends_section(sl: LineSlice, next_sl: LineSlice | None) -> bool:
-        if next_sl is not None and next_sl.movement_index != sl.movement_index:
+    # O(1) prefix-sum tables over `all_systems` so DP inner loop avoids constructing LineSlice lists
+    usable_h = page_h * (1.0 - cfg.top_margin_frac - cfg.bottom_margin_frac)
+    min_scale = cfg.min_scale
+    min_sys_gap_s = cfg.min_system_gap_s
+
+    prefix_cnt: list[int] = [0] * (n_sys + 1)
+    prefix_h: list[float] = [0.0] * (n_sys + 1)
+    prefix_s: list[float] = [0.0] * (n_sys + 1)
+    non_empty_indices: list[int] = []
+    sys_has_sec: list[bool] = [False] * n_sys
+    sys_mvts: list[int] = [0] * n_sys
+    for idx_s, sys_obj in enumerate(all_systems):
+        has_m = bool(sys_obj.measures)
+        prefix_cnt[idx_s + 1] = prefix_cnt[idx_s] + (1 if has_m else 0)
+        if has_m:
+            h_line = max(10.8 * sys_obj.staff_space, sys_obj.crop_y1 - sys_obj.crop_y0)
+            prefix_h[idx_s + 1] = prefix_h[idx_s] + h_line
+            prefix_s[idx_s + 1] = prefix_s[idx_s] + sys_obj.staff_space
+            non_empty_indices.append(idx_s)
+            sys_has_sec[idx_s] = any(mm.is_section_end for mm in sys_obj.measures)
+            sys_mvts[idx_s] = sys_obj.movement_index
+        else:
+            prefix_h[idx_s + 1] = prefix_h[idx_s]
+            prefix_s[idx_s + 1] = prefix_s[idx_s]
+            sys_mvts[idx_s] = sys_obj.movement_index
+
+    next_non_empty: list[int] = [-1] * (n_sys + 1)
+    nxt_ne = -1
+    for idx_s in range(n_sys - 1, -1, -1):
+        if all_systems[idx_s].measures:
+            nxt_ne = idx_s
+        next_non_empty[idx_s] = nxt_ne
+
+    def _span_fit_fast(c_start: TurnCandidate, c_end: TurnCandidate) -> tuple[bool, float, float, int]:
+        s_first = c_start.global_system_index + (1 if c_start.index > 0 and not c_start.mid_line else 0)
+        s_last = c_end.global_system_index
+        if s_last < s_first or s_first >= n_sys:
+            return (False, 1.0, 0.0, 0)
+        # Rare edge case: same-system mid-line cut backwards check
+        if s_first == s_last and c_start.index > 0 and c_start.mid_line and c_end.mid_line and not c_end.is_piece_end:
+            if c_end.cut_after_bar < c_start.cut_after_bar + 1:
+                return (False, 1.0, 0.0, 0)
+        n_lines = prefix_cnt[s_last + 1] - prefix_cnt[s_first]
+        if n_lines <= 0 or usable_h <= 0.0:
+            return (False, 0.0, 0.0, 0)
+        sum_h = prefix_h[s_last + 1] - prefix_h[s_first]
+        s_med = (prefix_s[s_last + 1] - prefix_s[s_first]) / float(n_lines)
+        default_gap = 2.4 * s_med
+        min_gap = min_sys_gap_s * s_med
+        if n_lines == 1:
+            if sum_h <= usable_h:
+                return (True, 1.0, 0.0, 1)
+            sc = usable_h / sum_h
+            return (sc >= min_scale, float(sc), 0.0, 1)
+        avail = usable_h - sum_h
+        req_gap = (n_lines - 1) * min_gap
+        if avail >= req_gap:
+            return (True, 1.0, float(min(default_gap, avail / (n_lines - 1))), n_lines)
+        sc = usable_h / (sum_h + req_gap)
+        return (bool(sc >= min_scale - 1e-6), float(max(0.0, sc)), float(min_gap), n_lines)
+
+    def _sys_range_ends_section(sys_idx: int, b_start: int, b_end: int, next_sys_idx: int) -> bool:
+        if next_sys_idx >= 0 and sys_mvts[next_sys_idx] != sys_mvts[sys_idx]:
             return True
-        sys_obj = sys_by_idx.get(sl.global_system_index)
-        if sys_obj is None:
-            return False
+        sys_obj = all_systems[sys_idx]
+        if b_start <= sys_obj.first_bar and b_end >= sys_obj.last_bar:
+            return sys_has_sec[sys_idx]
         for mm in sys_obj.measures:
-            if mm.bar_end >= sl.bar_start and mm.bar_start <= sl.bar_end and mm.is_section_end:
+            if mm.bar_end >= b_start and mm.bar_start <= b_end and mm.is_section_end:
                 return True
         return False
+
+    def _fast_stub_penalty(c_start: TurnCandidate, c_end: TurnCandidate, n_lines: int) -> float:
+        if c_start.index <= 0 or n_lines < 2:
+            return 0.0
+        s_first = c_start.global_system_index + (1 if not c_start.mid_line else 0)
+        i0 = next_non_empty[s_first]
+        if i0 < 0:
+            return 0.0
+        i1 = next_non_empty[i0 + 1]
+        if i1 < 0:
+            return 0.0
+        sys0 = all_systems[i0]
+        b0_start = (c_start.cut_after_bar + 1) if (i0 == s_first and c_start.mid_line) else sys0.first_bar
+        if _sys_range_ends_section(i0, b0_start, sys0.last_bar, i1):
+            return cfg.penalty_stub_before_section_end_1
+        if n_lines >= 3:
+            i2 = next_non_empty[i1 + 1]
+            if i2 >= 0:
+                sys1 = all_systems[i1]
+                s_last = c_end.global_system_index
+                b1_end = c_end.cut_after_bar if (i1 == s_last and c_end.mid_line and not c_end.is_piece_end) else sys1.last_bar
+                if _sys_range_ends_section(i1, sys1.first_bar, b1_end, i2):
+                    return cfg.penalty_stub_before_section_end_2
+        return 0.0
 
     def _empty_line_cost(empty_lines: int) -> float:
         if empty_lines <= 0:
@@ -819,21 +905,24 @@ def _run_dp_pass(
         if empty_lines < len(table):
             return float(table[empty_lines])
         excess = empty_lines - (len(table) - 1)
-        return float(table[-1] - 80.0 * excess)
+        return float(table[-1] - 95.0 * excess)
 
     # Precompute remaining lines to end from every candidate k
     end_cand = candidates[n_c - 1]
+    end_sys_idx = end_cand.global_system_index
     rem_lines_from: list[int] = [0] * n_c
     for kk in range(n_c - 1):
-        rem_lines_from[kk] = len(_slice_system_span(all_systems, candidates[kk], end_cand))
+        ck = candidates[kk]
+        s_f = ck.global_system_index + (1 if ck.index > 0 and not ck.mid_line else 0)
+        rem_lines_from[kk] = max(0, prefix_cnt[end_sys_idx + 1] - prefix_cnt[s_f])
 
     # Precompute full page-window statistics at 100% scale from every start index i:
     # - full_lines_100[i] / effective_full_100[i]: max legal 100% lines fit from i
-    # - best_grade_100_at[i]: best reachable grade rank anywhere in the 100% page window
+    # - best_full_grade_100_at[i]: best reachable grade rank on fuller pages (> half-empty zone) at 100%
     # - best_grade_by_lines_100[i][L]: best grade rank at exact 100%-scale line count L
     full_lines_100: list[int] = [0] * n_c
     effective_full_100: list[int] = [0] * n_c
-    best_grade_100_at: list[int] = [-1] * n_c
+    best_full_grade_100_at: list[int] = [-1] * n_c
     best_grade_by_lines_100: list[dict[int, int]] = [{} for _ in range(n_c)]
 
     for ii in range(n_c - 1):
@@ -843,14 +932,10 @@ def _run_dp_pass(
             ck = candidates[kk]
             if ck.global_system_index - cs.global_system_index > 17:
                 break
-            sls = _slice_system_span(all_systems, cs, ck)
-            if not sls:
-                continue
-            fits_k, sc_k, _ = compute_page_fit(sls, page_h, cfg, title_height_px=0.0)
-            if not fits_k and len(sls) > 15:
+            fits_k, sc_k, _, n_l = _span_fit_fast(cs, ck)
+            if not fits_k and n_l > 15:
                 break
             if fits_k and sc_k >= 1.0 - 1e-6:
-                n_l = len(sls)
                 if n_l > full_lines_100[ii]:
                     full_lines_100[ii] = n_l
                 if kk != n_c - 1 and kk in forbidden_set and kk != locked_jump.get(ii, -1):
@@ -864,28 +949,30 @@ def _run_dp_pass(
                 g_map = best_grade_by_lines_100[ii]
                 if ck.grade_rank > g_map.get(n_l, -1):
                     g_map[n_l] = ck.grade_rank
-                if ck.grade_rank > best_grade_100_at[ii]:
-                    best_grade_100_at[ii] = ck.grade_rank
 
         raw_full = full_lines_100[ii] if full_lines_100[ii] > 0 else min(rem_ii, cfg.min_lines_without_scaling)
         if rem_ii > raw_full and (rem_ii - raw_full) < cfg.min_lines_without_scaling:
             eff = min(raw_full, max(cfg.min_lines_without_scaling, rem_ii - cfg.min_lines_without_scaling))
         else:
             eff = min(raw_full, rem_ii)
-        effective_full_100[ii] = max(1, eff)
+        eff_val = max(1, eff)
+        effective_full_100[ii] = eff_val
+        half_cut = int(cfg.half_empty_max_frac * eff_val)
+        best_full_grade_100_at[ii] = max(
+            (gr for l2, gr in best_grade_by_lines_100[ii].items() if l2 > half_cut),
+            default=-1,
+        )
 
     def _has_valid_100_split(i: int, j: int) -> bool:
         cs, ce = candidates[i], candidates[j]
         for kk in range(i + 1, j):
             if kk in forbidden_set or candidates[kk].grade_rank < 1:
                 continue
-            sl1 = _slice_system_span(all_systems, cs, candidates[kk])
-            sl2 = _slice_system_span(all_systems, candidates[kk], ce)
-            if len(sl1) < cfg.min_lines_without_scaling or len(sl2) < cfg.min_lines_without_scaling:
+            f1, s1, _, n1 = _span_fit_fast(cs, candidates[kk])
+            if n1 < cfg.min_lines_without_scaling or not f1 or s1 < 1.0 - 1e-6:
                 continue
-            f1, s1, _ = compute_page_fit(sl1, page_h, cfg, title_height_px=0.0)
-            f2, s2, _ = compute_page_fit(sl2, page_h, cfg, title_height_px=0.0)
-            if f1 and s1 >= 1.0 - 1e-6 and f2 and s2 >= 1.0 - 1e-6:
+            f2, s2, _, n2 = _span_fit_fast(candidates[kk], ce)
+            if n2 >= cfg.min_lines_without_scaling and f2 and s2 >= 1.0 - 1e-6:
                 return True
         return False
 
@@ -893,11 +980,11 @@ def _run_dp_pass(
         i: int,
         j: int,
         next_page_num: int,
-        slices: list[LineSlice],
+        n_lines: int,
         scale: float,
     ) -> float | None:
+        c_start = candidates[i]
         c_end = candidates[j]
-        n_lines = len(slices)
         is_single_span = (i == 0) and c_end.is_piece_end
         is_forced = (i in req_set) or (j in req_set) or (i in locked_jump)
 
@@ -918,30 +1005,22 @@ def _run_dp_pass(
         ):
             eff_full = effective_full_100[i]
             empty_lines = max(0, eff_full - n_lines)
-            min_half_lines = max(cfg.min_lines_without_scaling, eff_full // 2)
-            if n_lines < min_half_lines:
-                return None
+            # Short / half-empty pages (including 4-line pages!) are allowed ONLY when
+            # no "good" turn is reachable on a fuller page AND the shorter page improves
+            # the turn by at least one whole grade over all fuller pages.
             if n_lines <= int(cfg.half_empty_max_frac * eff_full):
                 g_map = best_grade_by_lines_100[i]
                 best_fuller_grade = max(
                     (gr for l2, gr in g_map.items() if l2 > n_lines),
                     default=-1,
                 )
-                # Half-empty pages are forbidden whenever a "good" turn is reachable on a fuller page
-                # OR when the emptier page fails to gain at least one whole grade over fuller pages.
                 if best_fuller_grade >= 2:
                     return None
                 if best_fuller_grade >= 0 and c_end.grade_rank < best_fuller_grade + 1:
                     return None
             short_pen = _empty_line_cost(empty_lines)
 
-        # Avoid leaving a 1- or 2-line stub at page top right before a section end
-        stub_pen = 0.0
-        if i > 0 and not is_forced and n_lines >= 2:
-            if _slice_ends_section(slices[0], slices[1]):
-                stub_pen = cfg.penalty_stub_before_section_end_1
-            elif n_lines >= 3 and _slice_ends_section(slices[1], slices[2]):
-                stub_pen = cfg.penalty_stub_before_section_end_2
+        stub_pen = 0.0 if is_forced else _fast_stub_penalty(c_start, c_end, n_lines)
 
         if scale < 1.0 - 1e-6:
             if page_ok_shrink:
@@ -963,11 +1042,12 @@ def _run_dp_pass(
                         if n_lines >= 2 * cfg.min_lines_without_scaling and not has_interior_rest:
                             return None
                 elif not is_forced:
-                    # Shrinking is strictly the last resort: only when 100% offers ZERO non-bad
-                    # (poor/good/excellent) turns AND scaling reaches a playable rest (>= 1 grade).
+                    # Allow shrinking slightly below 100% whenever full 100% pages have only
+                    # poor/bad turns (< "good") AND shrinking improves the turn by >= 1 whole grade.
+                    full_gr = best_full_grade_100_at[i]
                     if (
-                        best_grade_100_at[i] >= 1
-                        or c_end.grade_rank < 1
+                        full_gr >= 2
+                        or c_end.grade_rank < max(1, full_gr + 1)
                         or n_lines < cfg.min_lines_without_scaling
                     ):
                         return None
@@ -1013,16 +1093,13 @@ def _run_dp_pass(
                     continue
                 if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
                     break
-                slices = _slice_system_span(all_systems, c_start, c_end)
-                if not slices:
-                    continue
-                fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
+                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
                 if not fits:
-                    if i not in locked_jump and len(slices) > 15:
+                    if i not in locked_jump and n_l > 15:
                         break
                     continue
 
-                trans = _score_transition(i, j, 0, slices, scale)
+                trans = _score_transition(i, j, 0, n_l, scale)
                 if trans is None:
                     continue
                 cand_val = dp[i] + trans
@@ -1045,7 +1122,7 @@ def _run_dp_pass(
         return (path, best_scale_at, best_gap_at)
 
     # Sparse 2D DP keyed by `(page_count_so_far, cand_idx)` so `ok to shrink page <n>` targets exact page `<n>`
-    max_pages = max(max(ok_shrink_pages) + 4, len(all_systems) + 4)
+    max_pages = max(max(ok_shrink_pages) + 4, n_sys + 4)
     layers: list[dict[int, float]] = [{} for _ in range(max_pages + 1)]
     parent: dict[tuple[int, int], tuple[int, int, float, float]] = {}
     layers[0][0] = 0.0
@@ -1071,16 +1148,13 @@ def _run_dp_pass(
                     continue
                 if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
                     break
-                slices = _slice_system_span(all_systems, c_start, c_end)
-                if not slices:
-                    continue
-                fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
+                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
                 if not fits:
-                    if i not in locked_jump and len(slices) > 15:
+                    if i not in locked_jump and n_l > 15:
                         break
                     continue
 
-                trans = _score_transition(i, j, next_page_num, slices, scale)
+                trans = _score_transition(i, j, next_page_num, n_l, scale)
                 if trans is None:
                     continue
                 cand_val = base_val + trans

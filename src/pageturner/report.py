@@ -303,6 +303,7 @@ def build_report_data(
         "turns": turns_list,
         "needs_decision": needs_decision,
         "pages": page_scales,
+        "scaled_pages": [p for p in page_scales if p["scale"] < 1.0 - 1e-6],
         "flagged_crossings": [fc.to_dict() for fc in flagged_crossings],
         "added_bar_numbers_count": sum(
             1 for m in rendered_metrics if m.added_bar_number is not None
@@ -340,6 +341,14 @@ def format_report_markdown(data: dict) -> str:
         "- **Per-page scales:** " + ", ".join(
             f"p.{p['output_page']} {int(round(p['scale_pct']))}%"
             for p in data["pages"]
+        ),
+        "- **Shrunk pages (< 100%):** "
+        + (
+            ", ".join(
+                f"p.{p['output_page']} ({p['scale_pct']:.1f}%)"
+                for p in data.get("scaled_pages", [])
+            )
+            or "None (all 100%)"
         ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
         f"- **Image integrity check:** PASS ({data.get('image_integrity', {}).get('verified_lines', 0)}/{data.get('image_integrity', {}).get('verified_lines', 0)} lines pixel-exact, 0 clipped edges, 0 overlaps, 0 foreign ink, all lines numbered)",

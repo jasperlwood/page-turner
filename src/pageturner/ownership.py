@@ -104,6 +104,49 @@ def _seed_ledger_direction(
                     break
 
 
+def _fast_p25(arr: np.ndarray) -> float:
+    """Fast exact 25th percentile (linear interpolation) avoiding np.percentile wrapper overhead."""
+    n = arr.size
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(arr.flat[0])
+    s_arr = np.sort(arr.ravel())
+    pos = 0.25 * (n - 1)
+    lo = int(pos)
+    frac = pos - lo
+    if frac == 0.0:
+        return float(s_arr[lo])
+    return float(s_arr[lo] + frac * (s_arr[lo + 1] - s_arr[lo]))
+
+
+def _update_dt_incremental(
+    dt: np.ndarray,
+    added_pts: list[tuple[np.ndarray, np.ndarray]],
+    max_cand_d: float,
+) -> tuple[int, int]:
+    """Update Euclidean distance transform `dt` from newly added ink points only.
+
+    Since `dt_new(p) = min(dt_old(p), dist(p, added_pts))`, only a horizontal slice around
+    the added points plus `pad = ceil(max_cand_d) + 2` can decrease for any active candidate.
+    Returns the affected horizontal interval `[loc_x0, loc_x1)`.
+    """
+    if not added_pts:
+        return (0, 0)
+    h_s, w_s = dt.shape
+    min_x = min(int(xs.min()) for _, xs in added_pts if xs.size > 0)
+    max_x = max(int(xs.max()) for _, xs in added_pts if xs.size > 0)
+    pad = min(w_s, max(4, int(np.ceil(min(max_cand_d, float(w_s)))) + 2))
+    loc_x0 = max(0, min_x - pad)
+    loc_x1 = min(w_s, max_x + pad + 1)
+    loc_mask = np.ones((h_s, loc_x1 - loc_x0), dtype=np.uint8)
+    for ys, xs in added_pts:
+        loc_mask[ys, xs - loc_x0] = 0
+    dt_add = cv2.distanceTransform(loc_mask, cv2.DIST_L2, 5)
+    np.minimum(dt[:, loc_x0:loc_x1], dt_add, out=dt[:, loc_x0:loc_x1])
+    return (loc_x0, loc_x1)
+
+
 def _assign_outer_margin_band(
     direction: int,
     sys: System,
@@ -150,21 +193,33 @@ def _assign_outer_margin_band(
                 candidates.append(lbl)
 
     mask_sys = owner_of_lbl[sub_lbl] == sys_idx
+    comp_pts: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for lbl in candidates:
+        cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
+        r0 = max(0, cy - y_a)
+        r1 = min(y_b - y_a, cy + ch - y_a)
+        c0 = max(0, cx)
+        c1 = min(page_w, cx + cw)
+        ys, xs = np.where(sub_lbl[r0:r1, c0:c1] == lbl)
+        if len(ys) > 0:
+            comp_pts[lbl] = (ys + r0, xs + c0)
+    dt = cv2.distanceTransform((~mask_sys).astype(np.uint8), cv2.DIST_L2, 5)
+    d_cache: dict[int, float] = {}
+    upd_x0, upd_x1 = 0, page_w
     while candidates:
-        dt = cv2.distanceTransform((~mask_sys).astype(np.uint8), cv2.DIST_L2, 5)
         changed = False
         remaining: list[int] = []
+        added_pts: list[tuple[np.ndarray, np.ndarray]] = []
         for lbl in candidates:
-            cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
-            r0 = max(0, cy - y_a)
-            r1 = min(y_b - y_a, cy + ch - y_a)
-            c0 = max(0, cx)
-            c1 = min(page_w, cx + cw)
-            ys, xs = np.where(sub_lbl[r0:r1, c0:c1] == lbl)
-            if len(ys) == 0:
+            pts = comp_pts.get(lbl)
+            if pts is None:
                 remaining.append(lbl)
                 continue
-            d = float(np.percentile(dt[ys + r0, xs + c0], 25))
+            ys, xs = pts
+            cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
+            if lbl not in d_cache or (cx < upd_x1 and (cx + cw) > upd_x0):
+                d_cache[lbl] = _fast_p25(dt[ys, xs])
+            d = d_cache[lbl]
             in_bn_zone = (
                 direction < 0
                 and cx >= sys.staff_x0 - 1.0 * s
@@ -174,13 +229,14 @@ def _assign_outer_margin_band(
             )
             if d <= max_dist or in_bn_zone:
                 owner_of_lbl[lbl] = sys_idx
-                mask_sys[ys + r0, xs + c0] = True
+                added_pts.append((ys, xs))
                 changed = True
             else:
                 remaining.append(lbl)
         candidates = remaining
-        if not changed:
+        if not changed or not candidates:
             break
+        upd_x0, upd_x1 = _update_dt_incremental(dt, added_pts, max_dist + 4.0)
 
     for lbl in candidates:
         owner_of_lbl[lbl] = -1
@@ -271,19 +327,27 @@ def compute_page_staff_ownership(
 
         mask_prev = owner_of_lbl[sub_lbl] == (k - 1)
         mask_curr = owner_of_lbl[sub_lbl] == k
+        dt_prev = cv2.distanceTransform((~mask_prev).astype(np.uint8), cv2.DIST_L2, 5)
+        dt_curr = cv2.distanceTransform((~mask_curr).astype(np.uint8), cv2.DIST_L2, 5)
+        dp_cache: dict[int, float] = {}
+        dc_cache: dict[int, float] = {}
+        p_x0, p_x1 = 0, w
+        c_x0, c_x1 = 0, w
 
         while unassigned:
-            dt_prev = cv2.distanceTransform((~mask_prev).astype(np.uint8), cv2.DIST_L2, 5)
-            dt_curr = cv2.distanceTransform((~mask_curr).astype(np.uint8), cv2.DIST_L2, 5)
             scored: list[tuple[float, int, int]] = []
             for lbl in unassigned:
                 ys, xs = comp_pts[lbl]
                 if len(ys) == 0:
                     scored.append((1e9, k, lbl))
                     continue
-                dp = float(np.percentile(dt_prev[ys, xs], 25))
-                dc = float(np.percentile(dt_curr[ys, xs], 25))
                 cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
+                if lbl not in dp_cache or (cx < p_x1 and (cx + cw) > p_x0):
+                    dp_cache[lbl] = _fast_p25(dt_prev[ys, xs])
+                if lbl not in dc_cache or (cx < c_x1 and (cx + cw) > c_x0):
+                    dc_cache[lbl] = _fast_p25(dt_curr[ys, xs])
+                dp = dp_cache[lbl]
+                dc = dc_cache[lbl]
                 in_bn_zone = (
                     cx >= curr_sys.staff_x0 - 1.0 * s
                     and (cx + cw) <= curr_sys.staff_x0 + 3.0 * s
@@ -298,18 +362,25 @@ def compute_page_staff_ownership(
             scored.sort(key=lambda item: (item[0], item[2]))
             cutoff = scored[0][0] + 1.5
             assigned_set: set[int] = set()
+            added_prev: list[tuple[np.ndarray, np.ndarray]] = []
+            added_curr: list[tuple[np.ndarray, np.ndarray]] = []
             for d, own, lbl in scored:
                 if d <= cutoff or not assigned_set:
                     owner_of_lbl[lbl] = own
-                    ys, xs = comp_pts[lbl]
                     if own == k - 1:
-                        mask_prev[ys, xs] = True
+                        added_prev.append(comp_pts[lbl])
                     else:
-                        mask_curr[ys, xs] = True
+                        added_curr.append(comp_pts[lbl])
                     assigned_set.add(lbl)
                 else:
                     break
             unassigned = [lbl for lbl in unassigned if lbl not in assigned_set]
+            if not unassigned:
+                break
+            max_rem_p = max(dp_cache.get(lbl, 0.0) for lbl in unassigned)
+            max_rem_c = max(dc_cache.get(lbl, 0.0) for lbl in unassigned)
+            p_x0, p_x1 = _update_dt_incremental(dt_prev, added_prev, max_rem_p)
+            c_x0, c_x1 = _update_dt_incremental(dt_curr, added_curr, max_rem_c)
 
     # 4 & 5. Above S_0 and below S_{K-1}
     _assign_outer_margin_band(-1, page_systems[0], 0, labels, stats, owner_of_lbl, h, w)
