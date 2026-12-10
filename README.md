@@ -6,6 +6,26 @@ held note, or the end of a movement). It keeps the original engraving: it cuts t
 barlines and rearranges them, and never re-engraves. The app logic is rule-based image processing
 with no AI. AI tools are used only to build, review, and improve the code.
 
+## How to run
+From the repository root, run Page Turner on a single PDF in auto mode:
+
+- **Windows (PowerShell, using the repo `.venv` directly):**
+  ```powershell
+  .venv\Scripts\python.exe -m pageturner.cli "C:\path\to\part.pdf" --out-dir out\my_part
+  ```
+- **Or with the virtualenv activated (macOS / Linux / Windows):**
+  ```bash
+  pageturner "/path/to/part.pdf" --out-dir out/my_part
+  ```
+  (First-time setup inside a fresh virtualenv: `pip install -e .`)
+
+This writes the repaginated iPad PDF (`<name>_ipad.pdf`), turn report (`<name>_report.md` / `.json`),
+and analysis cache (`<name>.pageturner.json`) into the `--out-dir` folder.
+
+Optional flags:
+- `--fixes path\to\part.fixes.txt` (or place `<name>.fixes.txt` next to the PDF or output) to force/block turns or override tempos.
+- `--turns "51,78,132"` for manual page-start bar numbers.
+
 ## Status (Dec 7 2026)
 - Spec v0.1 written (`SPEC.md`).
 - Prototype (outside this repo) found the staff lines and barlines on the Brahms Op. 25 violin part,
