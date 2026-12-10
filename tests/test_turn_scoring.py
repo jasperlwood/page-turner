@@ -22,7 +22,13 @@ from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
 from pageturner.tempo import quarter_bpm_to_beat_bpm, resolve_tempo_from_words
-from pageturner.turns import MinimumLinesPerPageError, build_turn_candidates, plan_pages
+from pageturner.turns import (
+    MinimumLinesPerPageError,
+    TurnPlacementError,
+    build_turn_candidates,
+    plan_pages,
+    verify_turns_inside_silence,
+)
 
 
 def _draw_cue_clef(page: pymupdf.Page, cx: float, y0: float, s_pt: float, clef: str) -> float:
@@ -452,6 +458,52 @@ def _render_vector_score_pdf(
                         fill=(0, 0, 0),
                         color=(0, 0, 0),
                     )
+                elif kind == "high_ledger_note_then_curved_rests":
+                    # High ledger note on beat 1 + curved eighth rest + two curved quarter rests (2.5b rests)
+                    nx = bx0 + 0.12 * bar_w
+                    ny = y0 - 2.5 * s_pt
+                    for ld_off in (-1.0, -2.0):
+                        page.draw_line(
+                            (nx - 4.8, y0 + ld_off * s_pt),
+                            (nx + 4.8, y0 + ld_off * s_pt),
+                            color=(0, 0, 0),
+                            width=0.75,
+                        )
+                    page.draw_oval(
+                        pymupdf.Rect(nx - 2.4, ny - 1.7, nx + 2.4, ny + 1.7),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    page.draw_line((nx - 2.2, ny), (nx - 2.2, y0 + 1.8 * s_pt), color=(0, 0, 0), width=0.85)
+                    # Curved eighth rest (dot + wide diagonal slash spanning ~[1.2s..3.0s])
+                    er_x = bx0 + 0.34 * bar_w
+                    page.draw_oval(
+                        pymupdf.Rect(er_x - 0.38 * s_pt, y0 + 1.24 * s_pt, er_x - 0.02 * s_pt, y0 + 1.62 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    er_s = page.new_shape()
+                    er_s.draw_polyline([
+                        pymupdf.Point(er_x - 0.04 * s_pt, y0 + 1.48 * s_pt),
+                        pymupdf.Point(er_x + 0.62 * s_pt, y0 + 1.24 * s_pt),
+                        pymupdf.Point(er_x + 0.08 * s_pt, y0 + 2.86 * s_pt),
+                    ])
+                    er_s.finish(color=(0, 0, 0), width=0.85)
+                    er_s.commit()
+                    # Two realistic engraved curved/zigzag quarter rests spanning [0.55s..3.40s]
+                    for qr_frac in (0.56, 0.80):
+                        qr_x = bx0 + qr_frac * bar_w
+                        qr_s = page.new_shape()
+                        qr_s.draw_polyline([
+                            pymupdf.Point(qr_x - 0.35 * s_pt, y0 + 0.56 * s_pt),
+                            pymupdf.Point(qr_x + 0.46 * s_pt, y0 + 1.22 * s_pt),
+                            pymupdf.Point(qr_x - 0.44 * s_pt, y0 + 1.95 * s_pt),
+                            pymupdf.Point(qr_x + 0.44 * s_pt, y0 + 2.65 * s_pt),
+                            pymupdf.Point(qr_x - 0.25 * s_pt, y0 + 3.05 * s_pt),
+                            pymupdf.Point(qr_x + 0.16 * s_pt, y0 + 3.38 * s_pt),
+                        ])
+                        qr_s.finish(color=(0, 0, 0), width=1.0)
+                        qr_s.commit()
 
                 if spec.get("double_bar"):
                     # Engraving double barline at right bar edge
@@ -1196,3 +1248,149 @@ def test_four_line_page_beats_bad_turn_when_improving_grade(tmp_path: Path) -> N
     assert rep["turns"][0]["turn_grade"] == "good"
     assert rep["pages"][0]["line_count"] == 4
     assert rep["pages"][0]["scale"] == 1.0
+
+
+def test_cut_inside_silence_check_fails_loudly_no_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any auto page starting with a played note then rests fails TurnPlacementError (exit 9, no PDF)."""
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(12)]
+    specs[5][0] = {"kind": "note_then_rest_3"}  # bar 21: beat-1 played note followed by 3b rests
+
+    pdf_path = tmp_path / "fail_before_note_then_rest.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    cands = build_turn_candidates(systems, movements, Config())
+    # Bar 20 is right before bar 21 (played note then rests)
+    c_before_21 = next(c for c in cands if c.cut_after_bar == 20)
+    assert c_before_21.next_starts_note_then_rest is True
+
+    def _to_slices(syss):
+        return [
+            LineSlice(
+                orig_page=s.orig_page,
+                orig_system=s.orig_system,
+                global_system_index=s.global_index,
+                movement_index=s.movement_index,
+                x_start=s.staff_x0,
+                x_end=s.staff_x1,
+                staff_x0=s.staff_x0,
+                staff_x1=s.staff_x1,
+                crop_y0=s.crop_y0,
+                crop_y1=s.crop_y1,
+                line_ys=s.line_ys,
+                staff_space=s.staff_space,
+                bar_start=s.first_bar,
+                bar_end=s.last_bar,
+            )
+            for s in syss
+        ]
+
+    bad_plans = [
+        PagePlan(
+            output_page=1,
+            include_title=False,
+            scale=1.0,
+            system_gap_px=20.0,
+            lines=_to_slices(systems[:5]),
+            turn_after=c_before_21,
+        ),
+        PagePlan(
+            output_page=2,
+            include_title=False,
+            scale=1.0,
+            system_gap_px=20.0,
+            lines=_to_slices(systems[5:]),
+            turn_after=None,
+        ),
+    ]
+    with pytest.raises(TurnPlacementError, match="bar 21"):
+        verify_turns_inside_silence(bad_plans, systems, movements)
+
+    import pageturner.cli as cli_mod
+
+    monkeypatch.setattr(
+        cli_mod,
+        "plan_pages",
+        lambda pages_in, systems_in, movements_in, cfg=None, fixes=None, dp_diagnostics_out=None: bad_plans,
+    )
+    out_err = tmp_path / "out_turn_err"
+    with pytest.raises(TurnPlacementError):
+        run_pipeline(pdf_path, out_dir=out_err, dpi="auto")
+    assert list(out_err.glob("*.pdf")) == []
+
+    out_cli = tmp_path / "out_turn_cli"
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_cli)])
+    assert rc == 9
+    assert list(out_cli.glob("*.pdf")) == []
+
+
+def test_high_ledger_note_and_curved_rests_places_cut_after_note(tmp_path: Path) -> None:
+    """High ledger-line note + curved eighth/quarter rests is detected and cut AFTER the note, never before."""
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    # Bar 29 (line 8 bar 1): high ledger note on beat 1 + curved eighth/quarter rests
+    specs[7][0] = {"kind": "high_ledger_note_then_curved_rests"}
+    specs[7][1] = {"kind": "whole_rest"}
+    specs[7][2] = {"kind": "whole_rest"}
+
+    pdf_path = tmp_path / "high_ledger_curved_rests.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    m29 = systems[7].measures[0]
+    assert m29.note_count >= 1
+    assert m29.leading_rest_beats == 0.0
+    assert m29.trailing_rest_beats >= 1.5
+    assert m29.has_pickup_in_last_beat is False
+
+    cands = build_turn_candidates(systems, movements, Config())
+    cand_by_bar = {c.cut_after_bar: c for c in cands if c.cut_after_bar > 0}
+    assert cand_by_bar[28].next_starts_note_then_rest is True
+    assert cand_by_bar[29].combined_rest_beats >= 9.0
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_high_curved", dpi="auto")
+    assert rep["turns"][0]["cut_after_bar"] in (29, 30, 31)
+    assert rep["turns"][0]["cut_after_bar"] != 28
+    assert Path(rep["output_pdf"]).is_file()
+
+
+def test_dp_diagnostics_and_poor_or_bad_alternatives_reported(tmp_path: Path) -> None:
+    """DP reports full/short/4-line/shrunk candidates scored and +/-1-page why_lost for poor/bad turns."""
+    # Continuous playing across 16 systems with one whole-bar rest (2.4s, 'poor') on line 5
+    # and one weak short_rest on line 9 -> exercises full, short, 4-line, and +/-1-page reporting.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(16)]
+    specs[4][3] = {"kind": "whole_rest"}
+    specs[8][3] = {"kind": "short_rest"}
+
+    pdf_path = tmp_path / "dp_diag_poor_bad.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_dp_diag", dpi="auto")
+    diag = rep["dp_diagnostics"]
+    assert diag["transitions_scored"] > 0
+    assert diag["full_100_scored"] > 0
+    assert diag["four_line_scored"] > 0
+    assert diag["short_100_scored"] > 0
+
+    # Because no 'good' (>=4.5s) turn exists anywhere in this part, Turn 1 is bad/poor and has +/-1-page info
+    pb_alts = rep["poor_or_bad_alternatives"]
+    assert len(pb_alts) >= 1
+    first_pb = pb_alts[0]
+    assert first_pb["turn_grade"] in ("poor", "bad")
+    assert first_pb["best_alternative"] is not None
+    assert first_pb["best_alternative"]["why_lost"]
+
+    md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
+    assert "DP candidates scored:" in md_text
+    assert "## Poor & Bad Turn Alternatives (±1 Page)" in md_text
+    assert first_pb["best_alternative"]["fix_directive"] in md_text
+
+    # Also confirm shrunk candidates are scored whenever shrinking to reach a better grade is evaluated
+    specs_sh = [[{"kind": "busy"} for _ in range(4)] for _ in range(16)]
+    specs_sh[9][2] = {"kind": "whole_rest"}
+    specs_sh[9][3] = {"kind": "whole_rest"}
+    pdf_sh = tmp_path / "dp_diag_shrink.pdf"
+    _render_vector_score_pdf(pdf_sh, specs_sh, systems_per_page=8, time_sig="4/4")
+    rep_sh = run_pipeline(pdf_sh, out_dir=tmp_path / "out_dp_shrink", dpi="auto")
+    assert rep_sh["dp_diagnostics"]["shrunk_scored"] > 0

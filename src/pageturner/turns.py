@@ -26,6 +26,22 @@ class MinimumLinesPerPageError(ValueError):
     """Raised when a layout would produce a page with fewer than `min_lines_without_scaling` lines."""
 
 
+class TurnPlacementError(ValueError):
+    """Raised when an automatic page turn lands immediately before a played note followed by rests."""
+
+
+def starts_with_played_note_then_rests(m: Measure) -> bool:
+    """Return True if measure `m` opens with a played note followed by significant rests."""
+    if m.is_full_rest_bar or m.has_multibar_rest or m.is_cue_rest:
+        return False
+    return bool(
+        m.note_count >= 1
+        and m.leading_rest_beats < 0.25
+        and not m.has_pickup_in_last_beat
+        and m.trailing_rest_beats >= max(1.0, 0.5 * float(m.beats_per_bar))
+    )
+
+
 def _effective_trailing_beats(m: Measure) -> float:
     if m.has_multibar_rest and m.trailing_rest_beats <= 0.0:
         return float(m.beats_per_bar * max(2, m.multibar_count))
@@ -490,11 +506,24 @@ def build_turn_candidates(
             and prev_m.movement_index == m.movement_index
             and (prev_m.is_full_rest_bar or prev_m.has_multibar_rest or prev_m.has_whole_rest or prev_m.is_cue_rest)
         )
+        same_mvt_next = (
+            next_m
+            if (next_m is not None and next_m.movement_index == sys.movement_index)
+            else None
+        )
+        next_starts_note_then_rest = bool(
+            same_mvt_next is not None
+            and not is_piece_end
+            and not is_mvt_end
+            and starts_with_played_note_then_rests(same_mvt_next)
+        )
+        if next_starts_note_then_rest and "next_starts_note_then_rest" not in flags:
+            flags = tuple(list(flags) + ["next_starts_note_then_rest"])
         is_good_rest_turn = bool(
             is_piece_end
             or is_mvt_end
             or is_req
-            or grade_rank >= 2
+            or (grade_rank >= 2 and not next_starts_note_then_rest)
         )
         matched_bl = min(
             sys.barlines,
@@ -540,6 +569,7 @@ def build_turn_candidates(
                 turn_grade=grade_lbl,
                 grade_rank=grade_rank,
                 tempo_bpm=float(getattr(m, "tempo_bpm", cfg.default_tempo_bpm) or cfg.default_tempo_bpm),
+                next_starts_note_then_rest=next_starts_note_then_rest,
             )
         )
 
@@ -792,8 +822,9 @@ def _run_dp_pass(
     cfg: Config,
     strict_100: bool,
     fixes: ResolvedFixes | None = None,
-) -> tuple[list[int], dict[int, float], dict[int, float]] | None:
-    """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at) or None."""
+    bypass_penalties_for_forced: bool = True,
+) -> tuple[list[int], dict[int, float], dict[int, float], float, dict[str, int]] | None:
+    """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at, total_score, stats) or None."""
     n_c = len(candidates)
     n_sys = len(all_systems)
     next_req_after, req_set, forbidden_set, locked_jump = _build_fix_constraints(
@@ -940,6 +971,13 @@ def _run_dp_pass(
                     full_lines_100[ii] = n_l
                 if kk != n_c - 1 and kk in forbidden_set and kk != locked_jump.get(ii, -1):
                     continue
+                if (
+                    kk != n_c - 1
+                    and ck.next_starts_note_then_rest
+                    and kk not in req_set
+                    and kk != locked_jump.get(ii, -1)
+                ):
+                    continue
                 is_single_k = (ii == 0) and ck.is_piece_end
                 if n_l < cfg.min_lines_without_scaling and not is_single_k:
                     continue
@@ -987,12 +1025,23 @@ def _run_dp_pass(
         c_end = candidates[j]
         is_single_span = (i == 0) and c_end.is_piece_end
         is_forced = (i in req_set) or (j in req_set) or (i in locked_jump)
+        bypass_rules = bool(is_forced and bypass_penalties_for_forced)
 
         if no_shrink and scale < 1.0 - 1e-6:
             return None
 
+        # Cut-inside-silence invariant: never take an unforced interior cut right before
+        # a bar that starts with a played note followed by rests.
+        if (
+            not bypass_rules
+            and not c_end.is_piece_end
+            and not c_end.is_movement_end
+            and c_end.next_starts_note_then_rest
+        ):
+            return None
+
         # Hard minimum 4-lines-per-page rule (no <4-line pages anywhere in auto mode)
-        if n_lines < cfg.min_lines_without_scaling and not is_single_span and not is_forced:
+        if n_lines < cfg.min_lines_without_scaling and not is_single_span and not bypass_rules:
             return None
 
         page_ok_shrink = next_page_num in ok_shrink_pages
@@ -1000,7 +1049,7 @@ def _run_dp_pass(
         if (
             not c_end.is_piece_end
             and not c_end.is_movement_end
-            and not is_forced
+            and not bypass_rules
             and scale >= 1.0 - 1e-6
         ):
             eff_full = effective_full_100[i]
@@ -1020,7 +1069,7 @@ def _run_dp_pass(
                     return None
             short_pen = _empty_line_cost(empty_lines)
 
-        stub_pen = 0.0 if is_forced else _fast_stub_penalty(c_start, c_end, n_lines)
+        stub_pen = 0.0 if bypass_rules else _fast_stub_penalty(c_start, c_end, n_lines)
 
         if scale < 1.0 - 1e-6:
             if page_ok_shrink:
@@ -1036,12 +1085,12 @@ def _run_dp_pass(
                 )
                 if c_end.is_piece_end or c_end.is_movement_end:
                     # Prefer 100% split if one exists with >= 4 lines; never shrink continuous no-rest spans
-                    if not is_forced:
+                    if not bypass_rules:
                         if _has_valid_100_split(i, j):
                             return None
                         if n_lines >= 2 * cfg.min_lines_without_scaling and not has_interior_rest:
                             return None
-                elif not is_forced:
+                elif not bypass_rules:
                     # Allow shrinking slightly below 100% whenever full 100% pages have only
                     # poor/bad turns (< "good") AND shrinking improves the turn by >= 1 whole grade.
                     full_gr = best_full_grade_100_at[i]
@@ -1067,6 +1116,28 @@ def _run_dp_pass(
             + fill_bonus
             + cfg.penalty_page_count
         )
+
+    dp_stats: dict[str, int] = {
+        "transitions_evaluated": 0,
+        "transitions_scored": 0,
+        "full_100_scored": 0,
+        "short_100_scored": 0,
+        "four_line_scored": 0,
+        "shrunk_scored": 0,
+    }
+
+    def _record_dp_stat(i_idx: int, n_l_val: int, scale_val: float) -> None:
+        dp_stats["transitions_scored"] += 1
+        if scale_val < 1.0 - 1e-6:
+            dp_stats["shrunk_scored"] += 1
+        else:
+            half_cut_i = int(cfg.half_empty_max_frac * effective_full_100[i_idx])
+            if n_l_val <= half_cut_i:
+                dp_stats["short_100_scored"] += 1
+            else:
+                dp_stats["full_100_scored"] += 1
+            if n_l_val == cfg.min_lines_without_scaling:
+                dp_stats["four_line_scored"] += 1
 
     # Fast 1D DP when page-number-specific `ok to shrink page <n>` is absent
     if not ok_shrink_pages:
@@ -1094,6 +1165,7 @@ def _run_dp_pass(
                 if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
                     break
                 fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
+                dp_stats["transitions_evaluated"] += 1
                 if not fits:
                     if i not in locked_jump and n_l > 15:
                         break
@@ -1102,6 +1174,7 @@ def _run_dp_pass(
                 trans = _score_transition(i, j, 0, n_l, scale)
                 if trans is None:
                     continue
+                _record_dp_stat(i, n_l, scale)
                 cand_val = dp[i] + trans
                 if cand_val > dp[j]:
                     dp[j] = cand_val
@@ -1119,7 +1192,7 @@ def _run_dp_pass(
             path.append(cur)
             cur = prev[cur]
         path.reverse()
-        return (path, best_scale_at, best_gap_at)
+        return (path, best_scale_at, best_gap_at, float(dp[end_idx]), dp_stats)
 
     # Sparse 2D DP keyed by `(page_count_so_far, cand_idx)` so `ok to shrink page <n>` targets exact page `<n>`
     max_pages = max(max(ok_shrink_pages) + 4, n_sys + 4)
@@ -1149,6 +1222,7 @@ def _run_dp_pass(
                 if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
                     break
                 fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
+                dp_stats["transitions_evaluated"] += 1
                 if not fits:
                     if i not in locked_jump and n_l > 15:
                         break
@@ -1157,6 +1231,7 @@ def _run_dp_pass(
                 trans = _score_transition(i, j, next_page_num, n_l, scale)
                 if trans is None:
                     continue
+                _record_dp_stat(i, n_l, scale)
                 cand_val = base_val + trans
                 nxt_layer = layers[next_page_num]
                 if j not in nxt_layer or cand_val > nxt_layer[j]:
@@ -1189,7 +1264,7 @@ def _run_dp_pass(
         gap_by_end[cur_i] = gp
         cur_state = (prev_p, prev_i)
     path.reverse()
-    return (path, scale_by_end, gap_by_end)
+    return (path, scale_by_end, gap_by_end, float(best_end_score), dp_stats)
 
 
 def _compute_alternatives_for_span(
@@ -1209,7 +1284,7 @@ def _compute_alternatives_for_span(
     hi = min(len(candidates) - 1, i_end + 18)
     for k in range(lo, hi):
         ck = candidates[k]
-        if k == i_end or ck.is_piece_end:
+        if k == i_end or ck.is_piece_end or ck.next_starts_note_then_rest:
             continue
         if (ck.movement_index, ck.cut_after_bar) == (c_end.movement_index, c_end.cut_after_bar):
             continue
@@ -1228,6 +1303,197 @@ def _compute_alternatives_for_span(
     return [t[3] for t in ranked[:2]]
 
 
+def _analyze_poor_or_bad_alternative(
+    all_systems: list[System],
+    candidates: list[TurnCandidate],
+    movements: list[Movement],
+    i_start: int,
+    i_end: int,
+    chosen_turn_indices: set[int],
+    chosen_pages: int,
+    chosen_total_score: float,
+    chosen_bad_count: int,
+    page_h: float,
+    cfg: Config,
+    fixes: ResolvedFixes | None,
+) -> dict | None:
+    """Find the best unchosen same-movement alternative within +/- 1 page for a `poor`/`bad` turn and explain why it lost."""
+    c_start = candidates[i_start]
+    c_end = candidates[i_end]
+    if c_end.grade_rank > 1 or c_end.is_piece_end or c_end.is_movement_end:
+        return None
+
+    mvt_label_map = {m.index: m.label for m in movements}
+    forbidden_cuts = fixes.forbidden_cuts if fixes is not None else set()
+    window = cfg.target_lines_per_page
+
+    pool = [
+        ck
+        for ck in candidates[1:-1]
+        if ck.index != i_end
+        and ck.index not in chosen_turn_indices
+        and ck.movement_index == c_end.movement_index
+        and not ck.is_movement_end
+        and not ck.is_piece_end
+        and not ck.next_starts_note_then_rest
+        and (ck.movement_index, ck.cut_after_bar) not in forbidden_cuts
+        and abs(ck.global_system_index - c_end.global_system_index) <= window
+    ]
+    if not pool:
+        return None
+
+    better_grade = [ck for ck in pool if ck.grade_rank > c_end.grade_rank]
+    search_pool = better_grade if better_grade else [
+        ck for ck in pool if ck.silence_seconds > c_end.silence_seconds + 0.05 or ck.score > c_end.score + 5.0
+    ]
+    no_higher_grade = not bool(better_grade)
+    if not search_pool:
+        search_pool = pool
+
+    search_pool.sort(
+        key=lambda ck: (
+            ck.grade_rank,
+            round(ck.silence_seconds, 2),
+            round(ck.score, 2),
+            -abs(ck.global_system_index - c_end.global_system_index),
+        ),
+        reverse=True,
+    )
+    alt = search_pool[0]
+    m_lbl = mvt_label_map.get(alt.movement_index, str(alt.movement_index))
+    sys_offset = alt.global_system_index - c_end.global_system_index
+
+    # Check direct single-page span from c_start to alt (when alt follows c_start)
+    direct_lines = 0
+    direct_scale_pct = 0.0
+    direct_fits = False
+    direct_note = ""
+    if alt.index > i_start:
+        dir_slices = _slice_system_span(all_systems, c_start, alt)
+        direct_lines = len(dir_slices)
+        if dir_slices:
+            fits_d, sc_d, _ = compute_page_fit(dir_slices, page_h, cfg, title_height_px=0.0)
+            direct_fits = bool(fits_d)
+            direct_scale_pct = round(sc_d * 100.0, 1)
+            if direct_lines < cfg.min_lines_without_scaling:
+                direct_note = f"direct page would have only {direct_lines} lines (< {cfg.min_lines_without_scaling}-line hard min)"
+            elif not fits_d:
+                direct_note = f"direct page needs {direct_lines} lines (~{direct_scale_pct:.1f}% < {int(round(cfg.min_scale * 100))}% scale floor)"
+            elif sc_d < 1.0 - 1e-6:
+                direct_note = f"direct page fits at {direct_lines} lines ({direct_scale_pct:.1f}% scale)"
+            else:
+                direct_note = f"direct page fits at {direct_lines} lines (100% scale)"
+        else:
+            direct_note = "direct page slice is empty"
+    else:
+        direct_note = f"lies {-sys_offset} lines earlier on previous page"
+
+    # Evaluate exact whole-part DP outcome under strict auto rules first (no unearned penalty bypass)
+    if fixes is not None:
+        forced_fixes = ResolvedFixes(
+            source_name=fixes.source_name,
+            applied_lines=fixes.applied_lines,
+            forced_cuts=set(fixes.forced_cuts) | {(alt.movement_index, alt.cut_after_bar)},
+            forbidden_cuts=set(fixes.forbidden_cuts),
+            locked_pages=fixes.locked_pages,
+            ok_to_shrink_pages=set(fixes.ok_to_shrink_pages),
+            no_shrink=fixes.no_shrink,
+            tempo_overrides=dict(fixes.tempo_overrides),
+            forced_reasons=dict(fixes.forced_reasons),
+        )
+    else:
+        forced_fixes = ResolvedFixes(
+            source_name="alternative_eval",
+            applied_lines=[],
+            forced_cuts={(alt.movement_index, alt.cut_after_bar)},
+            forbidden_cuts=set(),
+            locked_pages=[],
+            ok_to_shrink_pages=set(),
+            no_shrink=False,
+        )
+
+    alt_dp = _run_dp_pass(
+        all_systems,
+        candidates,
+        page_h,
+        cfg,
+        strict_100=False,
+        fixes=forced_fixes,
+        bypass_penalties_for_forced=False,
+    )
+    reasons_lost: list[str] = []
+    if no_higher_grade:
+        reasons_lost.append(
+            f"no higher-grade turn exists within +/- {window} lines ({alt.turn_grade} vs {c_end.turn_grade})"
+        )
+    if direct_note:
+        reasons_lost.append(direct_note)
+
+    if alt_dp is not None:
+        alt_path, alt_scales, _, alt_total_score, _ = alt_dp
+        alt_pages = len(alt_path) - 1
+        alt_bad_count = sum(
+            1
+            for k_idx in alt_path[1:-1]
+            if candidates[k_idx].grade_rank == 0 and not candidates[k_idx].is_movement_end
+        )
+        alt_shrunk = sum(1 for k_idx in alt_path[1:] if alt_scales.get(k_idx, 1.0) < 1.0 - 1e-6)
+        delta_score = alt_total_score - chosen_total_score
+        detail_bits: list[str] = []
+        if alt_pages != chosen_pages:
+            detail_bits.append(f"{alt_pages} pages vs {chosen_pages}")
+        if alt_bad_count > chosen_bad_count:
+            detail_bits.append(f"{alt_bad_count} bad turns vs {chosen_bad_count}")
+        if alt_shrunk > 0:
+            detail_bits.append(f"{alt_shrunk} shrunk page(s)")
+        extra = f" ({', '.join(detail_bits)})" if detail_bits else ""
+        reasons_lost.append(
+            f"whole-part DP totals {alt_total_score:.0f} vs {chosen_total_score:.0f} ({delta_score:+.0f}){extra}"
+        )
+    else:
+        forced_dp = _run_dp_pass(
+            all_systems,
+            candidates,
+            page_h,
+            cfg,
+            strict_100=False,
+            fixes=forced_fixes,
+            bypass_penalties_for_forced=True,
+        )
+        if forced_dp is None:
+            reasons_lost.append(
+                "infeasible in whole-part DP (violates >=4-line minimum or >=90% scale floor)"
+            )
+        else:
+            f_path, f_scales, _, f_score, _ = forced_dp
+            f_pages = len(f_path) - 1
+            f_shrunk = sum(1 for k_idx in f_path[1:] if f_scales.get(k_idx, 1.0) < 1.0 - 1e-6)
+            reasons_lost.append(
+                f"blocked by auto half-empty/shrink guard (only reachable via forced fix: "
+                f"{f_pages} pages vs {chosen_pages}, {f_shrunk} shrunk, score {f_score:.0f} vs {chosen_total_score:.0f})"
+            )
+
+    return {
+        "movement_index": alt.movement_index,
+        "movement_label": m_lbl,
+        "orig_page": alt.orig_page,
+        "orig_system": alt.orig_system,
+        "cut_after_bar": alt.cut_after_bar,
+        "mid_line": bool(alt.mid_line),
+        "sys_offset_lines": int(sys_offset),
+        "silence_seconds": round(float(alt.silence_seconds), 2),
+        "combined_rest_beats": round(float(alt.combined_rest_beats), 2),
+        "turn_grade": alt.turn_grade,
+        "score": round(float(alt.score), 2),
+        "reason": alt.reason,
+        "direct_lines": int(direct_lines),
+        "direct_scale_pct": float(direct_scale_pct),
+        "direct_fits": bool(direct_fits),
+        "why_lost": "; ".join(reasons_lost),
+        "fix_directive": f"turn after {m_lbl}:{alt.cut_after_bar}",
+    }
+
+
 def _plan_auto_segment(
     all_systems: list[System],
     sub_systems: list[System],
@@ -1235,6 +1501,7 @@ def _plan_auto_segment(
     page_h: float,
     cfg: Config,
     fixes: ResolvedFixes | None = None,
+    dp_diagnostics_out: dict[str, int] | None = None,
 ) -> list[PagePlan]:
     """Plan pages for `sub_systems`, strongly preferring 100%-scale solutions."""
     if not sub_systems:
@@ -1262,7 +1529,19 @@ def _plan_auto_segment(
             + ")."
         )
 
-    path, best_scale_at, best_gap_at = dp_res
+    path, best_scale_at, best_gap_at, chosen_total_score, dp_stats = dp_res
+    if dp_diagnostics_out is not None:
+        for k_s, v_s in dp_stats.items():
+            dp_diagnostics_out[k_s] = dp_diagnostics_out.get(k_s, 0) + int(v_s)
+
+    chosen_turn_indices = set(path[1:-1])
+    chosen_pages = len(path) - 1
+    chosen_bad_count = sum(
+        1
+        for k_idx in path[1:-1]
+        if candidates[k_idx].grade_rank == 0 and not candidates[k_idx].is_movement_end
+    )
+
     plans: list[PagePlan] = []
     for p_idx in range(len(path) - 1):
         i_start = path[p_idx]
@@ -1290,6 +1569,7 @@ def _plan_auto_segment(
             )
         turn_obj: TurnCandidate | None = None
         alts: list[TurnCandidate] = []
+        best_win_alt: dict | None = None
         if not cj.is_piece_end:
             turn_obj = cj
             if fixes is not None:
@@ -1300,6 +1580,21 @@ def _plan_auto_segment(
             alts = _compute_alternatives_for_span(
                 all_systems, candidates, i_start, i_end, len(slices), page_h, cfg
             )
+            if cj.grade_rank <= 1 and not cj.is_movement_end:
+                best_win_alt = _analyze_poor_or_bad_alternative(
+                    all_systems,
+                    candidates,
+                    movements,
+                    i_start,
+                    i_end,
+                    chosen_turn_indices,
+                    chosen_pages,
+                    chosen_total_score,
+                    chosen_bad_count,
+                    page_h,
+                    cfg,
+                    fixes,
+                )
         plans.append(
             PagePlan(
                 output_page=out_p_no,
@@ -1311,6 +1606,7 @@ def _plan_auto_segment(
                 scale_reason=reason_str,
                 runner_up=alts[0] if alts else None,
                 alternatives=alts,
+                best_window_alternative=best_win_alt,
             )
         )
     return plans
@@ -1322,6 +1618,7 @@ def plan_pages(
     movements: list[Movement],
     cfg: Config = Config(),
     fixes: ResolvedFixes | None = None,
+    dp_diagnostics_out: dict[str, int] | None = None,
 ) -> list[PagePlan]:
     """Run deterministic DP over turn candidates to produce optimal output pages."""
     if not systems:
@@ -1330,7 +1627,15 @@ def plan_pages(
     music_pages = [p for p in pages if not p.is_title_page]
     ref_page = music_pages[0] if music_pages else pages[0]
     page_h = float(ref_page.height)
-    return _plan_auto_segment(systems, systems, movements, page_h, cfg, fixes=fixes)
+    return _plan_auto_segment(
+        systems,
+        systems,
+        movements,
+        page_h,
+        cfg,
+        fixes=fixes,
+        dp_diagnostics_out=dp_diagnostics_out,
+    )
 
 
 def parse_manual_turns(turns_spec: str, movements: list[Movement]) -> list[tuple[int, int]]:
@@ -1542,6 +1847,7 @@ def plan_manual_pages(
     movements: list[Movement],
     turns_spec: str,
     cfg: Config = Config(),
+    dp_diagnostics_out: dict[str, int] | None = None,
 ) -> list[PagePlan]:
     """Plan pages from user-specified `--turns` (auto-planning movements with no turns given)."""
     if not systems:
@@ -1659,7 +1965,14 @@ def plan_manual_pages(
                 run_pos += 1
             run_ids = {rm.index for rm in run_mvts}
             sub_syss = [s for s in systems if s.movement_index in run_ids]
-            seg_plans = _plan_auto_segment(systems, sub_syss, movements, page_h, cfg)
+            seg_plans = _plan_auto_segment(
+                systems,
+                sub_syss,
+                movements,
+                page_h,
+                cfg,
+                dp_diagnostics_out=dp_diagnostics_out,
+            )
             is_last_segment = run_pos >= n_mvts
             if not is_last_segment and seg_plans:
                 seg_plans[-1].turn_after = _make_movement_end_candidate(
@@ -1703,4 +2016,49 @@ def verify_min_lines_per_page(
         desc = ", ".join(f"page {p_no} ({n} lines)" for p_no, n in bad_pages)
         raise MinimumLinesPerPageError(
             f"Hard minimum-lines check failed: {desc} has fewer than {min_req} lines."
+        )
+
+
+def verify_turns_inside_silence(
+    page_plans: list[PagePlan],
+    systems: list[System],
+    movements: list[Movement],
+    *,
+    allow_explicit_cuts: set[tuple[int, int]] | None = None,
+) -> None:
+    """Fail if any auto page turn places a bar starting with a played note then rests at the top of the next page."""
+    if len(page_plans) <= 1:
+        return
+
+    explicit = allow_explicit_cuts or set()
+    mvt_label_map = {m.index: m.label for m in movements}
+    measure_by_mvt_start: dict[tuple[int, int], Measure] = {}
+    for sys in systems:
+        for m in sys.measures:
+            measure_by_mvt_start[(sys.movement_index, m.bar_start)] = m
+
+    violations: list[str] = []
+    for idx in range(1, len(page_plans)):
+        prev_turn = page_plans[idx - 1].turn_after
+        cur_plan = page_plans[idx]
+        if prev_turn is None or not cur_plan.lines:
+            continue
+        first_ln = cur_plan.lines[0]
+        if prev_turn.is_movement_end or first_ln.movement_index != prev_turn.movement_index:
+            continue
+        if (prev_turn.movement_index, prev_turn.cut_after_bar) in explicit:
+            continue
+        first_m = measure_by_mvt_start.get((first_ln.movement_index, first_ln.bar_start))
+        if first_m is not None and starts_with_played_note_then_rests(first_m):
+            m_lbl = mvt_label_map.get(first_ln.movement_index, str(first_ln.movement_index))
+            violations.append(
+                f"output p.{cur_plan.output_page} starts at Mvt {m_lbl} bar {first_m.bar_start} "
+                f"(played note followed by {first_m.trailing_rest_beats:.1f}b/{first_m.beats_per_bar:.1f}b rests)"
+            )
+
+    if violations:
+        raise TurnPlacementError(
+            "Cut-inside-silence check failed ("
+            + "; ".join(violations)
+            + "); place the turn after that played note inside the silence."
         )

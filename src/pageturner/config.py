@@ -81,7 +81,7 @@ class Config:
     #                       | score_grade_good_top                |  +620.0
     #                       | score_grade_excellent_base          |  +740.0
     #                       | score_grade_excellent_per_sec       |   +12.0
-    #                       | score_grade_excellent_max           |  +900.0
+    #                       | score_grade_excellent_max           |  +880.0
     #                       | score_full_bar_rest_bonus           |   +45.0
     #                       | fast_tempo_short_rest_factor        |     0.5
     #                       | excellent_rest_beats_threshold      |     3.5
@@ -94,16 +94,16 @@ class Config:
     #                       | score_held_note_fermata             |  +120.0
     #                       | score_held_note                     |   +20.0
     #                       | score_original_good_turn_bonus      |   +14.0
-    # Turn hazards          | penalty_bad_turn (<1.8s / hazard)   |  -340.0
+    # Turn hazards          | penalty_bad_turn (<1.8s / hazard)   |  -820.0
     #                       | penalty_slur_crossing_turn          |  -220.0
     #                       | penalty_pickup_last_beat            |  -160.0
     #                       | penalty_running_passage             |  -180.0
     #                       | penalty_inside_repeat               |   -85.0
     #                       | penalty_mid_line_cut                |   -16.0
-    # Fullness & DP layout  | penalty_page_count                  |  -780.0
+    # Fullness & DP layout  | penalty_page_count                  |  -960.0
     #   (hard >=4 lines/pg; | full_page_slack_lines               |     2
     #    half-empty <=0.62  | half_empty_max_frac                 |    0.62
-    #    & shrink <100%     | empty_line_penalties (0..7 empty)   | 0,-8,-24,-52,-95,-155,-230,-320
+    #    & shrink <100%     | empty_line_penalties (0..7 empty)   | 0,-8,-22,-45,-80,-125,-180,-245
     #    both require >=+1  | penalty_short_page_7..4_lines       | -18/-48/-115/-260
     #    grade gain & no    | penalty_stub_before_section_end_1/2 | -280/-140
     #    full-page "good"   | penalty_scaled_page_base            |   -95.0
@@ -120,10 +120,10 @@ class Config:
     score_grade_good_top: float = 620.0
     score_grade_excellent_base: float = 740.0
     score_grade_excellent_per_sec: float = 12.0
-    score_grade_excellent_max: float = 900.0
+    score_grade_excellent_max: float = 880.0
     full_page_slack_lines: int = 2
     half_empty_max_frac: float = 0.62
-    empty_line_penalties: tuple[float, ...] = (0.0, -8.0, -24.0, -52.0, -95.0, -155.0, -230.0, -320.0)
+    empty_line_penalties: tuple[float, ...] = (0.0, -8.0, -22.0, -45.0, -80.0, -125.0, -180.0, -245.0)
 
     score_rest_1_beat: float = 20.0
     score_rest_1_5_beats: float = 55.0
@@ -148,14 +148,14 @@ class Config:
     score_held_note: float = 20.0
     score_original_good_turn_bonus: float = 14.0
 
-    penalty_bad_turn: float = -340.0
+    penalty_bad_turn: float = -820.0
     penalty_slur_crossing_turn: float = -220.0
     penalty_pickup_last_beat: float = -160.0
     penalty_running_passage: float = -180.0
     penalty_inside_repeat: float = -85.0
     penalty_mid_line_cut: float = -16.0
 
-    penalty_page_count: float = -780.0
+    penalty_page_count: float = -960.0
     penalty_short_page_7_lines: float = -18.0
     penalty_short_page_6_lines: float = -48.0
     penalty_short_page_5_lines: float = -115.0

@@ -415,6 +415,122 @@ def read_time_signature_in_window(
     return None
 
 
+def _column_vertical_runs(patch_bw: np.ndarray) -> tuple[int, list[int]]:
+    """Return `(max_run_px, per_col_max_runs)` of contiguous foreground runs per column."""
+    if patch_bw.size == 0:
+        return (0, [])
+    h_p, w_p = patch_bw.shape
+    col_runs: list[int] = []
+    best_all = 0
+    for col_i in range(w_p):
+        col = patch_bw[:, col_i] > 0
+        if not col.any():
+            col_runs.append(0)
+            continue
+        if col.all():
+            col_runs.append(h_p)
+            if h_p > best_all:
+                best_all = h_p
+            continue
+        padded = np.empty(h_p + 2, dtype=np.uint8)
+        padded[0] = 0
+        padded[1:-1] = col
+        padded[-1] = 0
+        diffs = np.diff(padded.view(np.int8))
+        starts = np.flatnonzero(diffs == 1)
+        ends = np.flatnonzero(diffs == -1)
+        best_c = int((ends - starts).max()) if len(starts) > 0 else 0
+        col_runs.append(best_c)
+        if best_c > best_all:
+            best_all = best_c
+    return (best_all, col_runs)
+
+
+def _has_double_vertical_bars(col_runs: list[int], ch: int, s: float) -> bool:
+    """Detect `#` / natural accidental signature: two separated tall vertical bars with a center valley."""
+    if ch <= 0 or len(col_runs) < 4:
+        return False
+    bar_thresh = 0.52 * ch
+    valley_thresh = 0.44 * ch
+    min_sep = max(2, int(round(0.20 * s)))
+    in_bar = False
+    bars: list[tuple[int, int]] = []
+    b_start = 0
+    for idx, val in enumerate(col_runs):
+        if val >= bar_thresh:
+            if not in_bar:
+                in_bar = True
+                b_start = idx
+        elif val < valley_thresh and in_bar:
+            bars.append((b_start, idx - 1))
+            in_bar = False
+    if in_bar:
+        bars.append((b_start, len(col_runs) - 1))
+    if len(bars) >= 2:
+        return (bars[-1][0] - bars[0][1]) >= min_sep
+    return False
+
+
+def _skip_leading_key_signature_x(
+    bw: np.ndarray,
+    system: System,
+    left_x: float,
+    right_x: float,
+) -> float:
+    """Advance past a leading key-signature accidental cluster immediately after a double bar."""
+    s = system.staff_space
+    if right_x - left_x <= 2.2 * s:
+        return left_x
+    h, w = bw.shape
+    y0, _, _, _, y4 = system.line_ys
+    xa = max(0, int(round(left_x + 0.10 * s)))
+    xb = min(w, int(round(min(right_x - 0.5 * s, left_x + 5.2 * s))))
+    ya = max(0, int(round(y0 - 1.5 * s)))
+    yb = min(h, int(round(y4 + 1.5 * s)))
+    if xb <= xa + 4 or yb <= ya + 4:
+        return left_x
+    sub = bw[ya:yb, xa:xb]
+    rel_ys = _refine_local_line_ys(sub, tuple(ly - ya for ly in system.line_ys), s)
+    clean = erase_staff_lines(sub, rel_ys, s)
+    nh_set = _extract_solid_notehead_boxes(clean, s)
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    acc_spans: list[tuple[int, int]] = []
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        if not (0.28 * s <= cw <= 1.25 * s and 1.25 * s <= ch <= 3.30 * s):
+            continue
+        fill = area / float(max(1, cw * ch))
+        if fill > 0.65:
+            continue
+        abs_mid = ya + cy + 0.5 * ch
+        if not (y0 - 0.7 * s <= abs_mid <= y4 + 0.7 * s):
+            continue
+        # Ensure it is not a normal oval notehead (flat/sharp/natural never contain a full oval >= 0.75*s)
+        has_full_nh = any(
+            nx >= cx - 2 and (nx + nw) <= (cx + cw + 2)
+            and ny >= cy - 2 and (ny + nh) <= (cy + ch + 2)
+            and nh >= 0.72 * s and nw >= 0.75 * s
+            for (nx, ny, nw, nh) in nh_set
+        )
+        if not has_full_nh:
+            acc_spans.append((cx, cx + cw))
+    if not acc_spans:
+        return left_x
+    acc_spans.sort(key=lambda iv: iv[0])
+    cursor = 0
+    cluster_end = -1
+    for x0_a, x1_a in acc_spans:
+        limit = int(round(1.65 * s)) if cluster_end < 0 else cursor + int(round(1.15 * s))
+        if x0_a <= limit:
+            cluster_end = max(cluster_end, x1_a)
+            cursor = cluster_end
+        else:
+            break
+    if cluster_end > 0:
+        return min(right_x - 0.5 * s, float(xa + cluster_end + 0.25 * s))
+    return left_x
+
+
 def _extract_solid_notehead_boxes(
     clean_bw: np.ndarray, s: float
 ) -> list[tuple[int, int, int, int]]:
@@ -868,28 +984,28 @@ def _find_mid_measure_clefs(
         cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
         abs_top = ya + cy
         abs_bot = ya + cy + ch
-        # Bass clef (including its two spaces-1/2 dots to the right)
+        # Bass clef (full-size or cue-sized, including its two spaces-1/2 dots to the right)
         if (
-            2.2 * s <= ch <= 3.6 * s
-            and 0.95 * s <= cw <= 2.4 * s
-            and abs(abs_top - y0) <= 0.45 * s
-            and abs_bot <= y4 + 0.25 * s
+            1.55 * s <= ch <= 3.6 * s
+            and 0.70 * s <= cw <= 2.4 * s
+            and abs(abs_top - y0) <= 0.65 * s
+            and abs_bot <= y4 + 0.35 * s
         ):
             patch = clean_bw[cy : cy + ch, cx : cx + cw]
             head_dens = float((patch[: max(1, int(0.55 * ch)), : max(1, int(0.65 * cw))] > 0).mean())
-            dx0 = min(c_w, cx + cw + 1)
-            dx1 = min(c_w, cx + cw + max(3, int(round(0.95 * s))))
-            if head_dens >= 0.26 and dx1 > dx0:
+            dx0 = min(c_w, cx + cw)
+            dx1 = min(c_w, cx + cw + max(3, int(round(1.05 * s))))
+            if head_dens >= 0.24 and dx1 > dx0:
                 sp1_y0 = max(0, int(round(y0 - ya + 0.15 * s)))
                 sp1_y1 = min(c_h, int(round(y0 - ya + 0.90 * s)))
-                sp2_y0 = max(0, int(round(y0 - ya + 1.10 * s)))
+                sp2_y0 = max(0, int(round(y0 - ya + 1.05 * s)))
                 sp2_y1 = min(c_h, int(round(y0 - ya + 1.90 * s)))
                 sp34_y0 = max(0, int(round(y0 - ya + 2.2 * s)))
                 sp34_y1 = min(c_h, int(round(y4 - ya)))
                 d1 = int((clean_bw[sp1_y0:sp1_y1, dx0:dx1] > 0).sum())
                 d2 = int((clean_bw[sp2_y0:sp2_y1, dx0:dx1] > 0).sum())
                 d34 = int((clean_bw[sp34_y0:sp34_y1, dx0:dx1] > 0).sum())
-                if d1 >= 2 and d2 >= 2 and d34 <= 2:
+                if d1 >= 2 and d2 >= 2 and d34 <= 3:
                     found.append(("bass", cx, cy, min(c_w - cx, cw + max(4, int(round(1.05 * s)))), ch))
         # Alto clef (symmetric double left vertical bar across y0..y4)
         elif (
@@ -950,10 +1066,11 @@ def _analyze_measure_contents(
     ts_num, ts_denom = time_sig
     q_scale = _quarter_to_beat_scale(ts_num, ts_denom)
 
-    xa = max(0, int(round(m_x0 + 0.15 * s)))
-    xb = min(w, int(round(m_x1 - 0.15 * s)))
-    ya = max(0, int(round(y0 - 2.8 * s)))
-    yb = min(h, int(round(y4 + 2.8 * s)))
+    bar_trim = 0.22 * s if (m_x1 - m_x0) >= 1.2 * s else 0.15 * s
+    xa = max(0, int(round(m_x0 + bar_trim)))
+    xb = min(w, int(round(m_x1 - bar_trim)))
+    ya = max(0, int(round(y0 - 3.6 * s)))
+    yb = min(h, int(round(y4 + 3.0 * s)))
     if xb <= xa + 2 or yb <= ya + 4:
         return {
             "has_multibar_rest": False,
@@ -1193,7 +1310,8 @@ def _analyze_measure_contents(
     staff_ink_dens = float((staff_no_clefs > 0).mean()) if staff_no_clefs.size > 0 else 0.0
     med_nh_h, med_nh_w = med_nh_size if med_nh_size is not None else (0.90 * s, 1.05 * s)
 
-    # Extract hollow contours first (both for cue guard excluding clefs and full played-note detection)
+    # Extract hollow contours first (both for cue guard excluding clefs and full played-note detection).
+    # Reject flat rectangular white gaps inside double-16th beams and tiny sub-notehead specks.
     has_held_note = False
     hollow_boxes: list[tuple[int, int, int, int]] = []
     contours, hierarchy = cv2.findContours(staff_clean, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
@@ -1201,7 +1319,16 @@ def _analyze_measure_contents(
         for idx, cnt in enumerate(contours):
             if hierarchy[0][idx][3] != -1:
                 hx, hy, hw, hh = cv2.boundingRect(cnt)
-                if 0.35 * s <= hw <= 1.3 * s and 0.30 * s <= hh <= 1.0 * s:
+                c_area = cv2.contourArea(cnt)
+                aspect_h = hw / float(max(1, hh))
+                rect_fill = c_area / float(max(1, hw * hh))
+                is_beam_gap = (rect_fill >= 0.88 and aspect_h >= 1.75) or (hw > 1.35 * s)
+                if (
+                    0.56 * s <= hw <= 1.45 * s
+                    and 0.38 * s <= hh <= 1.10 * s
+                    and not is_beam_gap
+                    and c_area >= 0.32 * hw * hh
+                ):
                     has_held_note = True
                     hollow_boxes.append((hx, hy, hw, hh))
 
@@ -1212,48 +1339,60 @@ def _analyze_measure_contents(
         if h_nc is not None:
             for idx, cnt in enumerate(c_nc):
                 if h_nc[0][idx][3] != -1:
-                    _, _, hw, hh = cv2.boundingRect(cnt)
-                    if 0.35 * s <= hw <= 1.3 * s and 0.30 * s <= hh <= 1.0 * s:
+                    hx, hy, hw, hh = cv2.boundingRect(cnt)
+                    c_area = cv2.contourArea(cnt)
+                    aspect_h = hw / float(max(1, hh))
+                    rect_fill = c_area / float(max(1, hw * hh))
+                    is_beam_gap = (rect_fill >= 0.88 and aspect_h >= 1.75) or (hw > 1.35 * s)
+                    if (
+                        0.56 * s <= hw <= 1.45 * s
+                        and 0.38 * s <= hh <= 1.10 * s
+                        and not is_beam_gap
+                        and c_area >= 0.32 * hw * hh
+                    ):
                         has_held_note_no_clef = True
                         break
 
     nh_band_y0 = max(0, int(round(rel_ys[0] - 2.0 * s)))
     nh_band_y1 = min(clean.shape[0], int(round(rel_ys[4] + 2.0 * s)))
-    nh_boxes_cue = (
-        _extract_solid_notehead_boxes(clean_no_clefs[nh_band_y0:nh_band_y1, :], s)
-        if nh_band_y1 > nh_band_y0
-        else []
-    )
+    nh_band_clean = clean_no_clefs[nh_band_y0:nh_band_y1, :] if nh_band_y1 > nh_band_y0 else clean_no_clefs[0:0, :]
+    nh_boxes_cue = _extract_solid_notehead_boxes(nh_band_clean, s)
     nh_blobs = [(cw, ch) for (_, _, cw, ch) in nh_boxes_cue]
     nh_heights = [ch for _, ch in nh_blobs]
     nh_widths = [cw for cw, _ in nh_blobs]
 
-    # Check stem heights inside measure (excluding embedded cue clefs): tall stems belong to played notes
-    n_st, _, st_stats, _ = cv2.connectedComponentsWithStats(
-        clean_no_clefs[nh_band_y0:nh_band_y1, :], connectivity=8
-    )
-    max_stem_h = 0
-    for lbl in range(1, n_st):
-        _, _, scw, sch, _ = [int(v) for v in st_stats[lbl]]
-        if scw <= int(round(2.8 * s)) and sch > max_stem_h:
-            max_stem_h = sch
-
-    has_normal_solid_nh = any(
-        ch >= 0.76 * med_nh_h or cw >= 0.82 * med_nh_w for (cw, ch) in nh_blobs
-    )
+    med_nh_blob_h = float(np.median(nh_heights)) if nh_heights else 0.0
     small_cue_ovals = [
         (cw, ch)
         for (cw, ch) in nh_blobs
         if (
-            max(3, int(round(0.34 * s))) <= ch <= 0.68 * med_nh_h
-            and max(3, int(round(0.38 * s))) <= cw <= 0.72 * med_nh_w
+            max(3, int(round(0.34 * s))) <= ch <= 0.74 * med_nh_h
+            and max(3, int(round(0.38 * s))) <= cw <= 0.76 * med_nh_w
             and 0.72 <= (cw / float(max(1, ch))) <= 1.65
         )
     ]
+    normal_solid_ovals = [
+        (cw, ch)
+        for (cw, ch) in nh_blobs
+        if (
+            ch >= 0.78 * med_nh_h
+            and cw >= 0.78 * med_nh_w
+            and 0.65 <= (cw / float(max(1, ch))) <= 1.55
+        )
+    ]
+    has_normal_solid_nh = bool(normal_solid_ovals) and not (
+        len(small_cue_ovals) >= max(3, 4 * len(normal_solid_ovals))
+        and med_nh_blob_h <= 0.73 * med_nh_h
+    )
+
+    # Check single-stem vertical run inside measure (invariant to diagonal beamed cue arpeggios)
+    max_stem_h = 0
+    if not has_held_note_no_clef and (small_cue_ovals or has_foreign_cue_clef or (has_whole_rest and staff_ink_dens > 0.04)):
+        max_stem_h, _ = _column_vertical_runs(nh_band_clean)
 
     # Check instrument cue label above or below staff if candidate small noteheads, foreign clef, or whole-rest + ink
     has_cue_label = False
-    if (not has_held_note_no_clef and not has_normal_solid_nh and max_stem_h < int(round(2.65 * s))) and (
+    if (not has_held_note_no_clef and not has_normal_solid_nh and max_stem_h < int(round(2.75 * s))) and (
         len(small_cue_ovals) >= 1
         or has_foreign_cue_clef
         or (has_whole_rest and staff_ink_dens > 0.04)
@@ -1261,22 +1400,23 @@ def _analyze_measure_contents(
         below_y0 = max(0, int(round(y4 - 0.25 * s)))
         below_y1 = min(h, int(round(y4 + 3.0 * s)))
         below_crop = gray[below_y0:below_y1, xa:xb] if below_y1 > below_y0 else gray[0:0, 0:0]
-        cue_lbl_above = _match_label_in_crop(above_crop, CUE_LABELS, s, min_score=0.58)
+        lbl_thresh = 0.45 if (len(small_cue_ovals) >= 2 and med_nh_blob_h <= 0.74 * med_nh_h) else 0.58
+        cue_lbl_above = _match_label_in_crop(above_crop, CUE_LABELS, s, min_score=lbl_thresh)
         cue_lbl_below = (
             None
             if cue_lbl_above is not None
-            else _match_label_in_crop(below_crop, CUE_LABELS, s, min_score=0.58)
+            else _match_label_in_crop(below_crop, CUE_LABELS, s, min_score=lbl_thresh)
         )
         has_cue_label = (cue_lbl_above is not None) or (cue_lbl_below is not None)
 
     has_small_cue_notes = bool(
         not has_held_note_no_clef
         and not has_normal_solid_nh
-        and max_stem_h < int(round(2.65 * s))
+        and max_stem_h < int(round(2.75 * s))
         and (len(small_cue_ovals) >= 2 or (len(small_cue_ovals) >= 1 and (has_cue_label or has_foreign_cue_clef)))
         and len(nh_heights) > 0
-        and max(nh_heights) < 0.76 * med_nh_h
-        and max(nh_widths) < 0.82 * med_nh_w
+        and med_nh_blob_h <= 0.74 * med_nh_h
+        and len(small_cue_ovals) >= int(0.75 * len(nh_blobs))
     )
 
     has_cue_rest_marker = bool(has_whole_rest or has_half_rest or has_cue_edge_rest)
@@ -1290,15 +1430,15 @@ def _analyze_measure_contents(
                 has_whole_rest
                 and has_cue_label
                 and staff_ink_dens > 0.04
-                and max_stem_h < int(round(2.65 * s))
-                and (not nh_heights or max(nh_heights) < 0.76 * med_nh_h)
+                and max_stem_h < int(round(2.75 * s))
+                and (not nh_heights or med_nh_blob_h <= 0.74 * med_nh_h)
             )
             or (
                 has_foreign_cue_clef
                 and has_cue_label
                 and staff_ink_dens > 0.02
-                and max_stem_h < int(round(2.65 * s))
-                and (not nh_heights or max(nh_heights) < 0.76 * med_nh_h)
+                and max_stem_h < int(round(2.75 * s))
+                and (not nh_heights or med_nh_blob_h <= 0.74 * med_nh_h)
             )
         )
     )
@@ -1357,25 +1497,20 @@ def _analyze_measure_contents(
         trailing_rest_beats = float(beats_per_bar)
         leading_rest_beats = float(beats_per_bar)
     else:
-        pitch_y0 = max(0, int(round(rel_ys[0] - 2.2 * s)))
-        pitch_y1 = min(clean.shape[0], int(round(rel_ys[4] + 2.2 * s)))
-        pitch_clean = clean[pitch_y0:pitch_y1, :]
+        pitch_y0 = max(0, int(round(rel_ys[0] - 3.4 * s)))
+        pitch_y1 = min(clean_no_clefs.shape[0], int(round(rel_ys[4] + 2.8 * s)))
+        pitch_clean = clean_no_clefs[pitch_y0:pitch_y1, :]
         n_pc, _, st_pc, _ = cv2.connectedComponentsWithStats(pitch_clean, connectivity=8)
 
         note_events: list[tuple[int, int]] = []  # (x0, x1) played notes/chords
         rest_glyphs: list[tuple[int, int, float]] = []  # (x0, x1, real_beats)
+        rest_boxes: list[tuple[int, int, int, int]] = []  # (x0, y0, x1, y1) in clean-relative coords
         min_comp_area = max(3, int(round(0.05 * s * s)))
         note_band_top = rel_ys[0] - 1.50 * s
         note_band_bot = rel_ys[4] + 1.45 * s
 
-        # Always include hollow noteheads (whole/half notes) and verified solid noteheads
-        # (including high/low ledger notes) as played note events, excluding detected return clefs.
-        for hx, _, hw, _ in hollow_boxes:
-            note_events.append((hx, hx + hw))
-        nh_full_boxes = _extract_solid_notehead_boxes(clean_no_clefs, s)
-        for nx, _, nw, _ in nh_full_boxes:
-            note_events.append((nx, nx + nw))
-
+        # Classify bar rests and standalone quarter/eighth rests FIRST so curved rest bellies
+        # and eighth-rest dots are never miscounted as solid played noteheads.
         for lbl in range(1, n_pc):
             cx, cy, cw, ch, area = [int(v) for v in st_pc[lbl]]
             if area < min_comp_area:
@@ -1383,6 +1518,8 @@ def _analyze_measure_contents(
             abs_cy0 = pitch_y0 + cy
             abs_cy1 = abs_cy0 + ch
             abs_mid_y = abs_cy0 + 0.5 * ch
+            ry0_s = (abs_cy0 - rel_ys[0]) / float(max(1.0, s))
+            ry1_s = (abs_cy1 - rel_ys[0]) / float(max(1.0, s))
             fill = area / float(max(1, cw * ch))
 
             # Bar rest block (whole/half rest strictly without attached stem/notehead)
@@ -1396,44 +1533,113 @@ def _analyze_measure_contents(
                 )
             )
             if is_bar_rest:
+                rest_boxes.append((cx, abs_cy0, cx + cw, abs_cy1))
                 if abs(abs_mid_y - (rel_ys[2] - 0.30 * s)) <= 0.40 * s:
                     half_b = min(max(0.5, beats_per_bar - 0.5), 2.0 * q_scale)
                     rest_glyphs.append((cx, cx + cw, half_b))
                 continue
 
-            # Standalone quarter / eighth rest inside staff (excluding stems/noteheads or hollow notes)
+            # Standalone quarter / eighth rest inside staff (real engraved shape via vertical run + band,
+            # or synthetic squiggly / rectangular quarter rest, excluding hollow notes & `#`/`b`/`nat` accidentals).
+            overlaps_hollow = any(
+                not (cx + cw <= hx or cx >= hx + hw) for (hx, _, hw, _) in hollow_boxes
+            )
             if (
-                abs_cy0 >= rel_ys[0] - 0.25 * s
+                not overlaps_hollow
+                and abs_cy0 >= rel_ys[0] - 0.25 * s
                 and abs_cy1 <= rel_ys[4] + 0.25 * s
-                and 0.25 * s <= cw <= 1.35 * s
-                and 0.95 * s <= ch <= 3.30 * s
+                and 0.25 * s <= cw <= 1.40 * s
+                and 0.95 * s <= ch <= 3.55 * s
             ):
                 comp_sub = pitch_clean[cy : cy + ch, cx : cx + cw]
-                has_nh_inside = bool(_extract_solid_notehead_boxes(comp_sub, s))
-                overlaps_hollow = any(
-                    not (cx + cw <= hx or cx >= hx + hw) for (hx, _, hw, _) in hollow_boxes
+                max_vrun, col_runs = _column_vertical_runs(comp_sub)
+                vrun_frac = max_vrun / float(max(1, ch))
+                is_double_bar_acc = _has_double_vertical_bars(col_runs, ch, s)
+
+                is_real_qrest = (
+                    not is_double_bar_acc
+                    and 0.15 <= ry0_s <= 0.95
+                    and 3.05 <= ry1_s <= 3.85
+                    and 0.80 * s <= cw <= 1.40 * s
+                    and 2.50 * s <= ch <= 3.55 * s
+                    and 0.22 <= fill <= 0.54
+                    and vrun_frac <= 0.80
                 )
-                if not has_nh_inside and not overlaps_hollow:
-                    max_col_fill = float((comp_sub > 0).sum(axis=0).max()) / float(max(1, ch))
-                    is_squiggly_rest = max_col_fill < 0.70 and fill <= 0.58
-                    is_engraver_qrest = (
-                        0.25 * s <= cw <= 0.52 * s and 1.25 * s <= ch <= 1.90 * s and fill >= 0.85
-                    )
-                    if is_squiggly_rest or is_engraver_qrest:
+                is_real_8rest = (
+                    not is_double_bar_acc
+                    and 0.85 <= ry0_s <= 1.65
+                    and 2.60 <= ry1_s <= 3.55
+                    and 0.65 * s <= cw <= 1.40 * s
+                    and 1.40 * s <= ch <= 2.35 * s
+                    and 0.20 <= fill <= 0.46
+                    and vrun_frac <= 0.58
+                )
+                is_synth_rest = False
+                if not is_real_qrest and not is_real_8rest:
+                    has_nh_inside = bool(_extract_solid_notehead_boxes(comp_sub, s))
+                    if not has_nh_inside and not is_double_bar_acc:
+                        is_squiggly_rest = vrun_frac < 0.70 and fill <= 0.58
+                        is_engraver_qrest = (
+                            0.25 * s <= cw <= 0.52 * s and 1.25 * s <= ch <= 1.90 * s and fill >= 0.85
+                        )
+                        is_synth_rest = is_squiggly_rest or is_engraver_qrest
+
+                if is_real_qrest or is_real_8rest or is_synth_rest:
+                    if is_real_qrest:
+                        raw_b = 1.0
+                    elif is_real_8rest:
+                        raw_b = 0.5
+                    else:
                         raw_b = 1.0 if ch >= 1.55 * s else 0.5
-                        rest_glyphs.append((cx, cx + cw, min(beats_per_bar, raw_b * q_scale)))
-                        continue
+                    rest_boxes.append((cx, abs_cy0, cx + cw, abs_cy1))
+                    rest_glyphs.append((cx, cx + cw, min(beats_per_bar, raw_b * q_scale)))
+                    continue
+
+            # Ignore left/right barline slivers inside xa..xb
+            if (
+                (cx <= 0.40 * s or (cx + cw) >= mw - 0.40 * s)
+                and cw <= 0.42 * s
+                and abs_cy0 <= rel_ys[0] + 0.35 * s
+                and abs_cy1 >= rel_ys[4] - 0.35 * s
+                and fill >= 0.60
+            ):
+                continue
 
             # Ignore isolated thin wide slur/hairpin arcs
             if cw >= 1.40 * s and ch <= 0.95 * s and fill <= 0.42:
                 continue
-            # Ignore out-of-band text/dynamics (above or below the ledger note zone)
+            # Ignore thin horizontal staff-line residuals or isolated flat dots
+            if ch <= max(3, int(round(0.28 * s))):
+                continue
+            # Ignore out-of-band text/dynamics (above or below the ledger note zone);
+            # high/low ledger notes with stems extending into the staff band are kept.
             if abs_cy1 < note_band_top or abs_cy0 > note_band_bot:
                 continue
             # Ignore wide cursive words sitting low below y4 (e.g. "cresc.", "dolce")
             if abs_cy0 > rel_ys[4] + 0.50 * s and cw >= 1.50 * s and ch <= 1.25 * s:
                 continue
             note_events.append((cx, cx + cw))
+
+        # Include hollow noteheads (whole/half notes) and verified solid noteheads
+        # (including high/low ledger notes) EXCEPT blobs belonging to classified rest glyphs
+        # or out-of-band dynamics/text above/below the ledger note zone.
+        for hx, _, hw, _ in hollow_boxes:
+            note_events.append((hx, hx + hw))
+        nh_full_boxes = _extract_solid_notehead_boxes(clean_no_clefs, s)
+        for nx, ny, nw, nh in nh_full_boxes:
+            nx_mid = nx + 0.5 * nw
+            ny_mid = ny + 0.5 * nh
+            if ny + nh < rel_ys[0] - 3.6 * s or ny > rel_ys[4] + 2.8 * s:
+                continue
+            if ny_mid < note_band_top or ny_mid > note_band_bot:
+                if nw < 0.72 * med_nh_w or nh < 0.72 * med_nh_h:
+                    continue
+            inside_rest = any(
+                (rx0 - 2 <= nx_mid <= rx1 + 2) and (ry0 - 2 <= ny_mid <= ry1 + 2)
+                for (rx0, ry0, rx1, ry1) in rest_boxes
+            )
+            if not inside_rest:
+                note_events.append((nx, nx + nw))
 
         if not note_events:
             if has_whole_rest or (not rest_glyphs and staff_ink_dens < 0.03):
@@ -1474,9 +1680,9 @@ def _analyze_measure_contents(
                     trailing_rest_beats = round(min(max(0.5, beats_per_bar - 0.25), trail_glyph_beats), 2)
 
             # ONLY rest glyphs strictly BEFORE the first played note count as leading silence;
-            # if a played note appears near beat 1 (< 0.25*mw), leading silence is 0.0.
+            # never let a wide measure (e.g. 32*s of 16th notes) discard a genuine beat-1 rest before note 1.
             lead_sep = max(2, int(round(0.15 * s)))
-            if first_note_x < 0.25 * mw:
+            if first_note_x < 1.05 * s:
                 leading_rest_beats = 0.0
             else:
                 lead_glyph_beats = sum(b for _, rx1, b in rest_glyphs if rx1 <= first_note_x - lead_sep)
@@ -1785,6 +1991,9 @@ def analyze_systems_symbols(
                     analysis_left_x = max(
                         analysis_left_x, min(analysis_right_x - 0.2 * s, ts_x1 + 0.25 * s)
                     )
+                analysis_left_x = _skip_leading_key_signature_x(
+                    bw, sys, analysis_left_x, analysis_right_x
+                )
 
             info = _analyze_measure_contents(
                 page.gray,

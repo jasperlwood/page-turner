@@ -223,6 +223,7 @@ class TurnCandidate:
     turn_grade: str = "bad"
     grade_rank: int = 0
     tempo_bpm: float = 100.0
+    next_starts_note_then_rest: bool = False
 
 
 @dataclass
@@ -266,6 +267,7 @@ class PagePlan:
     scale_reason: str = ""
     runner_up: Optional[TurnCandidate] = None
     alternatives: list[TurnCandidate] = field(default_factory=list)
+    best_window_alternative: Optional[dict] = None
 
 
 @dataclass

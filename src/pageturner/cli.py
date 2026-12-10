@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import sys
 from pathlib import Path
 
@@ -37,9 +38,11 @@ from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
 from pageturner.turns import (
     ManualTurnError,
     MinimumLinesPerPageError,
+    TurnPlacementError,
     plan_manual_pages,
     plan_pages,
     verify_min_lines_per_page,
+    verify_turns_inside_silence,
 )
 
 
@@ -141,18 +144,20 @@ def run_pipeline(
     )
 
     # Step 4: Score barline candidates and plan pages via DP or manual turns
+    dp_diagnostics: dict[str, int] = {}
     if is_manual:
         assert turns is not None
-        page_plans = plan_manual_pages(
-            pages, planning_systems, movements, turns_spec=turns, cfg=active_cfg
-        )
+        pm_kwargs: dict = {"turns_spec": turns, "cfg": active_cfg}
+        if "dp_diagnostics_out" in inspect.signature(plan_manual_pages).parameters:
+            pm_kwargs["dp_diagnostics_out"] = dp_diagnostics
+        page_plans = plan_manual_pages(pages, planning_systems, movements, **pm_kwargs)
     else:
+        pp_kwargs: dict = {"cfg": active_cfg}
         if resolved_fixes is not None:
-            page_plans = plan_pages(
-                pages, planning_systems, movements, cfg=active_cfg, fixes=resolved_fixes
-            )
-        else:
-            page_plans = plan_pages(pages, planning_systems, movements, cfg=active_cfg)
+            pp_kwargs["fixes"] = resolved_fixes
+        if "dp_diagnostics_out" in inspect.signature(plan_pages).parameters:
+            pp_kwargs["dp_diagnostics_out"] = dp_diagnostics
+        page_plans = plan_pages(pages, planning_systems, movements, **pp_kwargs)
 
     allow_short_explicit = bool(
         is_manual or (resolved_fixes is not None and bool(resolved_fixes.forced_cuts))
@@ -162,6 +167,20 @@ def run_pipeline(
         planning_systems,
         cfg=active_cfg,
         allow_explicit_short_pages=allow_short_explicit,
+    )
+
+    explicit_cuts: set[tuple[int, int]] = set()
+    if is_manual:
+        for pl in page_plans:
+            if pl.turn_after is not None and "manual" in (pl.turn_after.flags or ()):
+                explicit_cuts.add((pl.turn_after.movement_index, pl.turn_after.cut_after_bar))
+    if resolved_fixes is not None:
+        explicit_cuts.update(resolved_fixes.forced_cuts)
+    verify_turns_inside_silence(
+        page_plans,
+        planning_systems,
+        movements,
+        allow_explicit_cuts=explicit_cuts or None,
     )
 
     # Pre-render bar-count check (fail loudly before writing output PDF)
@@ -206,6 +225,7 @@ def run_pipeline(
         applied_fixes=resolved_fixes.applied_lines if resolved_fixes is not None else None,
         previous_run=previous_run,
         integrity_summary=integrity_summary,
+        dp_diagnostics=dp_diagnostics,
     )
     json_path, md_path = write_reports(out_path, stem, report_data)
     save_analysis_cache(
@@ -308,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
     except MinimumLinesPerPageError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 8
+    except TurnPlacementError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 9
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

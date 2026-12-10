@@ -144,6 +144,7 @@ def build_report_data(
     applied_fixes: list[str] | None = None,
     previous_run: dict | None = None,
     integrity_summary: dict | None = None,
+    dp_diagnostics: dict[str, int] | None = None,
 ) -> dict:
     """Build deterministic report dictionary (facts, coordinates, scales, counts)."""
     music_pages = [p for p in pages if not p.is_title_page]
@@ -173,6 +174,7 @@ def build_report_data(
 
     turns_list: list[dict] = []
     needs_decision: list[dict] = []
+    poor_or_bad_alts: list[dict] = []
     for p_idx, plan in enumerate(page_plans):
         t = plan.turn_after
         if t is None:
@@ -208,8 +210,24 @@ def build_report_data(
             "key_in_force": t.key_in_force,
             "runner_up": runner_up_dict,
             "alternatives": alts_dicts,
+            "best_window_alternative": plan.best_window_alternative,
         }
         turns_list.append(t_dict)
+        if not t.is_movement_end and str(getattr(t, "turn_grade", "bad")) in ("poor", "bad"):
+            poor_or_bad_alts.append(
+                {
+                    "turn": t_dict["turn"],
+                    "output_page": plan.output_page,
+                    "movement_label": m_lbl,
+                    "cut_after_bar": t.cut_after_bar,
+                    "orig_page": t.orig_page,
+                    "orig_system": t.orig_system,
+                    "silence_seconds": t_dict["silence_seconds"],
+                    "combined_rest_beats": t_dict["combined_rest_beats"],
+                    "turn_grade": t_dict["turn_grade"],
+                    "best_alternative": plan.best_window_alternative,
+                }
+            )
         if t.is_hard_turn:
             needs_decision.append(
                 {
@@ -302,6 +320,15 @@ def build_report_data(
         "tempo_sections": _build_tempo_sections(systems, mvt_label_map),
         "turns": turns_list,
         "needs_decision": needs_decision,
+        "poor_or_bad_alternatives": poor_or_bad_alts,
+        "dp_diagnostics": {
+            "transitions_evaluated": int((dp_diagnostics or {}).get("transitions_evaluated", 0)),
+            "transitions_scored": int((dp_diagnostics or {}).get("transitions_scored", 0)),
+            "full_100_scored": int((dp_diagnostics or {}).get("full_100_scored", 0)),
+            "short_100_scored": int((dp_diagnostics or {}).get("short_100_scored", 0)),
+            "four_line_scored": int((dp_diagnostics or {}).get("four_line_scored", 0)),
+            "shrunk_scored": int((dp_diagnostics or {}).get("shrunk_scored", 0)),
+        },
         "pages": page_scales,
         "scaled_pages": [p for p in page_scales if p["scale"] < 1.0 - 1e-6],
         "flagged_crossings": [fc.to_dict() for fc in flagged_crossings],
@@ -351,6 +378,7 @@ def format_report_markdown(data: dict) -> str:
             or "None (all 100%)"
         ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
+        f"- **DP candidates scored:** {data.get('dp_diagnostics', {}).get('transitions_scored', 0)} transitions ({data.get('dp_diagnostics', {}).get('full_100_scored', 0)} full 100%, {data.get('dp_diagnostics', {}).get('short_100_scored', 0)} short 100% incl. {data.get('dp_diagnostics', {}).get('four_line_scored', 0)} at 4 lines, {data.get('dp_diagnostics', {}).get('shrunk_scored', 0)} shrunk <100%)",
         f"- **Image integrity check:** PASS ({data.get('image_integrity', {}).get('verified_lines', 0)}/{data.get('image_integrity', {}).get('verified_lines', 0)} lines pixel-exact, 0 clipped edges, 0 overlaps, 0 foreign ink, all lines numbered)",
         "",
         "## Bar-Count Check per Movement",
@@ -503,6 +531,32 @@ def format_report_markdown(data: dict) -> str:
                     )
             else:
                 lines.append("  - Alternatives: none fitting cleanly within 90%–100% page constraints.")
+
+    pb_alts = data.get("poor_or_bad_alternatives") or []
+    lines.extend(["", "## Poor & Bad Turn Alternatives (±1 Page)"])
+    if not pb_alts:
+        lines.append("- None — every non-movement-end turn is graded `good` or `excellent`.")
+    else:
+        lines.append(
+            "| Turn | Output Page | Cut Bar | Silence / Grade | Best ±1-Page Alternative | Offset | Alt Silence / Grade | Why It Lost |"
+        )
+        lines.append("|---:|---:|---|---|---|---|---|---|")
+        for pb in pb_alts:
+            alt = pb.get("best_alternative")
+            cur_bar = f"{pb['movement_label']}:{pb['cut_after_bar']}"
+            cur_sil = f"~{pb['silence_seconds']:.1f}s ({pb['combined_rest_beats']:.1f}b) / {pb['turn_grade']}"
+            if alt is None:
+                lines.append(
+                    f"| {pb['turn']} | {pb['output_page']} | {cur_bar} | {cur_sil} | — | — | — | no candidate within ±1 page |"
+                )
+            else:
+                alt_bar = f"`{alt['fix_directive']}` (p{alt['orig_page']} S{alt['orig_system']})"
+                off = alt.get("sys_offset_lines", 0)
+                off_str = f"{off:+d} lines"
+                alt_sil = f"~{alt['silence_seconds']:.1f}s ({alt['combined_rest_beats']:.1f}b) / {alt['turn_grade']}"
+                lines.append(
+                    f"| {pb['turn']} | {pb['output_page']} | {cur_bar} | {cur_sil} | {alt_bar} | {off_str} | {alt_sil} | {alt['why_lost']} |"
+                )
     lines.append("")
     return "\n".join(lines)
 
