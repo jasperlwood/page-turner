@@ -1024,15 +1024,21 @@ def _find_mid_measure_clefs(
             tall_left_cols = int((col_fill[: max(2, int(round(0.55 * cw)))] >= 0.72).sum())
             if sym >= 0.50 and tall_left_cols >= 2:
                 found.append(("alto", cx, cy, cw, ch))
-        # Treble return clef (tall G-clef extending above y0 & below y4 with loop contours)
+        # Treble return clef (tall G-clef extending above y0 & below y4 with loop contours, never tall chords)
         elif (
-            ch >= 4.4 * s
+            4.4 * s <= ch <= 7.4 * s
             and 0.85 * s <= cw <= 2.5 * s
-            and (y0 - abs_top) >= 0.55 * s
-            and (abs_bot - y4) >= 0.45 * s
+            and 0.55 * s <= (y0 - abs_top) <= 2.4 * s
+            and 0.45 * s <= (abs_bot - y4) <= 2.4 * s
             and area <= 0.55 * cw * ch
         ):
             patch = clean_bw[cy : cy + ch, cx : cx + cw]
+            has_solid_nh = any(
+                nh_h >= 0.70 * s and nh_w >= 0.72 * s
+                for (_, _, nh_w, nh_h) in _extract_solid_notehead_boxes(patch, s)
+            )
+            if has_solid_nh:
+                continue
             cnts_t, hier_t = cv2.findContours(patch, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
             has_loop = bool(
                 hier_t is not None

@@ -224,6 +224,7 @@ class TurnCandidate:
     grade_rank: int = 0
     tempo_bpm: float = 100.0
     next_starts_note_then_rest: bool = False
+    is_single_bar_orphan: bool = False
 
 
 @dataclass

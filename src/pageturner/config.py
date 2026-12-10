@@ -75,6 +75,7 @@ class Config:
     #    = ~4.8s; >=4.5s    | good_turn_min_seconds               |     4.5
     #    counts as "good")  | excellent_turn_min_seconds          |     8.0
     #                       | score_grade_bad_partial_max         |   +25.0
+    #                       | score_grade_poor_fast_bar_base      |  +160.0
     #                       | score_grade_poor_base               |  +240.0
     #                       | score_grade_poor_top                |  +360.0
     #                       | score_grade_good_base               |  +480.0
@@ -99,6 +100,7 @@ class Config:
     #                       | penalty_pickup_last_beat            |  -160.0
     #                       | penalty_running_passage             |  -180.0
     #                       | penalty_inside_repeat               |   -85.0
+    #                       | penalty_single_bar_orphan_line      |  -120.0
     #                       | penalty_mid_line_cut                |   -16.0
     # Fullness & DP layout  | penalty_page_count                  |  -960.0
     #   (hard >=4 lines/pg; | full_page_slack_lines               |     2
@@ -114,6 +116,7 @@ class Config:
     good_turn_min_seconds: float = 4.5
     excellent_turn_min_seconds: float = 8.0
     score_grade_bad_partial_max: float = 25.0
+    score_grade_poor_fast_bar_base: float = 160.0
     score_grade_poor_base: float = 240.0
     score_grade_poor_top: float = 360.0
     score_grade_good_base: float = 480.0
@@ -153,6 +156,7 @@ class Config:
     penalty_pickup_last_beat: float = -160.0
     penalty_running_passage: float = -180.0
     penalty_inside_repeat: float = -85.0
+    penalty_single_bar_orphan_line: float = -120.0
     penalty_mid_line_cut: float = -16.0
 
     penalty_page_count: float = -960.0

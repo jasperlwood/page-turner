@@ -139,14 +139,16 @@ def grade_turn(
     pickup_end: bool,
     has_fermata: bool,
     cfg: Config,
+    combined_beats: float = 0.0,
+    beats_per_bar: float = 4.0,
 ) -> tuple[str, int]:
-    """Grade turn quality from approximate silence duration in seconds.
+    """Grade turn quality from approximate silence duration in seconds (and full-bar rest check).
 
     Returns `(grade_label, grade_rank)` where:
       - `"excellent"` (3): piece/movement end, `>= 8.0s`, or fermata with `>= 1.8s`
       - `"good"` (2): clean silence `>= 4.5s` (~2 bars of moderate 4/4)
-      - `"poor"` (1): clean silence `>= 1.8s` (or bare fermata)
-      - `"bad"` (0): shorter than `1.8s`, pickup in last beat, or slur crossing
+      - `"poor"` (1): clean silence `>= 1.8s`, at least one full bar of rest (`combined_beats >= beats_per_bar`), or bare fermata
+      - `"bad"` (0): less than a full bar & `< 1.8s` (including sub-beat rests), pickup in last beat, or slur crossing
     """
     if is_piece_end or is_mvt_end:
         return ("excellent", 3)
@@ -157,7 +159,8 @@ def grade_turn(
             return ("excellent", 3)
         if silence_seconds >= cfg.good_turn_min_seconds:
             return ("good", 2)
-        if silence_seconds >= cfg.poor_turn_min_seconds or has_fermata:
+        is_full_bar_or_more = bool(combined_beats >= max(1.5, float(beats_per_bar) - 0.05))
+        if silence_seconds >= cfg.poor_turn_min_seconds or is_full_bar_or_more or has_fermata:
             return ("poor", 1)
     return ("bad", 0)
 
@@ -174,6 +177,7 @@ def _measure_turn_score(
     tr_beats_override: float | None = None,
     ld_beats_override: float | None = None,
     silence_secs_override: float | None = None,
+    is_single_bar_orphan: bool = False,
 ) -> tuple[float, str, tuple[str, ...], float, float, float, float, str, int, bool]:
     """Compute shape- and seconds-based turn score and grade (`bad`/`poor`/`good`/`excellent`)."""
     reasons: list[str] = []
@@ -228,6 +232,8 @@ def _measure_turn_score(
         pickup_end=pickup_end,
         has_fermata=valid_fermata,
         cfg=cfg,
+        combined_beats=combined_beats,
+        beats_per_bar=m.beats_per_bar,
     )
 
     has_adjacent_full_bar = bool(
@@ -282,13 +288,19 @@ def _measure_turn_score(
                     f"~{silence_secs:.1f}s rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
                 )
                 flags.append("combined_rest")
-        elif silence_secs >= cfg.poor_turn_min_seconds:
-            frac = (silence_secs - cfg.poor_turn_min_seconds) / max(
-                0.1, cfg.good_turn_min_seconds - cfg.poor_turn_min_seconds
-            )
-            score += cfg.score_grade_poor_base + frac * (
-                cfg.score_grade_poor_top - cfg.score_grade_poor_base
-            )
+        elif silence_secs >= cfg.poor_turn_min_seconds or grade_rank >= 1:
+            if silence_secs >= cfg.poor_turn_min_seconds:
+                frac = (silence_secs - cfg.poor_turn_min_seconds) / max(
+                    0.1, cfg.good_turn_min_seconds - cfg.poor_turn_min_seconds
+                )
+                score += cfg.score_grade_poor_base + frac * (
+                    cfg.score_grade_poor_top - cfg.score_grade_poor_base
+                )
+            else:
+                frac = min(1.0, max(0.0, silence_secs / max(0.1, cfg.poor_turn_min_seconds)))
+                score += cfg.score_grade_poor_fast_bar_base + frac * (
+                    cfg.score_grade_poor_base - cfg.score_grade_poor_fast_bar_base
+                )
             if has_adjacent_full_bar:
                 score += cfg.score_full_bar_rest_bonus
             if m.is_cue_rest and lead_beats < 0.5:
@@ -305,13 +317,18 @@ def _measure_turn_score(
                     f"~{silence_secs:.1f}s rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
                 )
                 flags.append("combined_rest")
-        elif silence_secs >= 0.4 or combined_beats >= 0.5:
+        elif combined_beats >= 1.05 and silence_secs >= 0.4:
             frac = min(1.0, max(0.0, silence_secs / max(0.1, cfg.poor_turn_min_seconds)))
             score += cfg.score_grade_bad_partial_max * frac
             reasons.append(
                 f"~{silence_secs:.1f}s partial rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
             )
             flags.append("partial_rest")
+        elif combined_beats >= 0.25 or silence_secs >= 0.1:
+            reasons.append(
+                f"~{silence_secs:.1f}s sub-beat rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
+            )
+            flags.append("sub_beat_rest")
 
     # Section-end & fermata preferences
     if m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "double")):
@@ -383,6 +400,8 @@ def _measure_turn_score(
     if mid_line:
         score += cfg.penalty_mid_line_cut
         flags.append("mid_line")
+        if is_single_bar_orphan and not is_mvt_end:
+            flags.append("single_bar_orphan_line")
 
     is_hard = bool(not is_mvt_end and grade_rank == 0)
     if is_hard:
@@ -472,6 +491,9 @@ def build_turn_candidates(
                 or (next_m is not None and next_m.movement_index != sys.movement_index)
             )
         )
+        is_single_bar_orphan = bool(
+            mid_line and not is_piece_end and not is_mvt_end and m_idx == 0 and m.bar_span == 1
+        )
         comb_ov, tr_ov, ld_ov, secs_ov = _contiguous_rest_stats(flat_measures, fm_i)
         (
             sc,
@@ -496,6 +518,7 @@ def build_turn_candidates(
             tr_beats_override=tr_ov,
             ld_beats_override=ld_ov,
             silence_secs_override=secs_ov,
+            is_single_bar_orphan=is_single_bar_orphan,
         )
         if is_piece_end:
             grade_lbl = "excellent"
@@ -570,6 +593,7 @@ def build_turn_candidates(
                 grade_rank=grade_rank,
                 tempo_bpm=float(getattr(m, "tempo_bpm", cfg.default_tempo_bpm) or cfg.default_tempo_bpm),
                 next_starts_note_then_rest=next_starts_note_then_rest,
+                is_single_bar_orphan=is_single_bar_orphan,
             )
         )
 
@@ -1107,9 +1131,20 @@ def _run_dp_pass(
             scale_pen = 0.0
 
         fill_bonus = cfg.page_fill_bonus_per_line * min(n_lines, cfg.target_lines_per_page)
+        orphan_pen = (
+            cfg.penalty_single_bar_orphan_line
+            if (
+                not bypass_rules
+                and not c_end.is_piece_end
+                and not c_end.is_movement_end
+                and c_end.is_single_bar_orphan
+            )
+            else 0.0
+        )
         turn_reward = 0.0 if c_end.is_piece_end else c_end.score
         return (
             turn_reward
+            + orphan_pen
             + short_pen
             + stub_pen
             + scale_pen
@@ -1326,8 +1361,16 @@ def _analyze_poor_or_bad_alternative(
     mvt_label_map = {m.index: m.label for m in movements}
     forbidden_cuts = fixes.forbidden_cuts if fixes is not None else set()
     window = cfg.target_lines_per_page
+    other_chosen_systems = {
+        candidates[idx].global_system_index for idx in chosen_turn_indices if idx != i_end
+    }
+    other_chosen_bars = [
+        (candidates[idx].movement_index, candidates[idx].cut_after_bar)
+        for idx in chosen_turn_indices
+        if idx != i_end
+    ]
 
-    pool = [
+    base_pool = [
         ck
         for ck in candidates[1:-1]
         if ck.index != i_end
@@ -1339,6 +1382,16 @@ def _analyze_poor_or_bad_alternative(
         and (ck.movement_index, ck.cut_after_bar) not in forbidden_cuts
         and abs(ck.global_system_index - c_end.global_system_index) <= window
     ]
+    distinct_pool = [
+        ck
+        for ck in base_pool
+        if ck.global_system_index not in other_chosen_systems
+        and not any(
+            oc_m == ck.movement_index and abs(oc_b - ck.cut_after_bar) <= 2
+            for oc_m, oc_b in other_chosen_bars
+        )
+    ]
+    pool = distinct_pool if distinct_pool else base_pool
     if not pool:
         return None
 
@@ -1388,13 +1441,14 @@ def _analyze_poor_or_bad_alternative(
     else:
         direct_note = f"lies {-sys_offset} lines earlier on previous page"
 
-    # Evaluate exact whole-part DP outcome under strict auto rules first (no unearned penalty bypass)
+    # Evaluate exact whole-part DP outcome under strict auto rules first (replacing c_end with alt)
+    replaced_cut = (c_end.movement_index, c_end.cut_after_bar)
     if fixes is not None:
         forced_fixes = ResolvedFixes(
             source_name=fixes.source_name,
             applied_lines=fixes.applied_lines,
             forced_cuts=set(fixes.forced_cuts) | {(alt.movement_index, alt.cut_after_bar)},
-            forbidden_cuts=set(fixes.forbidden_cuts),
+            forbidden_cuts=set(fixes.forbidden_cuts) | {replaced_cut},
             locked_pages=fixes.locked_pages,
             ok_to_shrink_pages=set(fixes.ok_to_shrink_pages),
             no_shrink=fixes.no_shrink,
@@ -1406,7 +1460,7 @@ def _analyze_poor_or_bad_alternative(
             source_name="alternative_eval",
             applied_lines=[],
             forced_cuts={(alt.movement_index, alt.cut_after_bar)},
-            forbidden_cuts=set(),
+            forbidden_cuts={replaced_cut},
             locked_pages=[],
             ok_to_shrink_pages=set(),
             no_shrink=False,

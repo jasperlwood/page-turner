@@ -254,6 +254,31 @@ def _render_vector_score_pdf(
                         fill=(0, 0, 0),
                         color=(0, 0, 0),
                     )
+                elif kind == "sub_beat_rest":
+                    # Played notes up to beat 3.5 + single diagonal eighth rest at beat 4 (~0.5b < 1 beat)
+                    for frac in (0.16, 0.40, 0.64):
+                        nx = bx0 + frac * bar_w
+                        ny = y0 + 2.0 * s_pt
+                        page.draw_oval(
+                            pymupdf.Rect(nx - 2.3, ny - 1.7, nx + 2.3, ny + 1.7),
+                            fill=(0, 0, 0),
+                            color=(0, 0, 0),
+                        )
+                        page.draw_line((nx + 2.1, ny), (nx + 2.1, ny - 2.4 * s_pt), color=(0, 0, 0), width=0.8)
+                    er_x = bx0 + 0.85 * bar_w
+                    page.draw_oval(
+                        pymupdf.Rect(er_x - 0.36 * s_pt, y0 + 1.24 * s_pt, er_x - 0.02 * s_pt, y0 + 1.60 * s_pt),
+                        fill=(0, 0, 0),
+                        color=(0, 0, 0),
+                    )
+                    er_s = page.new_shape()
+                    er_s.draw_polyline([
+                        pymupdf.Point(er_x - 0.04 * s_pt, y0 + 1.48 * s_pt),
+                        pymupdf.Point(er_x + 0.58 * s_pt, y0 + 1.24 * s_pt),
+                        pymupdf.Point(er_x + 0.08 * s_pt, y0 + 2.86 * s_pt),
+                    ])
+                    er_s.finish(color=(0, 0, 0), width=0.85)
+                    er_s.commit()
                 elif kind in ("cue_notes", "cue_notes_only"):
                     # Distinctly small cue noteheads (~52% normal size) + cue label (no tall stems)
                     cue_clef = spec.get("cue_clef")
@@ -1394,3 +1419,72 @@ def test_dp_diagnostics_and_poor_or_bad_alternatives_reported(tmp_path: Path) ->
     _render_vector_score_pdf(pdf_sh, specs_sh, systems_per_page=8, time_sig="4/4")
     rep_sh = run_pipeline(pdf_sh, out_dir=tmp_path / "out_dp_shrink", dpi="auto")
     assert rep_sh["dp_diagnostics"]["shrunk_scored"] > 0
+
+
+def test_full_bar_rest_beats_sub_beat_turn_even_with_shrink_and_fullness(
+    tmp_path: Path,
+) -> None:
+    """A full-bar rest at fast tempo beats a <1-beat turn even when needing slight shrink or fuller/shorter fit."""
+    cfg = Config()
+
+    # Case A: Presto 2/4 (176 BPM -> 1 bar = 0.68s, <1 beat = 0.17s).
+    # Line 9 (100% full) has a sub-beat (~0.5b) rest; Line 10 (needs slight shrink ~93%) has a full 2/4 bar rest.
+    specs_a = [[{"kind": "busy"} for _ in range(4)] for _ in range(16)]
+    specs_a[8][3] = {"kind": "sub_beat_rest"}  # bar 36: ~0.5b (bad)
+    specs_a[9][3] = {"kind": "whole_rest"}     # bar 40: 2.0b = full bar rest (poor)
+
+    pdf_a = tmp_path / "presto_shrink_full_bar.pdf"
+    _render_vector_score_pdf(
+        pdf_a, specs_a, systems_per_page=8, time_sig="2/4", system_tempos={0: "Presto"}
+    )
+    _, syss_a, mvts_a = _analyze_score(pdf_a)
+    cands_a = build_turn_candidates(syss_a, mvts_a, cfg)
+    c_sub = next(c for c in cands_a if c.cut_after_bar == 36)
+    c_full = next(c for c in cands_a if c.cut_after_bar == 40)
+    assert c_sub.turn_grade == "bad"
+    assert c_full.turn_grade == "poor"
+    max_shrink_cost = abs(cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * 0.10)
+    max_fullness_cost = abs(cfg.empty_line_penalties[-1])
+    assert (c_full.score - c_sub.score) > (max_shrink_cost + max_fullness_cost)
+
+    rep_a = run_pipeline(pdf_a, out_dir=tmp_path / "out_presto_shrink", dpi="auto")
+    assert rep_a["turns"][0]["cut_after_bar"] == 40
+    assert 0.90 <= rep_a["pages"][0]["scale"] < 1.0
+
+    # Case B: Line 7 has a full-bar rest in Presto 2/4; fuller Line 9 has only a sub-beat (~0.5b) rest.
+    specs_b = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs_b[6][3] = {"kind": "whole_rest"}     # bar 28 (line 7): full bar rest (poor)
+    specs_b[8][3] = {"kind": "sub_beat_rest"}  # bar 36 (line 9): <1-beat rest (bad)
+
+    pdf_b = tmp_path / "presto_fullness_full_bar.pdf"
+    _render_vector_score_pdf(
+        pdf_b, specs_b, systems_per_page=8, time_sig="2/4", system_tempos={0: "Presto"}
+    )
+    rep_b = run_pipeline(pdf_b, out_dir=tmp_path / "out_presto_full", dpi="auto")
+    assert rep_b["turns"][0]["cut_after_bar"] == 28
+
+
+def test_avoids_single_bar_orphan_line_when_better_turn_exists_earlier(tmp_path: Path) -> None:
+    """Auto mode avoids cutting after bar 1 of a system (single-bar half-line orphan) when an earlier turn fits cleanly."""
+    # Capacity at 100% is 9 lines.
+    # Line 9 bar 1 (bar 33, m_idx=0) has a whole_rest -> cutting there ends p.1 with a single bar alone on line 9.
+    # Line 7 bar 4 (bar 28, full line) has an equal whole_rest 2 lines earlier without creating a 1-bar orphan.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs[6][3] = {"kind": "whole_rest"}  # bar 28: end of line 7 (clean full line)
+    specs[8][0] = {"kind": "whole_rest"}  # bar 33: 1st bar of line 9 (would be 1-bar orphan half-line)
+
+    pdf_path = tmp_path / "avoid_orphan_line.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    cands = build_turn_candidates(systems, movements, Config())
+    c28 = next(c for c in cands if c.cut_after_bar == 28)
+    c33 = next(c for c in cands if c.cut_after_bar == 33)
+    assert "single_bar_orphan_line" in c33.flags
+    assert c33.is_single_bar_orphan is True
+    assert "single_bar_orphan_line" not in c28.flags
+    assert c28.is_single_bar_orphan is False
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_no_orphan", dpi="auto")
+    assert rep["turns"][0]["cut_after_bar"] == 28
+    assert rep["turns"][0]["mid_line"] is False
