@@ -1,0 +1,188 @@
+{
+  "piece": "Sonata 2, violin part",
+  "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
+  "generated": "2026-12-11 from build-1 auto mode (dpi auto, min scale 90%); locks current behaviour as the reference",
+  "output_pages": 14,
+  "movements": [
+    {
+      "label": "I",
+      "bars": 235
+    },
+    {
+      "label": "II",
+      "bars": 160
+    }
+  ],
+  "multibar_rests": [
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 1,
+      "bar_start": 53,
+      "bars": 2,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 2,
+      "bar_start": 56,
+      "bars": 7,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 6,
+      "bar_start": 87,
+      "bars": 2,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 6,
+      "bar_start": 89,
+      "bars": 2,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 1,
+      "bar_start": 108,
+      "bars": 2,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 1,
+      "bar_start": 111,
+      "bars": 3,
+      "count_source": "confirmed"
+    },
+    {
+      "movement": "I",
+      "orig_page": 4,
+      "orig_system": 4,
+      "bar_start": 187,
+      "bars": 2,
+      "count_source": "bar-numbers"
+    },
+    {
+      "movement": "II",
+      "orig_page": 8,
+      "orig_system": 7,
+      "bar_start": 77,
+      "bars": 2,
+      "count_source": "bar-numbers"
+    }
+  ],
+  "turns": [
+    {
+      "movement": "I",
+      "orig_page": 1,
+      "orig_system": 5,
+      "cut_after_bar": 26,
+      "next_start_bar": 27,
+      "mid_line": true
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 1,
+      "cut_after_bar": 55,
+      "next_start_bar": 56,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 7,
+      "cut_after_bar": 96,
+      "next_start_bar": 97,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 6,
+      "cut_after_bar": 144,
+      "next_start_bar": 145,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 4,
+      "orig_system": 4,
+      "cut_after_bar": 188,
+      "next_start_bar": 189,
+      "mid_line": true
+    },
+    {
+      "movement": "I",
+      "orig_page": 4,
+      "orig_system": 9,
+      "cut_after_bar": 216,
+      "next_start_bar": 217,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 5,
+      "orig_system": 5,
+      "cut_after_bar": 235,
+      "next_start_bar": 1,
+      "mid_line": false
+    },
+    {
+      "movement": "II",
+      "orig_page": 6,
+      "orig_system": 6,
+      "cut_after_bar": 19,
+      "next_start_bar": 20,
+      "mid_line": true
+    },
+    {
+      "movement": "II",
+      "orig_page": 7,
+      "orig_system": 3,
+      "cut_after_bar": 37,
+      "next_start_bar": 38,
+      "mid_line": true
+    },
+    {
+      "movement": "II",
+      "orig_page": 8,
+      "orig_system": 1,
+      "cut_after_bar": 55,
+      "next_start_bar": 56,
+      "mid_line": true
+    },
+    {
+      "movement": "II",
+      "orig_page": 8,
+      "orig_system": 7,
+      "cut_after_bar": 78,
+      "next_start_bar": 79,
+      "mid_line": true
+    },
+    {
+      "movement": "II",
+      "orig_page": 9,
+      "orig_system": 5,
+      "cut_after_bar": 122,
+      "next_start_bar": 123,
+      "mid_line": false
+    },
+    {
+      "movement": "II",
+      "orig_page": 10,
+      "orig_system": 3,
+      "cut_after_bar": 149,
+      "next_start_bar": 150,
+      "mid_line": false
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "piece": "Fratres, violin part",
+  "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
+  "generated": "2026-12-11 from build-1 auto mode (dpi auto, min scale 90%); locks current behaviour as the reference",
+  "output_pages": 8,
+  "movements": [
+    {
+      "label": "I",
+      "bars": 79
+    }
+  ],
+  "multibar_rests": [],
+  "turns": [
+    {
+      "movement": "I",
+      "orig_page": 1,
+      "orig_system": 5,
+      "cut_after_bar": 5,
+      "next_start_bar": 6,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 3,
+      "cut_after_bar": 11,
+      "next_start_bar": 12,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 4,
+      "cut_after_bar": 26,
+      "next_start_bar": 27,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 4,
+      "orig_system": 3,
+      "cut_after_bar": 34,
+      "next_start_bar": 35,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 5,
+      "orig_system": 4,
+      "cut_after_bar": 48,
+      "next_start_bar": 49,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 6,
+      "orig_system": 3,
+      "cut_after_bar": 57,
+      "next_start_bar": 58,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 7,
+      "orig_system": 2,
+      "cut_after_bar": 67,
+      "next_start_bar": 68,
+      "mid_line": false
+    }
+  ]
+}

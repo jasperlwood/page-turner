@@ -57,4 +57,5 @@ only code, docs, and fact-only reference data (bar numbers, page/system position
 - `AGENTS.md`: rules agents read automatically
 - `HANDOFF-01-gemini.md`: build 1 brief for Gemini (Antigravity)
 - `tests/reference/brahms_op25_expected_turns.json`: the 19 approved Brahms turns
+- `tests/reference/{sonata2,chaconne,fratres,borodin}_expected.json`: locked reference for the other private test parts (bars per movement, multi-bar rests, turns); checked by `tests/test_private_parts_reference.py`. All private parts can share one folder: tests find each PDF by name in `PAGE_TURNER_PRIVATE_DIR` and skip a part that is missing.
 - `tests/synthetic/`: 3 original, self-written CC0-licensed `.mscx` test parts + ground-truth `.json` + `engraver.py` (`part1_rests_and_turns.mscx`, `part2_midline_and_clefs.mscx`, `part3_two_movements.mscx` — all self-written specifically for Page Turner testing; see `tests/synthetic/README.md`)
