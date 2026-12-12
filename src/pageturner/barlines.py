@@ -85,8 +85,30 @@ def match_digit_component_with_margin(
         return ("?", 0.0, 0.0)
     ranked = sorted(per_digit_best.items(), key=lambda kv: kv[1], reverse=True)
     best_digit, best_score = ranked[0]
+    # An '8' has two closed loops; a bold '3' with ball ends can still match '8' best. When '3'
+    # is close behind and the shape has no enclosed hole at all, it is a '3'.
+    if (
+        best_digit == "8"
+        and per_digit_best.get("3", 0.0) >= best_score - 0.15
+        and _count_enclosed_holes(comp_bw) == 0
+    ):
+        del per_digit_best["8"]
+        ranked = sorted(per_digit_best.items(), key=lambda kv: kv[1], reverse=True)
+        best_digit, best_score = ranked[0]
     second_score = ranked[1][1] if len(ranked) > 1 else 0.0
     return (best_digit, best_score, best_score - second_score)
+
+
+def _count_enclosed_holes(comp_bw: np.ndarray) -> int:
+    """Background regions fully enclosed by ink (ignoring specks under 1% of the box)."""
+    if comp_bw.size == 0:
+        return 0
+    bg = (comp_bw == 0).astype(np.uint8)
+    bg = np.pad(bg, 1, constant_values=1)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(bg, connectivity=4)
+    border = lab[0, 0]
+    min_area = max(2, int(0.01 * comp_bw.shape[0] * comp_bw.shape[1]))
+    return sum(1 for l in range(1, n) if l != border and st[l, cv2.CC_STAT_AREA] >= min_area)
 
 
 def match_digit_component(
@@ -116,7 +138,11 @@ def read_number_from_crop(
 
     min_h = max(5.0, min_digit_h_s * staff_space)
     max_h = max(min_h + 4.0, max_digit_h_s * staff_space)
-    max_w = max(8.0, 1.55 * staff_space)
+    # Tall multi-rest counts can be wider than the 1.55 s that suits bar numbers. A printed
+    # digit is at most ~0.8 of its own height wide; a wider one is only accepted in those
+    # proportions (pencilled fingerings are broader: 0.84-0.95 of their height).
+    narrow_w = max(8.0, 1.55 * staff_space)
+    max_w = max(narrow_w, 0.80 * max_h)
 
     comps: list[tuple[int, int, int, int]] = []
     rejected_mask = np.zeros_like(bw)
@@ -127,7 +153,7 @@ def read_number_from_crop(
             if y + h >= filter_staff_connected_y - max(2, int(round(0.15 * staff_space))):
                 rejected_mask[labels == lbl] = 255
                 continue
-        if h < min_h or h > max_h or w < 2 or w > max_w:
+        if h < min_h or h > max_h or w < 2 or w > max_w or (w > narrow_w and w > 0.82 * h):
             if h >= 0.70 * min_h and area >= max(6, int(0.10 * staff_space * staff_space)):
                 rejected_mask[labels == lbl] = 255
             continue

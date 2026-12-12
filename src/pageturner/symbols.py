@@ -267,6 +267,37 @@ def _read_stacked_ts_number(
     return (val, float(np.mean(scores)), gx0, gx1)
 
 
+def _first_ink_x_after(bw: np.ndarray, system: System, x_from: float, *, max_gap_s: float) -> float:
+    """x of the first symbol inside the staff (staff lines erased) after `x_from`.
+
+    Ink that touches `x_from` is taken as the end of the header and skipped up to the first
+    clear gap. Returns `x_from` itself when nothing starts within `max_gap_s` staff spaces."""
+    h, w = bw.shape
+    s = system.staff_space
+    xa = max(0, int(round(x_from)))
+    xb = min(w, int(round(x_from + max_gap_s * s)))
+    ya = max(0, int(round(system.line_ys[0] - 0.30 * s)))
+    yb = min(h, int(round(system.line_ys[4] + 0.30 * s)))
+    if xb <= xa + 2 or yb <= ya + 6:
+        return float(x_from)
+    sub = bw[ya:yb, xa:xb]
+    dx = 0.5 * (xa + xb) - 0.5 * w
+    nom_ys = tuple(ly + system.staff_slope * dx - ya for ly in system.line_ys)
+    clean = erase_staff_lines(sub, _refine_local_line_ys(sub, nom_ys, s), s)
+    tall_cols = (clean > 0).sum(axis=0) >= max(2, int(round(0.30 * s)))
+    # Ink touching `x_from` continues the header (a clef tail past its box): skip it up to
+    # the first clear gap of 0.25 s, then take the next symbol.
+    gap = max(2, int(round(0.25 * s)))
+    i = 0
+    if tall_cols.size and tall_cols[0]:
+        blank = 0
+        while i < tall_cols.size and blank < gap:
+            blank = 0 if tall_cols[i] else blank + 1
+            i += 1
+    idx = np.flatnonzero(tall_cols[i:])
+    return float(xa + i + idx[0]) if idx.size else float(x_from)
+
+
 def read_time_signature_in_window(
     gray: np.ndarray,
     bw: np.ndarray,
@@ -406,9 +437,26 @@ def _read_touching_fraction(
     """
     rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
     n_cc, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    boxes = [[int(v) for v in stats[lbl][:4]] for lbl in range(1, n_cc) if int(stats[lbl][4]) >= 0.12 * s * s]
+
+    def _with_cut_pieces(box: list[int]) -> tuple[int, int, int, int]:
+        """Add pieces that staff-line erasure cut off directly above/below (e.g. a '5' top bar)."""
+        x0, y0, x1, y1 = box[0], box[1], box[0] + box[2], box[1] + box[3]
+        for bx, by, bw_, bh in boxes:
+            ov = min(x1, bx + bw_) - max(x0, bx)
+            if ov < 0.5 * min(bw_, x1 - x0) or bh > 1.6 * s:
+                continue
+            above = by < y0 and by + bh >= y0 - 0.4 * s
+            below = by + bh > y1 and by <= y1 + 0.4 * s
+            if above or below:
+                x0, y0, x1, y1 = min(x0, bx), min(y0, by), max(x1, bx + bw_), max(y1, by + bh)
+        return (x0, y0, x1 - x0, y1 - y0)
+
     tall: list[tuple[int, int, int, int]] = []
-    for lbl in range(1, n_cc):
-        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+    for box in boxes:
+        if box[3] < 2.5 * s:
+            continue
+        cx, cy, cw, ch = _with_cut_pieces(box)
         # A joined digit stack runs from about the top line to about the bottom line
         # (a clef is taller and sticks out; notes and stems are not this shape).
         if not (3.3 * s <= ch <= 4.7 * s and 0.32 * s <= cw <= 4.6 * s):
@@ -428,6 +476,17 @@ def _read_touching_fraction(
         return None
     gx0 = max(0, min(c[0] for c in tall) - 1)
     gx1 = min(clean.shape[1], max(c[0] + c[2] for c in tall) + 1)
+    # A second digit beside the joined stack (the '1' of 16 or 12) may not be joined to it:
+    # widen the read to digit-sized shapes inside the staff within 0.6 s of the stack.
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        if not (1.0 * s <= ch <= 3.0 * s and cw <= 1.6 * s and area >= 0.18 * s * s):
+            continue
+        if cy < rel_y0 - 0.5 * s or cy + ch > rel_y4 + 0.5 * s:
+            continue
+        if cx + cw >= gx0 - 0.6 * s and cx <= gx1 + 0.6 * s and not (cx >= gx0 and cx + cw <= gx1):
+            gx0 = max(0, min(gx0, cx - 1))
+            gx1 = min(clean.shape[1], max(gx1, cx + cw + 1))
     top = bot = None
     if raw is not None:
         # Primary: read each half on the un-erased image, ignoring the staff-line rows (erasing
@@ -467,6 +526,7 @@ def _match_digit_line_masked(
     crop: np.ndarray,
     mask_rows: np.ndarray,
     allow_zero: bool,
+    allowed: str | None = None,
 ) -> tuple[str, float, float]:
     """Match one digit crop against bold/plain serif digits, ignoring staff-line rows.
 
@@ -488,6 +548,8 @@ def _match_digit_line_masked(
     if float(cand.std()) < 1e-3:
         return ("?", 0.0, 0.0)
     pool = "0123456789" if allow_zero else "123456789"
+    if allowed is not None:
+        pool = "".join(d for d in pool if d in allowed)
     best: dict[str, float] = {}
     for style in ("tibo", "hebo", "tiro"):
         for d, tmpl in _build_digit_templates(style).items():
@@ -506,13 +568,55 @@ def _match_digit_line_masked(
                 best[d] = sc
     if not best:
         return ("?", 0.0, 0.0)
+    all_scores = dict(best)
     # Topology check (font-independent): keep only digits whose closed loops match.
     best = {d: sc for d, sc in best.items() if hole_options & set(_DIGIT_HOLES[d])}
     if not best:
         return ("?", 0.0, 0.0)
+    # A staff line across the open left side of a '3' can close it into loops (an '8' or '6'
+    # to the loop count). When the digit is open on the left beside its inner staff line it
+    # cannot be 0, 6 or 8, which have a left wall there.
+    if _left_side_open(crop > 0, mask_rows):
+        # The loop count was fooled by the line, so choose among all open-left digits.
+        open_left = {d: sc for d, sc in all_scores.items() if d not in "068"}
+        if open_left:
+            best = open_left
     ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
     margin = ranked[0][1] - (ranked[1][1] if len(ranked) > 1 else 0.0)
     return (ranked[0][0], ranked[0][1], margin)
+
+
+def _left_side_open(ink: np.ndarray, mask_rows: np.ndarray) -> bool:
+    """True when a digit is open on the left where the inner staff line crosses it.
+
+    The staff line through the middle of a stacked meter digit can close the open left side
+    of a '3' so that it counts as two loops, like an '8'. Beside that line an '8' (and a '0' or
+    '6') has its left wall, ink in the leftmost few columns; a '3' does not. Looks at up to two
+    line-free rows directly above and below each inner line band (digit ink on both sides):
+    open when one of those rows has no ink in its left half."""
+    h, w = ink.shape
+    rows = np.flatnonzero(mask_rows)
+    if rows.size == 0 or w < 3:
+        return False
+    bands: list[tuple[int, int]] = []
+    a = b = int(rows[0])
+    for r in rows[1:]:
+        r = int(r)
+        if r == b + 1:
+            b = r
+        else:
+            bands.append((a, b))
+            a = b = r
+    bands.append((a, b))
+    lim = 0.50 * w
+    for a, b in bands:
+        above = [r for r in (a - 2, a - 1) if 0 <= r < h and not mask_rows[r] and ink[r].any()]
+        below = [r for r in (b + 1, b + 2) if 0 <= r < h and not mask_rows[r] and ink[r].any()]
+        if not above or not below:
+            continue  # not an inner line: the digit is not on both sides of it
+        if any(int(np.flatnonzero(ink[r])[0]) >= lim for r in above + below):
+            return True
+    return False
 
 
 _DIGIT_HOLES: dict[str, tuple[int, ...]] = {
@@ -640,8 +744,19 @@ def _read_ts_number_line_masked(
         if not (1.2 * s <= dh <= 2.7 * s) or (c1 - c0) > 2.2 * s:
             return None
         crop = region[r0:r1, c0:c1].astype(np.uint8) * 255
-        d, sc, margin = _match_digit_line_masked(crop, masked[r0:r1], allow_zero=(gi > 0))
-        if d == "?" or sc < (0.55 if strict else 0.48) or margin < 0.02:
+        # A denominator is a power of two (1, 2, 4, 8, 16, 32): read only digits that can form one.
+        allowed = None
+        if not top:
+            if len(groups) == 1:
+                allowed = "1248"
+            elif gi == 0:
+                allowed = "13"
+            else:
+                allowed = {"1": "6", "3": "2"}.get(digits[0], "")
+        d, sc, margin = _match_digit_line_masked(crop, masked[r0:r1], allow_zero=(gi > 0), allowed=allowed)
+        # With one allowed digit there is no runner-up: the score alone must hold.
+        need_margin = 0.02 if (allowed is None or len(allowed) > 1) else 0.0
+        if d == "?" or sc < (0.55 if strict else 0.48) or margin < need_margin:
             return None
         digits.append(d)
         scores.append(sc)
@@ -752,7 +867,15 @@ def _find_unnumbered_hbar(
         return False
     n_l, labels, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
     min_area = max(3, int(round(0.12 * s * s)))
-    big = [lbl for lbl in range(1, n_l) if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area]
+    # Only shapes reaching into the staff count (its unread number above it does not)
+    st_top, st_bot = rel_ys[0] - 0.3 * s, rel_ys[4] + 0.3 * s
+    big = [
+        lbl
+        for lbl in range(1, n_l)
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area
+        and stats[lbl, cv2.CC_STAT_TOP] + stats[lbl, cv2.CC_STAT_HEIGHT] > st_top
+        and stats[lbl, cv2.CC_STAT_TOP] < st_bot
+    ]
     if len(big) != 1:
         return False
     lbl = big[0]
@@ -771,7 +894,10 @@ def _find_unnumbered_hbar(
         best = max(best, run)
     if best < max(3, int(round(0.32 * s))):
         return False
-    return _count_note_stems(clean, rel_ys, s) == 0
+    staff_only = clean.copy()
+    staff_only[: max(0, int(st_top)), :] = 0
+    staff_only[min(h, int(st_bot) + 1) :, :] = 0
+    return _count_note_stems(staff_only, rel_ys, s) == 0
 
 
 def _column_vertical_runs(patch_bw: np.ndarray) -> tuple[int, list[int]]:
@@ -1606,6 +1732,9 @@ def _analyze_measure_contents(
         and 2 <= tall_cnt <= 99
         and tall_conf >= 0.45
         and tall_bb is not None
+        # No H-bar confirms this style, so its numeral keeps the usual digit width: only an
+        # H-bar style may use the wider limit (a pencilled fingering over notes is wide too).
+        and tall_bb.width <= 1.55 * s
         and _is_isolated_multibar_numeral(tall_bb)
     ):
         st0 = max(0, int(round(rel_ys[0])))
@@ -2233,6 +2362,19 @@ def analyze_systems_symbols(
             content_x0 + 3.2 * s,
             strict_mid_measure=(sys_i not in mvt_start_indices),
         )
+        if ts_res is None:
+            # A line-start meter is the first thing after the clef/key, however far it is
+            # spaced: look again from the first symbol after the header.
+            ts_x0 = _first_ink_x_after(bw, sys, content_x0, max_gap_s=3.0)
+            if ts_x0 > content_x0 + 0.5 * s:
+                ts_res = read_time_signature_in_window(
+                    page.gray,
+                    bw,
+                    sys,
+                    ts_x0 - 0.30 * s,
+                    ts_x0 + 3.2 * s,
+                    strict_mid_measure=(sys_i not in mvt_start_indices),
+                )
         if ts_res is not None:
             ts_label, ts_bpb, ts_x1 = ts_res
             sys.opening_time_sig = ts_label
