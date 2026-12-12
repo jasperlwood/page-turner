@@ -83,6 +83,20 @@ def _detect_page_native_dpi(page: pymupdf.Page, cfg: Config) -> int:
     return int(cfg.vector_default_dpi)
 
 
+def _page_is_scan(page: pymupdf.Page) -> bool:
+    """True when one raster image covers more than half of the page (a scanned page)."""
+    rect = page.rect
+    page_area = max(1.0, rect.width * rect.height)
+    for info in page.get_image_info():
+        bbox = info.get("bbox")
+        if not bbox:
+            continue
+        cov = max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1]) / page_area
+        if cov > 0.50:
+            return True
+    return False
+
+
 def render_pdf(
     pdf_path: str | Path,
     dpi: str | int = "auto",
@@ -116,6 +130,7 @@ def render_pdf(
                     dpi_y=float(dpi_y),
                     page_width_pt=float(rect.width),
                     page_height_pt=float(rect.height),
+                    is_scan=_page_is_scan(page),
                 )
             )
     return pages

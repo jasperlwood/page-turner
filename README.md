@@ -24,6 +24,7 @@ and analysis cache (`<name>.pageturner.json`) into the `--out-dir` folder.
 
 Optional flags:
 - `--fixes path\to\part.fixes.txt` (or place `<name>.fixes.txt` next to the PDF or output) to force/block turns or override tempos.
+  A fixes file can also set a meter the reader could not read: `time I 4/4` (movement number or Roman numeral; `C`, `C|` or `n/d`). Every guess the reader makes is listed under "Reading Notes & Guesses" in the report, with the fixes line that would correct it.
 - `--turns "51,78,132"` for manual page-start bar numbers.
 
 ## Status (Dec 7 2026)

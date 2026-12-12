@@ -401,6 +401,13 @@ def _compose_line_crop(
         xa = max(0, int(round(ln.staff_x0 - pad_left)))
         if printed_bn_tuple is not None:
             xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
+        # Owned ink (e.g. a clef on a scan whose staff lines start faint) may begin left of the
+        # padded staff start: widen until the left edge is clear, as the right edge does.
+        min_xa = max(0, xa - max(4, int(round(3.0 * s))))
+        while xa > min_xa and (
+            (src_page.gray[ya:yb, xa] < 200) & (own.owner_map[ya:yb, xa] == local_k)
+        ).any():
+            xa -= 1
         if ln.is_half_left:
             right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
             xb = _extend_half_left_right_edge(
@@ -410,7 +417,7 @@ def _compose_line_crop(
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
             xb = base_xb
-            max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+            max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
             while xb < max_r_ext and (
                 (src_page.gray[ya:yb, xb - 1] < 200)
                 & (own.owner_map[ya:yb, xb - 1] == local_k)
@@ -420,7 +427,7 @@ def _compose_line_crop(
         rel_y0 = ln.line_ys[0] - ya
         rel_y4 = ln.line_ys[4] - ya
         owner_sub = own.owner_map[ya:yb, xa:xb]
-        f_mask = build_foreign_mask(owner_sub, local_k)
+        f_mask = build_foreign_mask(owner_sub, local_k, crop)
         # Also mask any non-owned dark chrome left of opening barline (e.g. close "Violine" label)
         staff_x0_in_crop = ln.staff_x0 - xa
         mask_x = max(0, int(round(staff_x0_in_crop - 0.35 * s)))
@@ -458,7 +465,7 @@ def _compose_line_crop(
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
         music_xb = base_xb
-        max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+        max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
         while music_xb < max_r_ext and (
             (src_page.gray[ya:yb, music_xb - 1] < 200)
             & (own.owner_map[ya:yb, music_xb - 1] == local_k)
@@ -482,7 +489,14 @@ def _compose_line_crop(
             unmasked_in_staff > 0
             and sp_dark_in_staff >= max(3, int(round(0.55 * unmasked_in_staff)))
         )
-        outside_dark = dark_rel[:out_r0].any() or dark_rel[out_r1:].any()
+        # Only ink that stays in the crop counts: another staff's ink here is whitened anyway.
+        # Staff-line pixels are not glyph ink either (on scans a line can sit a few px off its fit).
+        kept_dark = (
+            dark_rel
+            & ~allowed
+            & ~build_foreign_mask(own.owner_map[ya:yb, music_xa : music_xa + 1], local_k)[:, 0]
+        )
+        outside_dark = kept_dark[:out_r0].any() or kept_dark[out_r1:].any()
         if tall_barline_edge or (sp_dark_in_staff > 0 and not outside_dark):
             music_xa += 1
         else:
@@ -505,7 +519,9 @@ def _compose_line_crop(
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
     rel_y4 = ln.line_ys[4] - ya
-    music_f_mask = build_foreign_mask(own.owner_map[ya:yb, music_xa:music_xb], local_k)
+    music_f_mask = build_foreign_mask(
+        own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
+    )
     music_crop[music_f_mask] = 255
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
@@ -533,6 +549,23 @@ def _compose_line_crop(
     # Expand vertical bounds if needed so the prepended clef is NEVER clipped at top or bottom
     hdr_min_y = max(0, int(np.floor(hdr_end_ys[0] - 2.35 * s)))
     hdr_max_y = min(hdr_page.height, int(np.ceil(hdr_end_ys[4] + 2.35 * s)))
+    # Owned header ink still touching an edge (a clef on a scan can start left of the found
+    # staff start, or reach further up/down): widen until the edge is clear, within limits.
+    def _owned_dark(y0: int, y1: int, x0: int, x1: int) -> bool:
+        return bool(
+            ((hdr_page.gray[y0:y1, x0:x1] < 200) & (hdr_own.owner_map[y0:y1, x0:x1] == hdr_local_k)).any()
+        )
+
+    ext = max(4, int(round(3.0 * s)))
+    hxa_min = max(0, hxa - ext)
+    while hxa > hxa_min and _owned_dark(hdr_min_y, hdr_max_y, hxa, hxa + 1):
+        hxa -= 1
+    y_min_lim = max(0, hdr_min_y - max(2, int(round(1.0 * s))))
+    while hdr_min_y > y_min_lim and _owned_dark(hdr_min_y, hdr_min_y + 1, hxa, hxb):
+        hdr_min_y -= 1
+    y_max_lim = min(hdr_page.height, hdr_max_y + max(2, int(round(1.0 * s))))
+    while hdr_max_y < y_max_lim and _owned_dark(hdr_max_y - 1, hdr_max_y, hxa, hxb):
+        hdr_max_y += 1
     mh = music_crop.shape[0]
     rel_comb_top = min(0, hdr_min_y - dy_hdr)
     rel_comb_bot = max(mh, hdr_max_y - dy_hdr)
@@ -546,7 +579,9 @@ def _compose_line_crop(
     dst_y1 = dst_y0 + max(0, src_y1 - src_y0)
 
     hdr_patch_raw = hdr_page.gray[src_y0:src_y1, hxa:hxb].copy()
-    hdr_f_sub = build_foreign_mask(hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k)
+    hdr_f_sub = build_foreign_mask(
+        hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k, hdr_page.gray[src_y0:src_y1, hxa:hxb]
+    )
     hdr_patch_raw[hdr_f_sub] = 255
 
     # Erase ONLY hdr_sys's printed bar number / disconnected above-staff text (never touch connected clef curl)

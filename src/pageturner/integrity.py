@@ -249,6 +249,17 @@ def _verify_single_line_pixels(
     else:
         right_clip = int((emb_music[:, -1] < 200).sum())
 
+    # A crop edge lying on the page edge cannot clip anything: ink there was already cut off
+    # in the source (a scan that runs off the page), which preprocessing reports.
+    if orig_page is not None:
+        if rec.src_ya <= 0:
+            top_clip = 0
+        if rec.src_yb >= orig_page.height:
+            bot_clip = 0
+        if rec.src_xa <= 0:
+            left_clip = 0
+        if rec.src_xb >= orig_page.width:
+            right_clip = 0
     if top_clip > 0 or bot_clip > 0 or left_clip > 0 or right_clip > 0:
         edges = []
         if top_clip > 0:

@@ -321,6 +321,112 @@ def _estimate_system_slope_and_span(
     return (float(slope), float(x0), float(x1))
 
 
+def _faint_lines_continue(
+    gray: np.ndarray,
+    lines: tuple[float, ...],
+    slope: float,
+    x_mid: float,
+    xa: int,
+    xb: int,
+    s: float,
+    direction: int = 1,
+) -> int:
+    """Rightmost x in [xa, xb) up to which >= 3 of 5 lines continue at a light threshold
+    (strips of ~1 s; the first offset is searched within +-0.45 s, then re-fit within +-1 px
+    per strip, following a bowed page); xa - 1 if they do not."""
+    h, w = gray.shape
+    ink = gray < 215
+    step = max(6, int(round(1.0 * s)))
+    cur = 0
+    last_ok = xa - 1 if direction > 0 else xb
+    misses = 0
+    x = xa if direction > 0 else xb - step
+    wide = max(2, int(round(0.45 * s)))
+    first = True
+    while (x + step <= min(xb, w)) if direction > 0 else (x >= max(xa, 0)):
+        best_n, best_dy = -1, cur
+        span = range(cur - wide, cur + wide + 1) if first else range(cur - 1, cur + 2)
+        for dy in span:
+            n = 0
+            for ly in lines:
+                yy = int(round(ly + slope * (x + 0.5 * step - x_mid))) + dy
+                if 1 <= yy < h - 1 and ink[yy - 1 : yy + 2, x : x + step].any(axis=0).mean() >= 0.5:
+                    n += 1
+            if n > best_n or (n == best_n and abs(dy - cur) < abs(best_dy - cur)):
+                best_n, best_dy = n, dy
+        if best_n >= 3:
+            cur = best_dy
+            last_ok = x + step - 1 if direction > 0 else x
+            misses = 0
+            first = False
+        else:
+            misses += 1
+            if misses > 2:
+                break
+        x += step * direction
+    return last_ok
+
+
+def _drop_crowded_staves(staves: list[tuple], page: PageImage) -> list[tuple]:
+    """Two staves closer than 1.5 s cannot both be real (e.g. a ladder of ledger lines over
+    dense notes passes as five lines): keep the one with the longer span."""
+    if len(staves) < 2:
+        return staves
+    order = sorted(range(len(staves)), key=lambda i: staves[i][0][0])
+    keep = [True] * len(staves)
+    for a, b in zip(order, order[1:]):
+        if not (keep[a] and keep[b]):
+            continue
+        la, sa, xa0, xa1, _ = staves[a]
+        lb, sb, xb0, xb1, _ = staves[b]
+        if lb[0] - la[4] < 1.5 * max(sa, sb):
+            drop = a if (xa1 - xa0) < (xb1 - xb0) else b
+            keep[drop] = False
+            ld = staves[drop][0]
+            page.notes.append(
+                f"dropped a false staff at y={int(ld[0])}-{int(ld[4])} (too close to another; "
+                f"likely ledger lines)"
+            )
+    return [st for i, st in enumerate(staves) if keep[i]]
+
+
+def _extend_short_staff_ends(
+    gray: np.ndarray,
+    staves: list[tuple],
+    page: PageImage,
+) -> list[tuple]:
+    """A staff ending > 4 s short of the page's common right (or left) edge is re-checked with
+    a lighter ink threshold, and extended as far as its lines really continue (faint scans,
+    bowed pages, or lines hidden under dense beams that threw off the straight-line fit)."""
+    if len(staves) < 3:
+        return staves
+    med_x1 = float(np.median([st[3] for st in staves]))
+    med_x0 = float(np.median([st[2] for st in staves]))
+    out = []
+    for lines, s_sys, sx0, sx1, slope in staves:
+        if med_x1 - sx1 > 4.0 * s_sys:
+            x_mid = 0.5 * (sx0 + sx1)
+            new_x1 = _faint_lines_continue(gray, lines, slope, x_mid, int(sx1) + 1, int(med_x1 + 1.0 * s_sys), s_sys)
+            if new_x1 > sx1 + 2.0 * s_sys:
+                note = (
+                    f"staff {len(out) + 1}: faint staff lines followed past x={int(sx1)} to x={new_x1}"
+                )
+                page.notes.append(note)
+                sx1 = float(min(new_x1, med_x1 + 0.5 * s_sys))
+        if sx0 - med_x0 > 4.0 * s_sys:
+            x_mid = 0.5 * (sx0 + sx1)
+            new_x0 = _faint_lines_continue(
+                gray, lines, slope, x_mid, int(med_x0 - 1.0 * s_sys), int(sx0), s_sys, direction=-1
+            )
+            if new_x0 < sx0 - 2.0 * s_sys:
+                page.notes.append(
+                    f"staff {len(out) + 1}: faint staff lines followed back from x={int(sx0)} to x={new_x0}"
+                )
+                sx0 = float(max(new_x0, med_x0 - 0.5 * s_sys))
+        out.append((lines, s_sys, sx0, sx1, slope))
+    return out
+
+
 def detect_systems_on_page(
     page: PageImage,
     global_start_index: int = 0,
@@ -377,6 +483,9 @@ def detect_systems_on_page(
         page.title_bbox = None
         return []
 
+    detected_staves = _drop_crowded_staves(detected_staves, page)
+    detected_staves = _extend_short_staff_ends(page.gray, detected_staves, page)
+
     systems: list[System] = []
     for idx, (lines, s_sys, sx0, sx1, slope) in enumerate(detected_staves):
         y0, y4 = lines[0], lines[4]
@@ -396,7 +505,10 @@ def detect_systems_on_page(
             )
         )
 
-    ownership = compute_page_staff_ownership(page, systems)
+    ownership = compute_page_staff_ownership(page, systems, cfg=cfg)
+    for note in ownership.notes:
+        if note not in page.notes:
+            page.notes.append(note)
     if ownership_out is not None:
         ownership_out[page.page_number] = ownership
     for sys_obj, (ya, yb) in zip(systems, ownership.crop_bounds):

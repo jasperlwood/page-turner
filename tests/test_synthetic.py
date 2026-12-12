@@ -412,8 +412,9 @@ def test_manual_mode_impossible_turn_fails_loudly_no_pdf(tmp_path: Path) -> None
     assert list(out_cli.glob("*.pdf")) == []
 
 
-def test_ocr_bar_number_conflict_fails_loudly_no_pdf(tmp_path: Path) -> None:
-    """Round 3 (3): Unexplained printed bar-number conflict fails loudly naming system & bars, no PDF."""
+def test_ocr_bar_number_conflict_is_reported_as_guess(tmp_path: Path) -> None:
+    """Robustness round: one printed bar number that contradicts the count (and is contradicted
+    by the next printed number) is a misread: the run continues and the report names it."""
     pdf_path = tmp_path / "ocr_conflict.pdf"
     # On part1, system 3 (0-based index 2) starts at counted bar 12; print conflicting bar 99 instead.
     engrave_mscx_to_pdf(
@@ -424,10 +425,10 @@ def test_ocr_bar_number_conflict_fails_loudly_no_pdf(tmp_path: Path) -> None:
     )
 
     out_dir = tmp_path / "out_conflict"
-    with pytest.raises(BarCountMismatchError) as exc_info:
-        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
-    msg = str(exc_info.value)
-    assert "S3" in msg
-    assert "99" in msg
-    assert "12" in msg
-    assert list(out_dir.glob("*.pdf")) == []
+    run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert len(list(out_dir.glob("*.pdf"))) == 1
+    report = json.loads(next(out_dir.glob("*_report.json")).read_text())
+    guesses = [g for m in report["reading"]["movements"] for g in m["guesses"]]
+    hit = [g for g in guesses if "S3" in g and "99" in g]
+    assert hit, guesses
+    assert "12" in hit[0]

@@ -12,7 +12,7 @@ from pageturner import __version__ as PACKAGE_VERSION
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 6
+CACHE_SCHEMA_VERSION = 8
 
 
 def compute_code_fingerprint() -> str:
@@ -126,6 +126,7 @@ def _measure_to_dict(m: Measure) -> dict[str, Any]:
         "has_multibar_rest": bool(m.has_multibar_rest),
         "multibar_count": int(m.multibar_count),
         "detected_multibar_count": int(m.detected_multibar_count),
+        "multibar_count_source": str(m.multibar_count_source),
         "has_whole_rest": bool(m.has_whole_rest),
         "has_half_rest": bool(m.has_half_rest),
         "has_trailing_rest": bool(m.has_trailing_rest),
@@ -172,6 +173,7 @@ def _measure_from_dict(d: dict[str, Any]) -> Measure:
         has_multibar_rest=bool(d["has_multibar_rest"]),
         multibar_count=int(d["multibar_count"]),
         detected_multibar_count=int(d["detected_multibar_count"]),
+        multibar_count_source=str(d.get("multibar_count_source", "")),
         has_whole_rest=bool(d["has_whole_rest"]),
         has_half_rest=bool(d["has_half_rest"]),
         has_trailing_rest=bool(d["has_trailing_rest"]),
@@ -229,6 +231,9 @@ def _system_to_dict(s: System) -> dict[str, Any]:
         "last_bar": int(s.last_bar),
         "starts_new_movement": bool(s.starts_new_movement),
         "movement_title": s.movement_title,
+        "movement_start_reasons": list(s.movement_start_reasons),
+        "time_sig_source": s.time_sig_source,
+        "meter_changes_read": int(s.meter_changes_read),
         "barlines": [_barline_to_dict(b) for b in s.barlines],
         "measures": [_measure_to_dict(m) for m in s.measures],
     }
@@ -267,6 +272,9 @@ def _system_from_dict(d: dict[str, Any]) -> System:
         last_bar=int(d["last_bar"]),
         starts_new_movement=bool(d.get("starts_new_movement", False)),
         movement_title=str(d.get("movement_title", "")),
+        movement_start_reasons=[str(r) for r in d.get("movement_start_reasons", [])],
+        time_sig_source=str(d.get("time_sig_source", "")),
+        meter_changes_read=int(d.get("meter_changes_read", 0)),
         barlines=[_barline_from_dict(b) for b in d.get("barlines", [])],
         measures=[_measure_from_dict(m) for m in d.get("measures", [])],
     )
@@ -282,6 +290,16 @@ def _movement_to_dict(m: Movement) -> dict[str, Any]:
         "end_page": int(m.end_page),
         "end_system": int(m.end_system),
         "bar_count": int(m.bar_count),
+        "time_sig": m.time_sig,
+        "time_sig_source": m.time_sig_source,
+        "tempo_label": m.tempo_label,
+        "tempo_source": m.tempo_source,
+        "bar_numbers": m.bar_numbers,
+        "printed_bar_number_lines": int(m.printed_bar_number_lines),
+        "lines": int(m.lines),
+        "start_reasons": list(m.start_reasons),
+        "guesses": list(m.guesses),
+        "confirmations": list(m.confirmations),
     }
 
 
@@ -295,6 +313,16 @@ def _movement_from_dict(d: dict[str, Any]) -> Movement:
         end_page=int(d["end_page"]),
         end_system=int(d["end_system"]),
         bar_count=int(d["bar_count"]),
+        time_sig=str(d.get("time_sig", "")),
+        time_sig_source=str(d.get("time_sig_source", "printed")),
+        tempo_label=str(d.get("tempo_label", "")),
+        tempo_source=str(d.get("tempo_source", "")),
+        bar_numbers=str(d.get("bar_numbers", "printed")),
+        printed_bar_number_lines=int(d.get("printed_bar_number_lines", 0)),
+        lines=int(d.get("lines", 0)),
+        start_reasons=[str(r) for r in d.get("start_reasons", [])],
+        guesses=[str(g) for g in d.get("guesses", [])],
+        confirmations=[str(c) for c in d.get("confirmations", [])],
     )
 
 
@@ -310,6 +338,7 @@ def save_analysis_cache(
     page_plans: list[PagePlan],
     report_data: dict[str, Any],
     cfg: Config = Config(),
+    time_overrides: dict[int, str] | None = None,
 ) -> Path:
     """Save detected barlines, bar numbers, rests, staff geometry, and chosen turns to JSON."""
     mvt_labels = {m.index: m.label for m in movements}
@@ -367,6 +396,8 @@ def save_analysis_cache(
         "dpi_arg": str(dpi_arg),
         "dpi_used": float(dpi_used),
         "title_pages": [int(p.page_number) for p in pages if p.is_title_page],
+        "page_notes": {str(p.page_number): list(p.notes) for p in pages if p.notes},
+        "time_overrides": {str(k): v for k, v in sorted((time_overrides or {}).items())},
         "movements": [_movement_to_dict(m) for m in movements],
         "systems": [_system_to_dict(s) for s in systems],
         "chosen_turns": chosen_turns,
@@ -382,6 +413,7 @@ def load_analysis_cache(
     source_sha256: str,
     dpi_arg: str,
     cfg: Config = Config(),
+    time_overrides: dict[int, str] | None = None,
 ) -> dict[str, Any] | None:
     """Load cached analysis if matching source PDF, DPI mode, code version/fingerprint, and config."""
     if not cache_path.is_file():
@@ -410,6 +442,8 @@ def load_analysis_cache(
         movements = [_movement_from_dict(m) for m in data["movements"]]
         systems = [_system_from_dict(s) for s in data["systems"]]
         title_pages = {int(p) for p in data.get("title_pages", [])}
+        page_notes = {int(k): [str(n) for n in v] for k, v in data.get("page_notes", {}).items()}
+        cached_time_overrides = {int(k): str(v) for k, v in data.get("time_overrides", {}).items()}
         previous_run = {
             "turns": list(data.get("chosen_turns", [])),
             "pages": list(data.get("pages", [])),
@@ -419,9 +453,12 @@ def load_analysis_cache(
 
     if not systems or not movements:
         return None
+    if cached_time_overrides != dict(time_overrides or {}):
+        return None
 
     return {
         "title_pages": title_pages,
+        "page_notes": page_notes,
         "systems": systems,
         "movements": movements,
         "previous_run": previous_run,

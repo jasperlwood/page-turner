@@ -27,10 +27,12 @@ from pageturner.fixes import (
     parse_fixes_file,
     resolve_fixes,
     resolve_fixes_path,
+    time_overrides_from_fixes,
 )
 from pageturner.integrity import ImageIntegrityError
 from pageturner.layout import MissingClefKeyHeaderError, compose_output_pdf
 from pageturner.ownership import compute_page_staff_ownership
+from pageturner.preprocess import preprocess_pages
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
 from pageturner.staffs import detect_all_systems
@@ -78,6 +80,7 @@ def run_pipeline(
     fixes_path = None if is_manual else resolve_fixes_path(out_path, pdf_path, fixes)
     parsed_fixes = parse_fixes_file(fixes_path) if fixes_path is not None else None
 
+    time_overrides = time_overrides_from_fixes(parsed_fixes)
     source_sha256 = compute_file_sha256(pdf_path)
     c_path = cache_path_for(out_path, stem)
     cached = load_analysis_cache(
@@ -85,16 +88,22 @@ def run_pipeline(
         source_sha256=source_sha256,
         dpi_arg=str(active_cfg.dpi),
         cfg=active_cfg,
+        time_overrides=time_overrides,
     )
 
-    # Step 1a: Render source PDF pages (needed for image crops even on cache hit)
+    # Step 1a: Render source PDF pages (needed for image crops even on cache hit), then clean
+    # dirty scans (deterministic, so a cache hit sees the same pixels)
     pages = render_pdf(pdf_path, dpi=active_cfg.dpi, cfg=active_cfg)
+    preprocess_pages(pages, cfg=active_cfg)
 
     if cached is not None:
         cache_used = True
         title_page_set = cached["title_pages"]
         for page in pages:
             page.is_title_page = page.page_number in title_page_set
+            for note in cached.get("page_notes", {}).get(page.page_number, []):
+                if note not in page.notes:
+                    page.notes.append(note)
         systems = cached["systems"]
         movements = cached["movements"]
         previous_run = cached["previous_run"]
@@ -106,6 +115,12 @@ def run_pipeline(
         # Step 1b: Detect systems / title page (capturing per-page ownership once)
         ownership_map = {}
         systems = detect_all_systems(pages, cfg=active_cfg, ownership_out=ownership_map)
+        for page in pages:
+            if page.is_title_page and page.music_like_ink:
+                page.notes.append(
+                    "no staves could be read, but the page looks like music (ink across many "
+                    "rows): it is left out of the output; check this page of the original"
+                )
         if not systems:
             raise RuntimeError(f"No musical systems detected in {pdf_path.name}")
 
@@ -127,7 +142,9 @@ def run_pipeline(
                 sys.printed_bar_number_bbox = vis_bbox
 
         # Step 3: Detect symbols, rests, holds, beams, clefs, key signatures
-        header_library = analyze_systems_symbols(pages, systems, cfg=active_cfg)
+        header_library = analyze_systems_symbols(
+            pages, systems, cfg=active_cfg, time_overrides=time_overrides
+        )
 
         # Step 2b: Reconcile movements and exact bar numbers
         movements = reconcile_movements_and_bar_numbers(pages, systems)
@@ -183,8 +200,12 @@ def run_pipeline(
         allow_explicit_cuts=explicit_cuts or None,
     )
 
-    # Pre-render bar-count check (fail loudly before writing output PDF)
-    verify_bar_counts(planning_systems, page_plans, movements, pages=pages)
+    # Pre-render bar-count check (fail loudly before writing output PDF). Disagreements between
+    # the two barline readers on an original line are reading guesses: reported, not fatal.
+    reading_warnings: list[str] = []
+    verify_bar_counts(
+        planning_systems, page_plans, movements, pages=pages, reading_warnings=reading_warnings
+    )
 
     # Step 5 & 6a: Compose output PDF, verify pixel-exact integrity, and render missing bar numbers
     out_pdf_path = out_path / f"{stem}_ipad.pdf"
@@ -202,7 +223,12 @@ def run_pipeline(
 
     # Step 6b: Independent post-render bar-count verification
     bar_checks = verify_bar_counts(
-        planning_systems, page_plans, movements, rendered_metrics=rendered_metrics, pages=pages
+        planning_systems,
+        page_plans,
+        movements,
+        rendered_metrics=rendered_metrics,
+        pages=pages,
+        reading_warnings=reading_warnings,
     )
 
     # Step 6c: Build & write deterministic JSON + Markdown reports
@@ -227,6 +253,9 @@ def run_pipeline(
         integrity_summary=integrity_summary,
         dp_diagnostics=dp_diagnostics,
     )
+    if reading_warnings:
+        report_data["reading"]["barline_warnings"] = list(reading_warnings)
+        report_data["reading"]["guess_count"] += len(reading_warnings)
     json_path, md_path = write_reports(out_path, stem, report_data)
     save_analysis_cache(
         cache_path=c_path,
@@ -240,6 +269,7 @@ def run_pipeline(
         page_plans=page_plans,
         report_data=report_data,
         cfg=active_cfg,
+        time_overrides=time_overrides,
     )
     report_data["output_pdf"] = str(out_pdf_path)
     report_data["report_json"] = str(json_path)

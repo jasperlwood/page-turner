@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -933,20 +934,39 @@ def test_unbroken_note_to_note_silence_across_barline(tmp_path: Path) -> None:
     assert cand_by_bar[2].combined_rest_beats == pytest.approx(4.0, abs=0.1)
 
 
-def test_missing_time_signature_fails_loudly_no_pdf(tmp_path: Path) -> None:
-    """Missing/unreadable opening time signature raises TimeSignatureError (CLI exit 7)."""
+def test_missing_time_signature_is_a_reported_guess(tmp_path: Path) -> None:
+    """Robustness round: an unreadable opening meter no longer stops the run. The meter is
+    guessed (default 4/4 when nothing is known), and the report says so and how to fix it."""
     specs = [[{"kind": "busy"} for _ in range(4)]]
     pdf_path = tmp_path / "missing_ts.pdf"
     _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig=None)
 
     out_dir = tmp_path / "out_missing_ts"
-    with pytest.raises(TimeSignatureError):
-        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
-    assert list(out_dir.glob("*.pdf")) == []
-
     rc = cli_main([str(pdf_path), "--out-dir", str(out_dir)])
-    assert rc == 7
-    assert list(out_dir.glob("*.pdf")) == []
+    assert rc == 0
+    assert len(list(out_dir.glob("*.pdf"))) == 1
+    report = json.loads(next(out_dir.glob("*_report.json")).read_text())
+    mvt = report["reading"]["movements"][0]
+    assert mvt["time_sig"] == "4/4"
+    assert mvt["time_sig_source"] == "default"
+    assert any("time I 4/4" in g or "'time I" in g for g in mvt["guesses"]), mvt["guesses"]
+
+
+def test_time_fix_line_overrides_unreadable_meter(tmp_path: Path) -> None:
+    """A fixes-file line `time I 3/4` sets the meter and is reported as a fix, not a guess."""
+    specs = [[{"kind": "busy"} for _ in range(4)]]
+    pdf_path = tmp_path / "missing_ts2.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig=None)
+    fixes = tmp_path / "missing_ts2.fixes.txt"
+    fixes.write_text("time I 3/4\n")
+
+    out_dir = tmp_path / "out_fix"
+    rc = cli_main([str(pdf_path), "--out-dir", str(out_dir), "--fixes", str(fixes)])
+    assert rc == 0
+    report = json.loads(next(out_dir.glob("*_report.json")).read_text())
+    mvt = report["reading"]["movements"][0]
+    assert mvt["time_sig"] == "3/4"
+    assert mvt["time_sig_source"] == "fix"
 
 
 def test_small_cue_notes_with_label_count_as_rest_per_page(tmp_path: Path) -> None:

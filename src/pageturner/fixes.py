@@ -21,11 +21,14 @@ _RE_KEEP_PAGES = re.compile(r"^keep pages ([0-9]+)-([0-9]+)$")
 _RE_OK_SHRINK_PAGE = re.compile(r"^ok to shrink page ([0-9]+)$")
 _RE_NO_SHRINK = re.compile(r"^no shrink$")
 _RE_TEMPO = re.compile(r"^tempo ([A-Za-z0-9]+:[0-9]+|[0-9]+) ([0-9]+(?:\.[0-9]+)?)$")
+_RE_TIME = re.compile(r"^time ([A-Za-z0-9]+) (C\||C|[0-9]{1,2}/[0-9]{1,2})$")
+_TIME_DENOMS = (1, 2, 4, 8, 16, 32)
+_ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII")
 
 _SYNTAX_HELP = (
     "Supported directives (one per line, # for comments): "
     "'turn after <bar>', 'no turn after <bar>', 'keep pages <a>-<b>', "
-    "'ok to shrink page <n>', 'no shrink', 'tempo <bar> <bpm>'."
+    "'ok to shrink page <n>', 'no shrink', 'tempo <bar> <bpm>', 'time <movement> <meter>'."
 )
 
 
@@ -36,11 +39,12 @@ class RawFixEntry:
     line_no: int
     raw_line: str
     normalized: str
-    kind: str  # "turn_after", "no_turn_after", "keep_pages", "ok_shrink_page", "no_shrink", "tempo"
+    kind: str  # "turn_after", "no_turn_after", "keep_pages", "ok_shrink_page", "no_shrink", "tempo", "time"
     bar_ref: str = ""
     page_start: int = 0
     page_end: int = 0
     bpm: float = 0.0
+    time_sig: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,37 @@ class ResolvedFixes:
     no_shrink: bool = False
     forced_reasons: dict[tuple[int, int], str] = field(default_factory=dict)
     tempo_overrides: list[tuple[int, int, float]] = field(default_factory=list)
+
+
+def time_movement_number(ref: str) -> int | None:
+    """Movement number from '2' or a Roman numeral 'II' (case-insensitive)."""
+    r = ref.strip()
+    if r.isdigit():
+        n = int(r)
+        return n if n >= 1 else None
+    up = r.upper()
+    if up in _ROMAN:
+        return _ROMAN.index(up) + 1
+    return None
+
+
+def time_overrides_from_fixes(parsed: "ParsedFixes | None") -> dict[int, str]:
+    """`time <movement> <meter>` lines as {movement number: meter}; conflicting lines fail."""
+    out: dict[int, str] = {}
+    if parsed is None:
+        return out
+    for e in parsed.entries:
+        if e.kind != "time":
+            continue
+        n = time_movement_number(e.bar_ref)
+        assert n is not None
+        if n in out and out[n] != e.time_sig:
+            raise FixesError(
+                f"Conflicting fixes in {parsed.source_path.name}: movement {e.bar_ref} has two "
+                f"'time' lines ({out[n]} and {e.time_sig})."
+            )
+        out[n] = e.time_sig
+    return out
 
 
 def resolve_fixes_path(
@@ -174,6 +209,33 @@ def parse_fixes_file(path: Path) -> ParsedFixes:
                     raw_line=raw_line.strip(),
                     normalized=content,
                     kind="no_shrink",
+                )
+            )
+            continue
+
+        m_time = _RE_TIME.match(content)
+        if m_time:
+            mvt_ref, ts = m_time.group(1), m_time.group(2)
+            if "/" in ts:
+                num, den = (int(v) for v in ts.split("/"))
+                if not (1 <= num <= 32) or den not in _TIME_DENOMS:
+                    raise FixesError(
+                        f"Invalid meter on line {line_no} of {path.name}: {raw_line.strip()!r}. "
+                        "Expected C, C| or n/d with d in 1, 2, 4, 8, 16, 32."
+                    )
+            if time_movement_number(mvt_ref) is None:
+                raise FixesError(
+                    f"Invalid movement on line {line_no} of {path.name}: {raw_line.strip()!r}. "
+                    "Use a movement number or Roman numeral, e.g. 'time I 4/4' or 'time 2 3/8'."
+                )
+            entries.append(
+                RawFixEntry(
+                    line_no=line_no,
+                    raw_line=raw_line.strip(),
+                    normalized=content,
+                    kind="time",
+                    bar_ref=mvt_ref,
+                    time_sig=ts,
                 )
             )
             continue
@@ -358,6 +420,14 @@ def resolve_fixes(
 
         elif entry.kind == "no_shrink":
             resolved.no_shrink = True
+
+        elif entry.kind == "time":
+            n = time_movement_number(entry.bar_ref)
+            if n is None or not any(m.index == n for m in movements):
+                raise FixesError(
+                    f"Line {entry.line_no} of {file_name} ({entry.raw_line!r}): "
+                    f"movement {entry.bar_ref} does not exist (found {len(movements)})."
+                )
 
         elif entry.kind == "tempo":
             mvt_idx, bar_num, mvt_lbl = _resolve_bar_ref(

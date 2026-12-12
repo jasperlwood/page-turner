@@ -50,6 +50,8 @@ class Config:
     multibar_bar_min_width_s: float = 1.15
     multibar_bar_min_height_s: float = 0.40
     multibar_bar_max_height_s: float = 1.25
+    # An H-bar with no readable number must be clearly wider than a whole rest (<= 1.45 s)
+    hbar_unread_min_width_s: float = 2.0
     whole_half_rest_min_width_s: float = 0.65
     whole_half_rest_max_width_s: float = 1.45
     whole_half_rest_min_height_s: float = 0.30
@@ -176,6 +178,19 @@ class Config:
     target_lines_per_page: int = 11
     min_half_line_width_frac: float = 0.14
     min_remainder_width_frac: float = 0.14
+
+    # Scan cleanup & reading limits (general rules, not tuned to any part)
+    scan_speck_gate_per_mp: float = 1500.0  # tiny (<= 4 px) specks per megapixel that mark a dirty scan
+    scan_speck_max_area_s2: float = 0.045  # specks smaller than this x s^2 are removed (a staccato dot is ~0.1 s^2)
+    scan_nominal_staff_space_in: float = 0.0675  # nominal staff space (inches) before staves are found
+    scan_density_min: float = 0.25  # lowest ink density kept after descreening
+    scan_density_max: float = 0.60  # highest density threshold Otsu may choose
+    deskew_min_deg: float = 0.25  # straighten a scan only when tilted at least this much
+    deskew_max_deg: float = 2.0
+    ownership_max_components: int = 20000  # above this, nearby specks are grouped before ownership
+    ownership_page_time_limit_s: float = 45.0  # per-page ownership budget before a one-shot fallback
+    counted_bar_numbers_max_printed_frac: float = 0.25
+    read_meter_at_plain_barlines: bool = True  # also look for meter changes at ordinary barlines  # below this share of printed numbers => "counted"
 
     # Reference / diagnostics
     known_clef_names: tuple[str, ...] = field(

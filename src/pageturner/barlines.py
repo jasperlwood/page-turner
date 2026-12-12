@@ -588,6 +588,53 @@ def detect_printed_system_bar_number(
         x0 + rel_bbox.x1,
         y0 + rel_bbox.y1,
     )
+    # Some layouts set the number further left or right: a leading or trailing digit can fall
+    # outside the window ("129" read as "29", "131" as "13"). Re-read with a wider window; keep
+    # the longer number only if it extends this one on that side and shares its baseline.
+    xw = max(0, int(round(system.staff_x0 - 4.0 * s)))
+    xr = min(w, int(round(system.staff_x0 + 4.6 * s)))
+    if xr > x1:
+        val_r, conf_r, bb_r = read_number_from_crop(
+            page.gray[y0:y1, x0:xr],
+            staff_space=s,
+            min_digit_h_s=0.38,
+            max_digit_h_s=1.45,
+            font_styles=("tiro", "tibo", "tiit"),
+            min_score=0.73,
+            min_margin=0.06,
+            filter_staff_connected_y=staff_top_rel,
+        )
+        if (
+            val_r is not None
+            and bb_r is not None
+            and len(str(val_r)) > len(str(val))
+            and str(val_r).startswith(str(val))
+            and abs((x0 + bb_r.x0) - abs_bbox.x0) <= max(2.0, 0.25 * s)
+            and abs((y0 + bb_r.y1) - abs_bbox.y1) <= max(2.0, 0.25 * s)
+        ):
+            val, conf = val_r, conf_r
+            abs_bbox = BBox(x0 + bb_r.x0, y0 + bb_r.y0, x0 + bb_r.x1, y0 + bb_r.y1)
+    if xw < x0:
+        val_w, conf_w, bb_w = read_number_from_crop(
+            page.gray[y0:y1, xw:x1],
+            staff_space=s,
+            min_digit_h_s=0.38,
+            max_digit_h_s=1.45,
+            font_styles=("tiro", "tibo", "tiit"),
+            min_score=0.73,
+            min_margin=0.06,
+            filter_staff_connected_y=staff_top_rel,
+        )
+        if (
+            val_w is not None
+            and bb_w is not None
+            and len(str(val_w)) > len(str(val))
+            and str(val_w).endswith(str(val))
+            and abs((xw + bb_w.x1) - abs_bbox.x1) <= max(2.0, 0.25 * s)
+            and abs((y0 + bb_w.y1) - abs_bbox.y1) <= max(2.0, 0.25 * s)
+        ):
+            val, conf = val_w, conf_w
+            abs_bbox = BBox(xw + bb_w.x0, y0 + bb_w.y0, xw + bb_w.x1, y0 + bb_w.y1)
     return (val, conf, abs_bbox)
 
 
@@ -709,15 +756,19 @@ def _detect_movement_heading_above(
     return False
 
 
-def find_movement_start_indices(
+def movement_start_candidates(
     pages: list[PageImage],
     systems: list[System],
-) -> set[int]:
-    """Return 0-based indices into `systems` where each movement begins."""
+) -> dict[int, list[str]]:
+    """Systems that may start a movement, with the evidence seen for each (before meters are read).
+
+    Evidence tags: 'first system', 'final barline before', 'new page', 'heading gap above',
+    'bar numbers restart'. A candidate is confirmed later by `confirm_movement_starts`.
+    """
     if not systems:
-        return set()
+        return {}
     page_map = {p.page_number: p for p in pages}
-    starts: set[int] = {0}
+    cands: dict[int, list[str]] = {0: ["first system"]}
     for idx in range(1, len(systems)):
         prev_sys = systems[idx - 1]
         curr_sys = systems[idx]
@@ -739,8 +790,244 @@ def find_movement_start_indices(
             and prev_sys.printed_bar_number > 40
         )
         if (prev_ended_final and (not same_page or has_heading_gap)) or is_explicit_reset:
-            starts.add(idx)
-    return starts
+            ev: list[str] = []
+            if prev_ended_final:
+                ev.append("final barline before")
+            if not same_page:
+                ev.append("new page")
+            if has_heading_gap:
+                ev.append("heading gap above")
+            if is_explicit_reset:
+                ev.append(f"bar numbers restart ({prev_sys.printed_bar_number} -> {curr_pnum})")
+            cands[idx] = ev
+    return cands
+
+
+def confirm_movement_starts(
+    candidates: dict[int, list[str]],
+    systems: list[System],
+) -> dict[int, list[str]]:
+    """Keep only movement starts with strong evidence; return {system index: reasons}.
+
+    Rule: the first system always starts movement I. Any other start needs two independent
+    clues: a final barline before it AND (a heading gap above, a bar-number restart, or a
+    time signature printed at its opening), or a heading gap AND a bar-number restart.
+    A page break is never evidence by itself.
+    """
+    confirmed: dict[int, list[str]] = {}
+    for idx, ev in sorted(candidates.items()):
+        if idx == 0:
+            confirmed[idx] = list(ev)
+            continue
+        reasons = list(ev)
+        sys = systems[idx]
+        if sys.opening_time_sig is not None:
+            reasons.append(f"time signature {sys.opening_time_sig} at its start")
+        has_final = "final barline before" in ev
+        has_gap = "heading gap above" in ev
+        has_reset = any(r.startswith("bar numbers restart") for r in ev)
+        has_meter = sys.opening_time_sig is not None
+        if (has_final and (has_gap or has_reset or has_meter)) or (has_gap and has_reset):
+            confirmed[idx] = [r for r in reasons if r != "new page"] or reasons
+    return confirmed
+
+
+def find_movement_start_indices(
+    pages: list[PageImage],
+    systems: list[System],
+) -> set[int]:
+    """Return 0-based indices into `systems` where each movement begins.
+
+    After symbol analysis the confirmed starts are stored on the systems
+    (`starts_new_movement`); before it, the unconfirmed candidates are returned.
+    """
+    if not systems:
+        return set()
+    flagged = {i for i, s in enumerate(systems) if s.starts_new_movement}
+    if flagged:
+        return flagged | {0}
+    return set(movement_start_candidates(pages, systems))
+
+
+_TS_SOURCE_TEXT = {
+    "carried": "not readable; carried over from the previous movement",
+    "later-in-movement": "not readable; using the first meter read later in this movement",
+    "default": "not readable and nothing to carry; assumed 4/4",
+}
+
+
+def _describe_movement_reading(mvt: Movement, sub: list[System], printed_frac_max: float = 0.25) -> None:
+    """Fill the movement's reading facts (meter/tempo source, bar numbers) and its guesses."""
+    first = sub[0]
+    mvt.time_sig = first.opening_time_sig or ""
+    mvt.time_sig_source = first.time_sig_source or "printed"
+    mvt.start_reasons = list(first.movement_start_reasons) or (
+        ["first system"] if first.global_index == 0 else []
+    )
+    if mvt.time_sig_source in _TS_SOURCE_TEXT:
+        mvt.guesses.append(
+            f"Meter {mvt.time_sig}: {_TS_SOURCE_TEXT[mvt.time_sig_source]} "
+            f"(p{first.orig_page} S{first.orig_system}). Fix with 'time {mvt.label} <meter>'."
+        )
+    first_m = next((m for s in sub for m in s.measures), None)
+    if first_m is not None:
+        mvt.tempo_label = first_m.tempo_label
+        mvt.tempo_source = first_m.tempo_source
+        if first_m.tempo_source == "default":
+            mvt.guesses.append(
+                f"Tempo: no tempo word or metronome mark read at the start; default "
+                f"{first_m.tempo_label} used for silence seconds. "
+                f"Fix with 'tempo {mvt.label}:1 <quarter bpm>'."
+            )
+    mvt.lines = len(sub)
+    mvt.printed_bar_number_lines = sum(
+        1 for s in sub if s.trusted_printed_bar_number is not None or s.has_printed_bar_number
+    )
+    later_lines = max(1, len(sub) - 1)  # the first line usually has no number
+    later_printed = sum(
+        1 for s in sub[1:] if s.trusted_printed_bar_number is not None or s.has_printed_bar_number
+    )
+    frac = later_printed / float(later_lines)
+    if len(sub) <= 1 or frac >= 0.75:
+        mvt.bar_numbers = "printed"
+    elif frac > printed_frac_max:
+        mvt.bar_numbers = "partly-printed"
+    else:
+        mvt.bar_numbers = "counted"
+    if mvt.bar_numbers != "printed":
+        checked = sum(1 for s in sub if s.trusted_printed_bar_number is not None)
+        mvt.guesses.append(
+            f"Bar numbers {'counted from barlines' if mvt.bar_numbers == 'counted' else 'mostly counted'}: "
+            f"printed numbers seen on {mvt.printed_bar_number_lines} of {len(sub)} lines, "
+            f"{checked} read and matched. Numbers added in the output are counted, not printed."
+        )
+
+
+def _number_system(sys: System, b_cur: int, m_idx: int) -> int:
+    """Assign bar numbers to one system's measures starting at b_cur; returns the next bar."""
+    sys.first_bar = b_cur
+    for m in sys.measures:
+        m.movement_index = m_idx
+        if m.bar_span == 0:
+            m.bar_start = 0
+            m.bar_end = 0
+            continue
+        m.bar_start = b_cur
+        m.bar_end = b_cur + m.bar_span - 1
+        b_cur = m.bar_end + 1
+    sys.last_bar = max(sys.first_bar, b_cur - 1)
+
+    non_start_bars = [b for b in sys.barlines if not b.is_system_start]
+    for b in sys.barlines:
+        b.movement_index = m_idx
+        if b.is_system_start:
+            b.cut_after_bar = max(0, sys.first_bar - 1)
+    for b, m in zip(non_start_bars, sys.measures):
+        b.cut_after_bar = m.bar_end
+    return b_cur
+
+
+def _set_rest_length(m: Measure, count: int, source: str) -> None:
+    """Make `m` a multi-bar rest of `count` bars whose full length is silence for turns."""
+    m.has_multibar_rest = True
+    m.is_full_rest_bar = True
+    m.detected_multibar_count = count
+    m.bar_span = m.multibar_count = count
+    m.multibar_count_source = source
+    m.trailing_rest_beats = m.leading_rest_beats = float(m.beats_per_bar * count)
+
+
+def _repair_rest_count(segment: list[System], d: int, backed: bool) -> tuple[str, bool] | None:
+    """Absorb a bar-count gap `d` (printed minus counted) into the one rest that can explain it.
+
+    Only when exactly one measure in the segment qualifies, in this order: an H-bar whose
+    number was not read (it becomes a 1 + d bar rest), a multi-bar rest whose count stays
+    >= 2 after the change, or (when bars are missing) a full-rest bar, which becomes a
+    multi-bar rest of 1 + d bars. `backed` says a second printed bar number agrees.
+
+    Returns `(description, confirmed)` or None when no single rest explains the gap. The
+    gap is a confirmation (not a guess) when an H-bar's count was simply unread, or when a
+    misread count is corrected and a second printed number backs the correction."""
+    if d == 0:
+        return None
+    unread = [
+        (sy, m)
+        for sy in segment
+        for m in sy.measures
+        if m.multibar_count_source == "unread" and not m.has_multibar_rest and m.bar_span == 1
+    ]
+    if d > 0 and len(unread) == 1:
+        sy, m = unread[0]
+        _set_rest_length(m, 1 + d, "bar-numbers")
+        return (
+            f"the H-bar rest at p{sy.orig_page} S{sy.orig_system} (its number was not read) is a "
+            f"{m.detected_multibar_count}-bar rest: the printed bar numbers show the gap",
+            True,
+        )
+    multis = [
+        (sy, m)
+        for sy in segment
+        for m in sy.measures
+        if m.has_multibar_rest and m.bar_span > 0 and m.detected_multibar_count + d >= 2
+    ]
+    if len(multis) == 1:
+        sy, m = multis[0]
+        old = m.detected_multibar_count
+        _set_rest_length(m, old + d, "bar-numbers")
+        return (
+            f"the rest at p{sy.orig_page} S{sy.orig_system} read as {old} bars is a "
+            f"{m.detected_multibar_count}-bar rest: the printed bar numbers show the gap",
+            backed,
+        )
+    if d > 0 and not multis and not unread:
+        rests = [
+            (sy, m)
+            for sy in segment
+            for m in sy.measures
+            if m.bar_span == 1 and not m.has_multibar_rest and (m.is_full_rest_bar or m.has_whole_rest)
+        ]
+        if len(rests) == 1:
+            sy, m = rests[0]
+            _set_rest_length(m, 1 + d, "bar-numbers")
+            return (
+                f"the rest bar at p{sy.orig_page} S{sy.orig_system} was taken as a "
+                f"{m.detected_multibar_count}-bar rest (no multi-bar rest sign or number was read)",
+                False,
+            )
+    return None
+
+
+def _note_multibar_rests(mvt: Movement, sub: list[System]) -> None:
+    """Report each multi-bar rest whose length the printed bar numbers confirm, and each
+    H-bar whose length nothing showed (a guess)."""
+    matched = [
+        f"p{sy.orig_page} S{sy.orig_system} {m.detected_multibar_count} bars ({m.bar_start}-{m.bar_end})"
+        for sy in sub
+        for m in sy.measures
+        if m.has_multibar_rest and m.multibar_count_source == "confirmed"
+    ]
+    if matched:
+        mvt.confirmations.append(
+            "Multi-bar rest counts read and matched by the printed bar numbers: " + "; ".join(matched) + "."
+        )
+    for sy in sub:
+        for m in sy.measures:
+            if m.multibar_count_source == "unread" and not m.has_multibar_rest:
+                mvt.guesses.append(
+                    f"H-bar rest at p{sy.orig_page} S{sy.orig_system} (bar {m.bar_start}): its number "
+                    f"was not read and no printed bar number shows its length, so it is counted as "
+                    f"1 bar. Check the bar numbers after it."
+                )
+
+
+def _system_bar_span(sys: System) -> int:
+    """Bars covered by a system's measures (multi-bar rests count fully; pickups count 0)."""
+    total = 0
+    for m in sys.measures:
+        if m.bar_span == 0 and not m.has_multibar_rest:
+            continue
+        total += m.detected_multibar_count if m.has_multibar_rest else 1
+    return total
 
 
 def reconcile_movements_and_bar_numbers(
@@ -773,11 +1060,16 @@ def reconcile_movements_and_bar_numbers(
 
         label = ROMAN_NUMERALS[m_idx - 1] if m_idx - 1 < len(ROMAN_NUMERALS) else str(m_idx)
         if sub[0].opening_time_sig is None or sub[0].opening_beats_per_bar is None:
+            # Only reachable when symbol analysis was skipped; analysis always fills a meter
+            # (printed, fix, or a marked guess), so a missing meter is never fatal there.
             raise TimeSignatureError(
                 f"Could not read opening time signature for Movement {label} "
                 f"at p{sub[0].orig_page} S{sub[0].orig_system}."
             )
         b_cur = 1
+        misread_notes: list[str] = []
+        confirm_notes: list[str] = []
+        anchor_k, anchor_bar = 0, 1  # first system after the last confirmed number, and its bar
         for k, sys in enumerate(sub):
             sys.movement_index = m_idx
             for m in sys.measures:
@@ -804,6 +1096,70 @@ def reconcile_movements_and_bar_numbers(
                     sys.measures[0].bar_span = 0
                     sys.measures[0].multibar_count = 0
 
+            if sys.printed_bar_number is not None and sys.printed_bar_number != b_cur:
+                # One misread printed number must not stop the run: if the NEXT printed number
+                # agrees with the count, this one is the outlier (a misread) and is ignored.
+                b_sim = b_cur + _system_bar_span(sys)
+                next_agrees = None
+                for nxt in sub[k + 1 :]:
+                    if nxt.printed_bar_number is not None:
+                        next_agrees = nxt.printed_bar_number == b_sim
+                        break
+                    b_sim += _system_bar_span(nxt)
+                # Otherwise, if the next printed number agrees with THIS one, the printed
+                # numbers are right and a rest count since the last confirmed number was misread.
+                p_sim = sys.printed_bar_number + _system_bar_span(sys)
+                printed_confirmed = False
+                later_printed = False
+                for nxt in sub[k + 1 :]:
+                    if nxt.printed_bar_number is not None:
+                        later_printed = True
+                        printed_confirmed = nxt.printed_bar_number == p_sim
+                        break
+                    p_sim += _system_bar_span(nxt)
+                # A gap that one rest explains is taken from the printed number unless a later
+                # printed number contradicts it (then nothing here can be trusted: keep the count).
+                repaired = None
+                if not next_agrees and (printed_confirmed or not later_printed):
+                    repaired = _repair_rest_count(
+                        sub[anchor_k:k], sys.printed_bar_number - b_cur, backed=printed_confirmed
+                    )
+                if next_agrees:
+                    misread_notes.append(
+                        f"Printed bar number at p{sys.orig_page} S{sys.orig_system} read as "
+                        f"{sys.printed_bar_number} but the count says {b_cur} and the next printed "
+                        f"number agrees with the count: treated as a misread."
+                    )
+                elif repaired is not None:
+                    b_re = anchor_bar
+                    for prev in sub[anchor_k:k]:
+                        b_re = _number_system(prev, b_re, m_idx)
+                    what, confirmed = repaired
+                    backing = (
+                        " and the next printed number agree"
+                        if printed_confirmed
+                        else " (no later printed number to compare)"
+                    )
+                    if confirmed:
+                        confirm_notes.append(
+                            f"Printed bar number {sys.printed_bar_number} (p{sys.orig_page} "
+                            f"S{sys.orig_system}){backing}; the count without it said {b_cur}: {what}."
+                        )
+                    else:
+                        misread_notes.append(
+                            f"Printed bar number {sys.printed_bar_number} (p{sys.orig_page} "
+                            f"S{sys.orig_system}){backing}, but the count said {b_cur}: {what} (guess)."
+                        )
+                    b_cur = b_re
+                else:
+                    misread_notes.append(
+                        f"Printed bar number at p{sys.orig_page} S{sys.orig_system} read as "
+                        f"{sys.printed_bar_number} but the count says {b_cur}; not confirmed by the "
+                        f"next printed number, so the count is kept. Either the number was misread "
+                        f"or a barline was missed/extra before this line: check bar numbers here."
+                    )
+                if repaired is None:
+                    sys.printed_bar_number = None
             if sys.printed_bar_number is not None:
                 sys.trusted_printed_bar_number = sys.printed_bar_number
                 if sys.printed_bar_number != b_cur:
@@ -819,25 +1175,15 @@ def reconcile_movements_and_bar_numbers(
                         f"printed bar number {sys.printed_bar_number} != counted bar {b_cur}{prev_info}."
                     )
 
-            sys.first_bar = b_cur
-            for m in sys.measures:
-                m.movement_index = m_idx
-                if m.bar_span == 0:
-                    m.bar_start = 0
-                    m.bar_end = 0
-                    continue
-                m.bar_start = b_cur
-                m.bar_end = b_cur + m.bar_span - 1
-                b_cur = m.bar_end + 1
-            sys.last_bar = max(sys.first_bar, b_cur - 1)
-
-            non_start_bars = [b for b in sys.barlines if not b.is_system_start]
-            for b in sys.barlines:
-                b.movement_index = m_idx
-                if b.is_system_start:
-                    b.cut_after_bar = max(0, sys.first_bar - 1)
-            for b, m in zip(non_start_bars, sys.measures):
-                b.cut_after_bar = m.bar_end
+            if sys.printed_bar_number is not None:
+                # Every rest count read since the last printed number now matches the printed
+                # numbers on both sides of it: confirmed.
+                for prev in sub[anchor_k:k]:
+                    for pm in prev.measures:
+                        if pm.has_multibar_rest and pm.multibar_count_source == "read":
+                            pm.multibar_count_source = "confirmed"
+                anchor_k, anchor_bar = k, b_cur
+            b_cur = _number_system(sys, b_cur, m_idx)
 
         # Finalize key-change and section-end flags now that movement boundaries are exact
         for k, sys in enumerate(sub):
@@ -874,5 +1220,9 @@ def reconcile_movements_and_bar_numbers(
                 bar_count=sub[-1].last_bar,
             )
         )
+        _describe_movement_reading(movements[-1], sub)
+        movements[-1].guesses.extend(misread_notes)
+        movements[-1].confirmations.extend(confirm_notes)
+        _note_multibar_rests(movements[-1], sub)
 
     return movements

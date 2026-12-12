@@ -8,7 +8,12 @@ import cv2
 import numpy as np
 import pymupdf
 
-from pageturner.barlines import find_movement_start_indices, match_digit_component_with_margin, read_number_from_crop
+from pageturner.barlines import (
+    confirm_movement_starts,
+    match_digit_component_with_margin,
+    movement_start_candidates,
+    read_number_from_crop,
+)
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
 from pageturner.staffs import binarize_gray
@@ -16,6 +21,7 @@ from pageturner.tempo import (
     beat_unit_for_time_sig,
     detect_tempo_in_region,
     metronome_bpm_to_beat_bpm,
+    mm_unit_in_quarters,
     quarter_bpm_to_beat_bpm,
 )
 
@@ -287,6 +293,21 @@ def read_time_signature_in_window(
     clean = erase_staff_lines(sub, rel_ys, s)
 
     rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
+    frac = _read_stacked_fraction(clean, rel_ys, s, xa, strict_mid_measure)
+    if frac is not None:
+        return frac
+    return _read_common_or_split(clean, rel_ys, s, xa, strict_mid_measure, raw=sub)
+
+
+def _read_stacked_fraction(
+    clean: np.ndarray,
+    rel_ys: tuple[float, ...],
+    s: float,
+    xa: int,
+    strict_mid_measure: bool,
+) -> tuple[str, float, float] | None:
+    """Stacked fractional time signature: top glyph around [y0..y2], bottom around [y2..y4]."""
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
     n_cc, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
 
     # 1. Stacked fractional time signatures (top glyph around [y0..y2], bottom around [y2..y4])
@@ -349,6 +370,293 @@ def read_time_signature_in_window(
 
     if best_frac is not None:
         return (best_frac[0], best_frac[1], best_frac[2])
+    return None
+
+
+def _read_common_or_split(
+    clean: np.ndarray,
+    rel_ys: tuple[float, ...],
+    s: float,
+    xa: int,
+    strict_mid_measure: bool,
+    raw: np.ndarray | None = None,
+) -> tuple[str, float, float] | None:
+    """C / C| glyphs, then (fallback) stacked digits that touch across the middle staff line."""
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
+    common = _read_common_time(clean, rel_ys, s, xa, strict_mid_measure)
+    if common is not None:
+        return common
+    return _read_touching_fraction(clean, rel_ys, s, xa, strict_mid_measure, raw=raw)
+
+
+def _read_touching_fraction(
+    clean: np.ndarray,
+    rel_ys: tuple[float, ...],
+    s: float,
+    xa: int,
+    strict_mid_measure: bool,
+    raw: np.ndarray | None = None,
+) -> tuple[str, float, float] | None:
+    """Read top and bottom digits that touch across the middle staff line.
+
+    General rule: one component running from about the top line to about the bottom line
+    (3.3-4.7 s tall) is a joined digit stack. Each half is read on the un-erased image with the
+    staff-line rows ignored and a font-independent loop-count check (3 vs 8, 2 vs 9...). A
+    second read cuts the component at the middle line; it only counts if it agrees.
+    """
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    tall: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in stats[lbl]]
+        # A joined digit stack runs from about the top line to about the bottom line
+        # (a clef is taller and sticks out; notes and stems are not this shape).
+        if not (3.3 * s <= ch <= 4.7 * s and 0.32 * s <= cw <= 4.6 * s):
+            continue
+        if abs(cy - rel_y0) > 0.45 * s or abs((cy + ch) - rel_y4) > 0.45 * s:
+            continue
+        if cx <= 0:
+            continue
+        if strict_mid_measure and cx > 1.8 * s:
+            continue
+        if cx > 2.4 * s and not strict_mid_measure:
+            # Must sit at the start of the window (right after clef/key)
+            if cx > 3.6 * s:
+                continue
+        tall.append((cx, cy, cw, ch))
+    if not tall:
+        return None
+    gx0 = max(0, min(c[0] for c in tall) - 1)
+    gx1 = min(clean.shape[1], max(c[0] + c[2] for c in tall) + 1)
+    top = bot = None
+    if raw is not None:
+        # Primary: read each half on the un-erased image, ignoring the staff-line rows (erasing
+        # the lines bites into strokes that lie on a line, e.g. the middle of a bold '3').
+        top = _read_ts_number_line_masked(raw, rel_ys, s, gx0, gx1, top=True, strict=strict_mid_measure)
+        bot = _read_ts_number_line_masked(raw, rel_ys, s, gx0, gx1, top=False, strict=strict_mid_measure)
+        if top is not None and bot is not None:
+            num_val, _ = top
+            den_val, _ = bot
+            if 2 <= num_val <= 16 and den_val in (2, 4, 8, 16):
+                return (
+                    f"{num_val}/{den_val}",
+                    beats_per_bar_for_time_sig(num_val, den_val),
+                    float(xa + gx1),
+                )
+    if top is None and bot is None:
+        return None
+    # Secondary: cut along the middle line and re-read on the line-erased image. Accepted only
+    # when it agrees with the half the primary read did get (it is unreliable on its own).
+    for half_cut in (0.10, 0.18, 0.28):
+        cut = clean.copy()
+        y_a = max(0, int(np.floor(rel_y2 - half_cut * s)))
+        y_b = min(cut.shape[0], int(np.ceil(rel_y2 + half_cut * s)) + 1)
+        cut[y_a:y_b, gx0:gx1] = 0
+        res = _read_stacked_fraction(cut, rel_ys, s, xa, strict_mid_measure)
+        if res is None:
+            continue
+        num_s, den_s = res[0].split("/")
+        if int(num_s) < 2 or int(den_s) not in (2, 4, 8, 16):
+            continue
+        if (top is None or int(num_s) == top[0]) and (bot is None or int(den_s) == bot[0]):
+            return res
+    return None
+
+
+def _match_digit_line_masked(
+    crop: np.ndarray,
+    mask_rows: np.ndarray,
+    allow_zero: bool,
+) -> tuple[str, float, float]:
+    """Match one digit crop against bold/plain serif digits, ignoring staff-line rows.
+
+    Returns (digit, score, margin over the runner-up)."""
+    from pageturner.barlines import _build_digit_templates
+
+    ch, cw = crop.shape
+    if ch < 6 or cw < 3:
+        return ("?", 0.0, 0.0)
+    aspect = cw / float(ch)
+    hole_options = {
+        _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=False),
+        _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=True),
+        _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=True, bridge_or=True),
+    }
+    cand = (crop > 0).astype(np.float32)
+    cand[mask_rows] = 0.0
+    cand = cv2.GaussianBlur(cand, (3, 3), 0.6)
+    if float(cand.std()) < 1e-3:
+        return ("?", 0.0, 0.0)
+    pool = "0123456789" if allow_zero else "123456789"
+    best: dict[str, float] = {}
+    for style in ("tibo", "hebo", "tiro"):
+        for d, tmpl in _build_digit_templates(style).items():
+            if d not in pool:
+                continue
+            t_aspect = tmpl.shape[1] / float(max(1, tmpl.shape[0]))
+            if abs(t_aspect - aspect) > 0.45:
+                continue
+            tr = (cv2.resize(tmpl, (cw, ch), interpolation=cv2.INTER_AREA) > 90).astype(np.float32)
+            tr[mask_rows] = 0.0
+            tr = cv2.GaussianBlur(tr, (3, 3), 0.6)
+            if float(tr.std()) < 1e-3:
+                continue
+            sc = float(cv2.matchTemplate(cand, tr, cv2.TM_CCOEFF_NORMED)[0, 0]) - 0.12 * abs(t_aspect - aspect)
+            if sc > best.get(d, -1.0):
+                best[d] = sc
+    if not best:
+        return ("?", 0.0, 0.0)
+    # Topology check (font-independent): keep only digits whose closed loops match.
+    best = {d: sc for d, sc in best.items() if hole_options & set(_DIGIT_HOLES[d])}
+    if not best:
+        return ("?", 0.0, 0.0)
+    ranked = sorted(best.items(), key=lambda kv: kv[1], reverse=True)
+    margin = ranked[0][1] - (ranked[1][1] if len(ranked) > 1 else 0.0)
+    return (ranked[0][0], ranked[0][1], margin)
+
+
+_DIGIT_HOLES: dict[str, tuple[int, ...]] = {
+    "0": (1,), "1": (0,), "2": (0,), "3": (0,), "4": (0, 1),
+    "5": (0,), "6": (1,), "7": (0,), "8": (2,), "9": (1,),
+}
+
+
+def _count_digit_holes(
+    ink: np.ndarray, mask_rows: np.ndarray, keep_edge_lines: bool = False, bridge_or: bool = False
+) -> int:
+    """Closed loops in a digit after bridging staff-line rows (lines through a loop don't count).
+
+    A line band on the crop edge is ambiguous (it may close a loop, as on the top of a bottom
+    '8', or fake one, as under the curved top of a '2'), so callers try both settings."""
+    d = ink.copy()
+    h = d.shape[0]
+    rows = np.where(mask_rows)[0]
+    if len(rows):
+        bands: list[tuple[int, int]] = []
+        a = b = int(rows[0])
+        for r in rows[1:]:
+            r = int(r)
+            if r == b + 1:
+                b = r
+            else:
+                bands.append((a, b))
+                a = b = r
+        bands.append((a, b))
+        for a, b in bands:
+            if a - 1 >= 0 and b + 1 < h:
+                # AND keeps only strokes crossing the line; OR also keeps a horizontal stroke
+                # that lies on the line (e.g. the top of a '6' loop), so callers try both.
+                if bridge_or:
+                    bridge = d[a - 1] | d[b + 1]
+                    # Close short gaps: a curved stroke hidden by the line (top of a '6' loop).
+                    xs = np.where(bridge)[0]
+                    max_gap = max(2, int(round(0.3 * d.shape[1])))
+                    for x_l, x_r in zip(xs[:-1], xs[1:]):
+                        if 1 < x_r - x_l <= max_gap:
+                            bridge[x_l:x_r] = True
+                else:
+                    bridge = d[a - 1] & d[b + 1]
+                d[a : b + 1, :] = bridge[None, :]
+                continue
+            # Band on the crop edge (the digit's top or bottom stroke lies on a line): keep the
+            # line ink only across the digit's own width next to it, so its loop stays closed.
+            inner = d[b + 1] if a - 1 < 0 and b + 1 < h else (d[a - 1] if a - 1 >= 0 else None)
+            keep = np.zeros(d.shape[1], dtype=bool)
+            if keep_edge_lines and inner is not None and inner.any():
+                xs = np.where(inner)[0]
+                keep[int(xs[0]) : int(xs[-1]) + 1] = True
+            d[a : b + 1, :] &= keep[None, :]
+    cnts, hier = cv2.findContours(d.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if hier is None:
+        return 0
+    min_area = 0.03 * d.size
+    return sum(
+        1 for i, c in enumerate(cnts) if hier[0][i][3] != -1 and cv2.contourArea(c) >= min_area
+    )
+
+
+def _read_ts_number_line_masked(
+    raw: np.ndarray,
+    rel_ys: tuple[float, ...],
+    s: float,
+    gx0: int,
+    gx1: int,
+    *,
+    top: bool,
+    strict: bool,
+) -> tuple[int, float] | None:
+    """Read the top (y0..y2) or bottom (y2..y4) number of a time signature on the raw image."""
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
+    h = raw.shape[0]
+    ya = max(0, int(round((rel_y0 if top else rel_y2) - 0.35 * s)))
+    yb = min(h, int(round((rel_y2 if top else rel_y4) + 0.35 * s)) + 1)
+    region = (raw[ya:yb, gx0:gx1] > 0)
+    if region.size == 0:
+        return None
+    rh = region.shape[0]
+    half_t = max(1, int(round(0.09 * s)))
+    masked = np.zeros(rh, dtype=bool)
+    for ly in rel_ys:
+        r = int(round(ly)) - ya
+        lo, hi = max(0, r - half_t), min(rh, r + half_t + 1)
+        if hi > lo:
+            masked[lo:hi] = True
+    # The middle line is the cut between the two numbers: it belongs to neither.
+    mid_r = int(round(rel_y2)) - ya
+    free = region.copy()
+    free[masked, :] = False
+    if top:
+        free[max(0, mid_r - half_t) :, :] = False
+    else:
+        free[: min(rh, mid_r + half_t + 1), :] = False
+    cols = free.any(axis=0)
+    if not cols.any():
+        return None
+    # Split into digits at empty columns
+    groups: list[tuple[int, int]] = []
+    start = None
+    for x, on in enumerate(cols.tolist() + [False]):
+        if on and start is None:
+            start = x
+        elif not on and start is not None:
+            if x - start >= max(2, int(round(0.18 * s))):
+                groups.append((start, x))
+            start = None
+    if not groups or len(groups) > 2:
+        return None
+    digits: list[str] = []
+    scores: list[float] = []
+    for gi, (c0, c1) in enumerate(groups):
+        rows = np.where(free[:, c0:c1].any(axis=1))[0]
+        if len(rows) == 0:
+            return None
+        r0, r1 = int(rows[0]), int(rows[-1]) + 1
+        # Extend through an adjacent staff-line band the digit runs into
+        while r0 > 0 and masked[r0 - 1] and region[r0 - 1, c0:c1].any():
+            r0 -= 1
+        while r1 < rh and masked[r1] and region[r1, c0:c1].any():
+            r1 += 1
+        dh = r1 - r0
+        if not (1.2 * s <= dh <= 2.7 * s) or (c1 - c0) > 2.2 * s:
+            return None
+        crop = region[r0:r1, c0:c1].astype(np.uint8) * 255
+        d, sc, margin = _match_digit_line_masked(crop, masked[r0:r1], allow_zero=(gi > 0))
+        if d == "?" or sc < (0.55 if strict else 0.48) or margin < 0.02:
+            return None
+        digits.append(d)
+        scores.append(sc)
+    return (int("".join(digits)), float(np.mean(scores)))
+
+
+def _read_common_time(
+    clean: np.ndarray,
+    rel_ys: tuple[float, ...],
+    s: float,
+    xa: int,
+    strict_mid_measure: bool,
+) -> tuple[str, float, float] | None:
+    """Single-glyph Common Time ('C') or Cut Time ('C|') centered around line 3 (y2)."""
+    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
 
     # 2. Single-glyph Common Time ('C') or Cut Time ('C|') centered around line 3 (y2)
     # Horizontally close up to 0.45*s so serif ball-terminals on 'C' stay unified with its left arc.
@@ -413,6 +721,57 @@ def read_time_signature_in_window(
     if best_c is not None:
         return (best_c[0], best_c[1], best_c[2])
     return None
+
+
+def _count_note_stems(clean: np.ndarray, rel_ys: tuple[float, ...], s: float) -> int:
+    """Separate vertical strokes >= 2.6 s tall in a staff-erased bar, away from its edges."""
+    h, w = clean.shape
+    y0 = max(0, int(round(rel_ys[0] - 3.0 * s)))
+    y1 = min(h, int(round(rel_ys[4] + 3.0 * s)))
+    edge = max(2, int(round(0.6 * s)))
+    k = max(3, int(round(2.6 * s)))
+    if y1 - y0 < k or w <= 2 * edge + 2:
+        return 0
+    region = clean[y0:y1, edge : w - edge]
+    opened = cv2.morphologyEx(region, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k)))
+    cols = (opened > 0).any(axis=0)
+    return int(np.sum(cols[1:] & ~cols[:-1])) + int(cols[0]) if cols.size else 0
+
+
+def _find_unnumbered_hbar(
+    clean: np.ndarray, rel_ys: tuple[float, ...], s: float, min_width_s: float
+) -> bool:
+    """True when a staff-erased bar holds a lone multi-bar rest H-bar (count unread).
+
+    The H-bar must be one connected shape (thick bar, optional end serifs) no taller than
+    2.7 s, centred in the middle of the staff, with a solid core at least `min_width_s`
+    wide (well over a whole rest's ~1.2 s, so a whole rest never passes), and nothing else in the bar: no stems and no other ink of note size. Beamed
+    notes fail because their stems and noteheads join the beam into a taller shape."""
+    h, w = clean.shape
+    if w < 3 or h < 3:
+        return False
+    n_l, labels, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    min_area = max(3, int(round(0.12 * s * s)))
+    big = [lbl for lbl in range(1, n_l) if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area]
+    if len(big) != 1:
+        return False
+    lbl = big[0]
+    bx, by, bw, bh, _ = [int(v) for v in stats[lbl]]
+    if not (min_width_s * s <= bw <= 0.85 * w and 0.40 * s <= bh <= 2.7 * s):
+        return False
+    cx_frac = (bx + 0.5 * bw) / float(w)
+    cy = by + 0.5 * bh
+    if not (0.18 <= cx_frac <= 0.82 and rel_ys[1] - 0.3 * s <= cy <= rel_ys[3] + 0.3 * s):
+        return False
+    comp = labels[by : by + bh, bx : bx + bw] == lbl
+    core_rows = comp.sum(axis=1) >= 0.80 * bw
+    best = run = 0
+    for v in core_rows:
+        run = run + 1 if v else 0
+        best = max(best, run)
+    if best < max(3, int(round(0.32 * s))):
+        return False
+    return _count_note_stems(clean, rel_ys, s) == 0
 
 
 def _column_vertical_runs(patch_bw: np.ndarray) -> tuple[int, list[int]]:
@@ -1081,6 +1440,7 @@ def _analyze_measure_contents(
         return {
             "has_multibar_rest": False,
             "multibar_count": 1,
+            "hbar_count_unread": False,
             "has_whole_rest": False,
             "has_half_rest": False,
             "has_trailing_rest": False,
@@ -1270,9 +1630,24 @@ def _analyze_measure_contents(
             and tot_dens < 0.16
             and mid_dens >= 0.035
             and mid_dens >= 1.55 * max(top_dens, bot_dens, 0.01)
+            # A fingering over a run of played notes is not a rest count: reject when the
+            # numeral is off-centre AND the bar has 5+ note stems (a real multi-rest bar may
+            # share its bar with a few cue notes, but not with a run of stems).
+            and not (
+                abs(tall_bb.cx - 0.5 * mw) > max(1.5 * s, 0.22 * mw)
+                and _count_note_stems(clean, rel_ys, s) >= 5
+            )
         ):
             has_multibar_rest = True
             multibar_count = tall_cnt
+
+    # Style D: an H-bar whose count could not be read. It is still a rest bar; its length
+    # stays unknown here and is taken from the printed bar numbers when they show the gap.
+    hbar_count_unread = bool(
+        not has_multibar_rest
+        and lower_dens < 0.14
+        and _find_unnumbered_hbar(clean, rel_ys, s, cfg.hbar_unread_min_width_s)
+    )
 
     # 2. Whole rest (hangs below line 2: y1) or half rest (sits on line 3: y2),
     # plus cue rests placed under/above the staff ([y0-1.5s..y0] or [y4..y4+1.5s]).
@@ -1498,7 +1873,7 @@ def _analyze_measure_contents(
         is_full_rest_bar = True
         trailing_rest_beats = float(beats_per_bar * multibar_count)
         leading_rest_beats = float(beats_per_bar * multibar_count)
-    elif is_cue_rest:
+    elif is_cue_rest or hbar_count_unread:
         is_full_rest_bar = True
         trailing_rest_beats = float(beats_per_bar)
         leading_rest_beats = float(beats_per_bar)
@@ -1716,6 +2091,7 @@ def _analyze_measure_contents(
     return {
         "has_multibar_rest": has_multibar_rest,
         "multibar_count": multibar_count,
+        "hbar_count_unread": hbar_count_unread,
         "has_whole_rest": has_whole_rest,
         "has_half_rest": has_half_rest,
         "has_trailing_rest": has_trailing_rest,
@@ -1816,6 +2192,7 @@ def analyze_systems_symbols(
     pages: list[PageImage],
     systems: list[System],
     cfg: Config = Config(),
+    time_overrides: dict[int, str] | None = None,
 ) -> dict[tuple[str, int], ClefKeyState]:
     """Detect clefs, key signatures, rests, holds, cues, tempos, and busy runs across systems.
 
@@ -1826,7 +2203,8 @@ def analyze_systems_symbols(
     bw_cache = {p.page_number: binarize_gray(p.gray) for p in pages}
     header_library: dict[tuple[str, int], ClefKeyState] = {}
 
-    mvt_start_indices = find_movement_start_indices(pages, systems)
+    mvt_candidates = movement_start_candidates(pages, systems)
+    mvt_start_indices = set(mvt_candidates)
 
     # Pass 0: Opening clef, key signature, and opening time signature per system
     for sys_i, sys in enumerate(systems):
@@ -1874,6 +2252,49 @@ def analyze_systems_symbols(
                 keysig_bbox=keysig_bbox,
                 staff_line_ys=sys.line_ys,
             )
+
+    # Confirm movement starts now that opening meters are known (strong evidence only)
+    confirmed_starts = confirm_movement_starts(mvt_candidates, systems)
+    for sys_i, sys in enumerate(systems):
+        sys.starts_new_movement = sys_i in confirmed_starts
+        sys.movement_start_reasons = list(confirmed_starts.get(sys_i, []))
+    mvt_start_indices = set(confirmed_starts)
+    time_overrides = dict(time_overrides or {})
+
+    # Meter per movement start: printed, fixes override, or a marked guess (never fatal)
+    mvt_number = 0
+    last_known_ts: str | None = None
+    start_list = sorted(mvt_start_indices)
+    for k_m, start_i in enumerate(start_list):
+        mvt_number = k_m + 1
+        end_i = start_list[k_m + 1] if k_m + 1 < len(start_list) else len(systems)
+        sys0 = systems[start_i]
+        if mvt_number in time_overrides:
+            lbl = time_overrides[mvt_number]
+            num, den = _parse_ts_nums(lbl)
+            sys0.opening_time_sig = lbl
+            sys0.opening_beats_per_bar = beats_per_bar_for_time_sig(num, den)
+            sys0.time_sig_source = "fix"
+        elif sys0.opening_time_sig is not None:
+            sys0.time_sig_source = "printed"
+        else:
+            later = next(
+                (systems[j].opening_time_sig for j in range(start_i + 1, end_i) if systems[j].opening_time_sig),
+                None,
+            )
+            if last_known_ts is not None:
+                guess, src = last_known_ts, "carried"
+            elif later is not None:
+                guess, src = later, "later-in-movement"
+            else:
+                guess, src = "4/4", "default"
+            num, den = _parse_ts_nums(guess)
+            sys0.opening_time_sig = guess
+            sys0.opening_beats_per_bar = beats_per_bar_for_time_sig(num, den)
+            sys0.time_sig_source = src
+        for j in range(start_i, end_i):
+            if systems[j].opening_time_sig is not None:
+                last_known_ts = systems[j].opening_time_sig
 
     # Measure normal notehead sizes per page (after exact content_x0 is known)
     page_nh_sizes, global_nh_size = _estimate_page_notehead_sizes(bw_cache, systems)
@@ -1951,8 +2372,7 @@ def analyze_systems_symbols(
         cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
         if cur_tempo_source == "metronome":
             cur_beat_bpm = metronome_bpm_to_beat_bpm(
-                cur_quarter_bpm
-                / (1.5 if cur_metronome_unit == "dotted-quarter" else (2.0 if cur_metronome_unit == "half" else 1.0)),
+                cur_quarter_bpm / mm_unit_in_quarters(cur_metronome_unit),
                 cur_metronome_unit,
                 cur_ts_label,
             )
@@ -1981,6 +2401,24 @@ def analyze_systems_symbols(
                 analysis_left_x = max(analysis_left_x, float(bar.x_right) if bar.x_right > 0 else right_x)
                 continue
 
+            if measures and measures[-1].ends_with_kind not in ("double",) and cfg.read_meter_at_plain_barlines:
+                # Meter changes printed at an ordinary barline (strict reads only)
+                plain_ts = read_time_signature_in_window(
+                    page.gray,
+                    bw,
+                    sys,
+                    max(sys.staff_x0, analysis_left_x - 0.1 * s),
+                    min(analysis_right_x, analysis_left_x + 3.8 * s),
+                    strict_mid_measure=True,
+                )
+                if plain_ts is not None:
+                    cur_ts_label, cur_bpb, ts_x1 = plain_ts
+                    cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
+                    cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
+                    analysis_left_x = max(
+                        analysis_left_x, min(analysis_right_x - 0.2 * s, ts_x1 + 0.25 * s)
+                    )
+                    sys.meter_changes_read += 1
             if measures and measures[-1].ends_with_kind == "double":
                 mid_ts = read_time_signature_in_window(
                     page.gray,
@@ -2079,6 +2517,11 @@ def analyze_systems_symbols(
                 has_multibar_rest=info["has_multibar_rest"],
                 multibar_count=info["multibar_count"],
                 detected_multibar_count=info["multibar_count"] if info["has_multibar_rest"] else 1,
+                multibar_count_source=(
+                    "read"
+                    if info["has_multibar_rest"]
+                    else ("unread" if info.get("hbar_count_unread") else "")
+                ),
                 has_whole_rest=info["has_whole_rest"],
                 has_half_rest=info["has_half_rest"],
                 has_trailing_rest=info["has_trailing_rest"],
@@ -2119,6 +2562,41 @@ def analyze_systems_symbols(
                 measures.pop()
                 small_cue_flags.pop()
                 measures[-1].has_key_change_after = True
+                measures[-1].is_section_end = True
+                for b in sys.barlines:
+                    if round(b.x, 2) == round(measures[-1].right_barline_x, 2):
+                        b.is_system_end = True
+                    elif b.is_system_end and b.x > measures[-1].right_barline_x:
+                        b.is_system_end = False
+        elif len(measures) >= 2 and measures[-1].bbox.width <= 4.5 * s:
+            # Courtesy meter (or empty stub) printed after the last barline of a line: not a bar.
+            tail_m = measures[-1]
+            no_music = (
+                tail_m.note_count == 0
+                and not tail_m.has_multibar_rest
+                and not tail_m.has_whole_rest
+                and not tail_m.has_half_rest
+                and not tail_m.is_cue_rest
+            )
+            courtesy_ts = read_time_signature_in_window(
+                page.gray,
+                bw,
+                sys,
+                tail_m.left_barline_x,
+                min(float(page.width), tail_m.right_barline_x + 0.5 * s),
+                strict_mid_measure=False,
+            )
+            # Second opinion: the independent barline reader sees one bar fewer on this line,
+            # so the narrow last "bar" is a courtesy meter whose digits did not read.
+            second_reader_misses_it = False
+            if courtesy_ts is None and not no_music:
+                from pageturner.check import _independent_count_system_barlines
+
+                n_ind = len(_independent_count_system_barlines(page, sys))
+                second_reader_misses_it = n_ind == len(measures) - 1
+            if courtesy_ts is not None or no_music or second_reader_misses_it:
+                measures.pop()
+                small_cue_flags.pop()
                 measures[-1].is_section_end = True
                 for b in sys.barlines:
                     if round(b.x, 2) == round(measures[-1].right_barline_x, 2):
@@ -2183,6 +2661,29 @@ def analyze_systems_symbols(
                         cur_clef = det_clef
             m.clef_after = cur_clef
             bar.clef_in_force = cur_clef
+
+    # Unconfirmed clef filter: a mid-system change to a clef that never opens any line of the
+    # piece has no engraved header to confirm it (e.g. a time signature whose digits touch
+    # across the middle line looks like an alto clef). Drop it and record it as a guess.
+    opening_clefs = {sys.opening_clef for sys in systems}
+    for sys in systems:
+        odd = sorted({m.clef_after for m in sys.measures} - opening_clefs)
+        if not odd:
+            continue
+        prev = sys.opening_clef
+        for m, bar in zip(sys.measures, [b for b in sys.barlines if not b.is_system_start]):
+            if m.clef_after in opening_clefs:
+                prev = m.clef_after
+            else:
+                m.clef_after = prev
+                bar.clef_in_force = prev
+        note = (
+            f"S{sys.orig_system}: {'an' if odd[0][0] in 'aeiou' else 'a'} {'/'.join(odd)} clef was seen mid-line but no line of the piece "
+            f"opens with it, so it was ignored (guess: not a clef)"
+        )
+        pg = page_map[sys.orig_page]
+        if note not in pg.notes:
+            pg.notes.append(note)
 
     # Cross-system persistence filter: if a mid-system clef change to C != opening_clef
     # does not persist to the next system's opening clef, revert transient false positives.

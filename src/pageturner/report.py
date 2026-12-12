@@ -125,6 +125,40 @@ def _compute_changes_vs_last_run(
     }
 
 
+def _build_reading_section(
+    pages: list[PageImage],
+    systems: list[System],
+    movements: list[Movement],
+) -> dict:
+    """What was read vs guessed, per movement and per page (for the report)."""
+    mvts = []
+    for m in movements:
+        meter_changes = sum(s.meter_changes_read for s in systems if s.movement_index == m.index)
+        mvts.append(
+            {
+                "label": m.label,
+                "start": f"p{m.start_page} S{m.start_system}",
+                "start_reasons": list(m.start_reasons),
+                "time_sig": m.time_sig,
+                "time_sig_source": m.time_sig_source,
+                "meter_changes_at_plain_barlines": int(meter_changes),
+                "tempo": m.tempo_label,
+                "tempo_source": m.tempo_source,
+                "bar_numbers": m.bar_numbers,
+                "printed_bar_number_lines": int(m.printed_bar_number_lines),
+                "lines": int(m.lines),
+                "guesses": list(m.guesses),
+                "confirmations": list(m.confirmations),
+            }
+        )
+    page_notes = {str(p.page_number): list(p.notes) for p in pages if p.notes}
+    return {
+        "movements": mvts,
+        "page_notes": page_notes,
+        "guess_count": sum(len(m["guesses"]) for m in mvts),
+    }
+
+
 def build_report_data(
     source_name: str,
     pages: list[PageImage],
@@ -317,6 +351,7 @@ def build_report_data(
             for m in movements
         ],
         "bar_count_checks": [c.to_dict() for c in bar_checks],
+        "reading": _build_reading_section(pages, systems, movements),
         "tempo_sections": _build_tempo_sections(systems, mvt_label_map),
         "turns": turns_list,
         "needs_decision": needs_decision,
@@ -393,6 +428,32 @@ def format_report_markdown(data: dict) -> str:
             f"| {chk['movement_label']} | {m.get('start', '')} | {m.get('end', '')} | "
             f"{chk['original_bars']} | {chk['output_bars']} | {status} |"
         )
+
+    reading = data.get("reading") or {}
+    lines.extend(["", "## Reading Notes & Guesses"])
+    for rm in reading.get("movements", []):
+        src = rm["time_sig_source"]
+        meter_txt = rm["time_sig"] + (" (printed)" if src == "printed" else (" (fixes file)" if src == "fix" else " (GUESS)"))
+        if rm.get("meter_changes_at_plain_barlines"):
+            meter_txt += f"; {rm['meter_changes_at_plain_barlines']} meter change(s) read at plain barlines"
+        tempo_src = rm.get("tempo_source") or "?"
+        tempo_txt = f"{rm.get('tempo') or '?'} ({'GUESS: default' if tempo_src == 'default' else tempo_src})"
+        lines.append(
+            f"- **Movement {rm['label']}** at {rm['start']}: started because "
+            f"{'; '.join(rm['start_reasons']) or 'n/a'}. Meter {meter_txt}. Tempo {tempo_txt}. "
+            f"Bar numbers {rm['bar_numbers']} (printed on {rm['printed_bar_number_lines']}/{rm['lines']} lines)."
+        )
+        for c in rm.get("confirmations", []):
+            lines.append(f"  - Confirmed: {c}")
+        for g in rm.get("guesses", []):
+            lines.append(f"  - GUESS: {g}")
+    for w in reading.get("barline_warnings", []):
+        lines.append(f"- GUESS: {w}")
+    for pg, notes in sorted(reading.get("page_notes", {}).items(), key=lambda kv: int(kv[0])):
+        for n in notes:
+            lines.append(f"- Page {pg}: {n}")
+    if not reading.get("movements") and not reading.get("page_notes"):
+        lines.append("- None")
 
     lines.extend(
         [

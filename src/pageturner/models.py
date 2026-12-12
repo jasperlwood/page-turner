@@ -56,6 +56,9 @@ class PageImage:
     page_height_pt: float
     is_title_page: bool = False
     title_bbox: Optional[BBox] = None
+    is_scan: bool = False  # raster page image covering most of the page
+    music_like_ink: bool = False  # ink spread over many rows (set before cleanup)
+    notes: list[str] = field(default_factory=list)  # reading notes (cleanup, deskew, limits)
 
 
 @dataclass
@@ -113,6 +116,10 @@ class Measure:
     has_multibar_rest: bool = False
     multibar_count: int = 1
     detected_multibar_count: int = 1
+    # Where a multi-bar rest's length came from: "read" (its number), "confirmed" (its number,
+    # matched by the printed bar numbers), "bar-numbers" (the printed bar-number gap it explains),
+    # "unread" (an H-bar whose number was not read and no printed number showed its length).
+    multibar_count_source: str = ""
     has_whole_rest: bool = False
     has_half_rest: bool = False
     has_trailing_rest: bool = False
@@ -173,6 +180,9 @@ class System:
     measures: list[Measure] = field(default_factory=list)
     starts_new_movement: bool = False
     movement_title: str = ""
+    movement_start_reasons: list[str] = field(default_factory=list)
+    time_sig_source: str = ""  # on movement-start systems: printed | fix | carried | later-in-movement | default
+    meter_changes_read: int = 0  # meters read at plain (non-double) barlines in this system
 
 
 @dataclass
@@ -187,6 +197,16 @@ class Movement:
     end_page: int
     end_system: int
     bar_count: int
+    time_sig: str = ""
+    time_sig_source: str = "printed"  # printed | carried | later-in-movement | default | fix
+    tempo_label: str = ""
+    tempo_source: str = ""  # metronome | word | default | fix
+    bar_numbers: str = "printed"  # printed | partly-printed | counted
+    printed_bar_number_lines: int = 0
+    lines: int = 0
+    start_reasons: list[str] = field(default_factory=list)
+    guesses: list[str] = field(default_factory=list)
+    confirmations: list[str] = field(default_factory=list)
 
 
 @dataclass
