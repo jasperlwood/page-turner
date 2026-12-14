@@ -1,24 +1,32 @@
 {
   "piece": "Borodin, String Quartet No. 2, violin 1 part (scan with pencil marks)",
   "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
-  "generated": "2026-12-11 from build-1 auto mode (dpi auto, min scale 90%); locks current behaviour as the reference",
+  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score",
   "output_pages": 18,
   "movements": [
     {
       "label": "I",
-      "bars": 543
+      "bars": 563
     },
     {
       "label": "II",
-      "bars": 719
+      "bars": 739
     }
   ],
   "multibar_rests": [
     {
+      "movement": "I",
+      "orig_page": 2,
+      "orig_system": 6,
+      "bar_start": 25,
+      "bars": 4,
+      "count_source": "read"
+    },
+    {
       "movement": "II",
       "orig_page": 9,
       "orig_system": 2,
-      "bar_start": 57,
+      "bar_start": 68,
       "bars": 2,
       "count_source": "read"
     },
@@ -26,7 +34,7 @@
       "movement": "II",
       "orig_page": 11,
       "orig_system": 7,
-      "bar_start": 189,
+      "bar_start": 203,
       "bars": 9,
       "count_source": "read"
     }
@@ -36,71 +44,71 @@
       "movement": "I",
       "orig_page": 2,
       "orig_system": 8,
-      "cut_after_bar": 33,
-      "next_start_bar": 34,
+      "cut_after_bar": 36,
+      "next_start_bar": 37,
       "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 3,
       "orig_system": 8,
-      "cut_after_bar": 94,
-      "next_start_bar": 95,
+      "cut_after_bar": 97,
+      "next_start_bar": 98,
       "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 4,
-      "orig_system": 2,
-      "cut_after_bar": 141,
-      "next_start_bar": 142,
-      "mid_line": false
+      "orig_system": 3,
+      "cut_after_bar": 147,
+      "next_start_bar": 148,
+      "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 4,
-      "orig_system": 11,
-      "cut_after_bar": 210,
-      "next_start_bar": 211,
+      "orig_system": 12,
+      "cut_after_bar": 221,
+      "next_start_bar": 222,
       "mid_line": false
     },
     {
       "movement": "I",
       "orig_page": 5,
       "orig_system": 9,
-      "cut_after_bar": 281,
-      "next_start_bar": 282,
-      "mid_line": true
+      "cut_after_bar": 299,
+      "next_start_bar": 300,
+      "mid_line": false
     },
     {
       "movement": "I",
       "orig_page": 6,
       "orig_system": 4,
-      "cut_after_bar": 338,
-      "next_start_bar": 339,
+      "cut_after_bar": 358,
+      "next_start_bar": 359,
       "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 6,
       "orig_system": 11,
-      "cut_after_bar": 399,
-      "next_start_bar": 400,
+      "cut_after_bar": 419,
+      "next_start_bar": 420,
       "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 7,
       "orig_system": 7,
-      "cut_after_bar": 464,
-      "next_start_bar": 465,
+      "cut_after_bar": 484,
+      "next_start_bar": 485,
       "mid_line": false
     },
     {
       "movement": "I",
       "orig_page": 8,
       "orig_system": 4,
-      "cut_after_bar": 543,
+      "cut_after_bar": 563,
       "next_start_bar": 1,
       "mid_line": false
     },
@@ -108,64 +116,64 @@
       "movement": "II",
       "orig_page": 9,
       "orig_system": 2,
-      "cut_after_bar": 56,
-      "next_start_bar": 57,
+      "cut_after_bar": 67,
+      "next_start_bar": 68,
       "mid_line": true
     },
     {
       "movement": "II",
       "orig_page": 9,
       "orig_system": 9,
-      "cut_after_bar": 102,
-      "next_start_bar": 103,
+      "cut_after_bar": 116,
+      "next_start_bar": 117,
       "mid_line": false
     },
     {
       "movement": "II",
       "orig_page": 11,
       "orig_system": 7,
-      "cut_after_bar": 197,
-      "next_start_bar": 198,
+      "cut_after_bar": 211,
+      "next_start_bar": 212,
       "mid_line": true
     },
     {
       "movement": "II",
       "orig_page": 12,
       "orig_system": 4,
-      "cut_after_bar": 286,
-      "next_start_bar": 287,
+      "cut_after_bar": 304,
+      "next_start_bar": 305,
       "mid_line": false
     },
     {
       "movement": "II",
       "orig_page": 13,
       "orig_system": 5,
-      "cut_after_bar": 384,
-      "next_start_bar": 385,
+      "cut_after_bar": 404,
+      "next_start_bar": 405,
       "mid_line": false
     },
     {
       "movement": "II",
       "orig_page": 15,
       "orig_system": 2,
-      "cut_after_bar": 484,
-      "next_start_bar": 485,
+      "cut_after_bar": 504,
+      "next_start_bar": 505,
       "mid_line": false
     },
     {
       "movement": "II",
       "orig_page": 15,
       "orig_system": 11,
-      "cut_after_bar": 565,
-      "next_start_bar": 566,
+      "cut_after_bar": 585,
+      "next_start_bar": 586,
       "mid_line": true
     },
     {
       "movement": "II",
       "orig_page": 16,
       "orig_system": 5,
-      "cut_after_bar": 635,
-      "next_start_bar": 636,
+      "cut_after_bar": 655,
+      "next_start_bar": 656,
       "mid_line": true
     }
   ]

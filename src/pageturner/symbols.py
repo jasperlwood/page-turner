@@ -298,6 +298,53 @@ def _first_ink_x_after(bw: np.ndarray, system: System, x_from: float, *, max_gap
     return float(xa + i + idx[0]) if idx.size else float(x_from)
 
 
+def _refine_time_sig_line_ys(
+    sub_bw: np.ndarray,
+    nominal_rel_ys: tuple[float, ...],
+    s: float,
+) -> tuple[float, ...]:
+    """Locate 5 staff lines in a padded time-signature crop, handling curved staves.
+
+    A scanned staff can drift vertically by ~0.5-1.2 s near line ends. Finding the single rigid
+    5-line vertical shift first prevents individual lines from collapsing onto neighbors."""
+    h_sub, w_sub = sub_bw.shape
+    if h_sub < 5 or w_sub < 2:
+        return nominal_rel_ys
+    row_sums = (sub_bw > 0).sum(axis=1)
+    max_shift = int(round(1.25 * s))
+    best_d = 0
+    best_sc = -1.0
+    for d in range(-max_shift, max_shift + 1):
+        sc = 0.0
+        for ly in nominal_rel_ys:
+            r = int(round(ly + d))
+            if 0 <= r < h_sub:
+                sc += float(row_sums[r])
+                if r > 0:
+                    sc += 0.5 * float(row_sums[r - 1])
+                if r + 1 < h_sub:
+                    sc += 0.5 * float(row_sums[r + 1])
+        sc -= 0.01 * abs(d)
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    r_ind = max(1, int(round(0.25 * s)))
+    min_hits = 0.35 * w_sub
+    refined: list[float] = []
+    for ly in nominal_rel_ys:
+        nom = int(round(ly + best_d))
+        r0 = max(0, nom - r_ind)
+        r1 = min(h_sub - 1, nom + r_ind)
+        if r1 >= r0:
+            win = row_sums[r0 : r1 + 1]
+            best_off = int(np.argmax(win))
+            if win[best_off] >= min_hits:
+                refined.append(float(r0 + best_off))
+                continue
+        refined.append(float(ly + best_d))
+    return tuple(refined)
+
+
 def read_time_signature_in_window(
     gray: np.ndarray,
     bw: np.ndarray,
@@ -312,18 +359,28 @@ def read_time_signature_in_window(
     s = system.staff_space
     xa = max(0, int(round(x_start)))
     xb = min(w, int(round(x_end)))
-    ya = max(0, int(round(system.line_ys[0] - 0.50 * s)))
-    yb = min(h, int(round(system.line_ys[4] + 0.50 * s)))
-    if xb <= xa + max(4, int(round(0.8 * s))) or yb <= ya + 6:
+    if xb <= xa + max(4, int(round(0.8 * s))):
         return None
 
-    sub = bw[ya:yb, xa:xb]
-    dx = 0.5 * (xa + xb) - 0.5 * w
-    nom_ys = tuple(ly + system.staff_slope * dx - ya for ly in system.line_ys)
-    rel_ys = _refine_local_line_ys(sub, nom_ys, s)
+    x_mid = 0.5 * (system.staff_x0 + system.staff_x1)
+    dx = 0.5 * (xa + xb) - x_mid
+    pad_y0 = max(0, int(round(system.line_ys[0] + system.staff_slope * dx - 1.40 * s)))
+    pad_y1 = min(h, int(round(system.line_ys[4] + system.staff_slope * dx + 1.40 * s)))
+    if pad_y1 <= pad_y0 + 6:
+        return None
+
+    pad_sub = bw[pad_y0:pad_y1, xa:xb]
+    pad_nom_ys = tuple(ly + system.staff_slope * dx - pad_y0 for ly in system.line_ys)
+    pad_rel_ys = _refine_time_sig_line_ys(pad_sub, pad_nom_ys, s)
+
+    cy0 = max(0, int(round(pad_rel_ys[0] - 0.50 * s)))
+    cy1 = min(pad_sub.shape[0], int(round(pad_rel_ys[4] + 0.50 * s)))
+    if cy1 <= cy0 + 6:
+        return None
+    sub = pad_sub[cy0:cy1, :]
+    rel_ys = tuple(ly - cy0 for ly in pad_rel_ys)
     clean = erase_staff_lines(sub, rel_ys, s, fit_line_thickness=True)
 
-    rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
     frac = _read_stacked_fraction(clean, rel_ys, s, xa, strict_mid_measure)
     if frac is not None:
         return frac
@@ -463,7 +520,7 @@ def _read_touching_fraction(
             continue
         if abs(cy - rel_y0) > 0.45 * s or abs((cy + ch) - rel_y4) > 0.45 * s:
             continue
-        if cx <= 0:
+        if cx < 0 or (cx == 0 and (strict_mid_measure or cw > 2.5 * s)):
             continue
         if strict_mid_measure and cx > 1.8 * s:
             continue
@@ -502,6 +559,8 @@ def _read_touching_fraction(
                     beats_per_bar_for_time_sig(num_val, den_val),
                     float(xa + gx1),
                 )
+    if top is not None and top[0] < 2:
+        top = None
     if top is None and bot is None:
         return None
     # Secondary: cut along the middle line and re-read on the line-erased image. Accepted only
@@ -540,6 +599,8 @@ def _match_digit_line_masked(
     hole_options = {
         _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=False),
         _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=True),
+    }
+    hole_options_with_or = hole_options | {
         _count_digit_holes(crop > 0, mask_rows, keep_edge_lines=True, bridge_or=True),
     }
     cand = (crop > 0).astype(np.float32)
@@ -570,7 +631,13 @@ def _match_digit_line_masked(
         return ("?", 0.0, 0.0)
     all_scores = dict(best)
     # Topology check (font-independent): keep only digits whose closed loops match.
-    best = {d: sc for d, sc in best.items() if hole_options & set(_DIGIT_HOLES[d])}
+    # `bridge_or` bridges horizontal strokes lying on a line (e.g. a '6' loop), but can
+    # falsely join a bold '9' ball terminal to its bowl into a second loop, so never use it for '8'.
+    best = {
+        d: sc
+        for d, sc in best.items()
+        if (hole_options if d == "8" else hole_options_with_or) & set(_DIGIT_HOLES[d])
+    }
     if not best:
         return ("?", 0.0, 0.0)
     # A staff line across the open left side of a '3' can close it into loops (an '8' or '6'
@@ -699,12 +766,35 @@ def _read_ts_number_line_masked(
         return None
     rh = region.shape[0]
     half_t = max(1, int(round(0.09 * s)))
+    if raw.shape[1] >= 2.5 * s:
+        line_hits = np.zeros(raw.shape[1], dtype=np.int32)
+        for ly in rel_ys:
+            yc_full = int(round(ly))
+            r0_f = max(0, yc_full - half_t)
+            r1_f = min(h, yc_full + half_t + 1)
+            if r1_f > r0_f:
+                line_hits += (raw[r0_f:r1_f, :] > 0).any(axis=0)
+        staff_cols = line_hits >= 3
+        sub_raw = raw[ya:yb, :] > 0
+        raw_row_cov = sub_raw[:, staff_cols].mean(axis=1) if staff_cols.any() else sub_raw.mean(axis=1)
+    else:
+        raw_row_cov = np.zeros(rh)
+    reach = half_t + 2 if raw.shape[1] >= 2.5 * s else half_t
     masked = np.zeros(rh, dtype=bool)
     for ly in rel_ys:
-        r = int(round(ly)) - ya
-        lo, hi = max(0, r - half_t), min(rh, r + half_t + 1)
-        if hi > lo:
-            masked[lo:hi] = True
+        yc = int(round(ly)) - ya
+        y_top = min(rh, max(0, yc - half_t))
+        y_bot = min(rh, max(0, yc + half_t + 1))
+        r = y_top - 1
+        while r >= max(0, yc - reach) and raw_row_cov[r] >= 0.6:
+            y_top = r
+            r -= 1
+        r = y_bot
+        while r < min(rh, yc + reach + 1) and raw_row_cov[r] >= 0.6:
+            y_bot = r + 1
+            r += 1
+        if y_bot > y_top:
+            masked[y_top:y_bot] = True
     # The middle line is the cut between the two numbers: it belongs to neither.
     mid_r = int(round(rel_y2)) - ya
     free = region.copy()
@@ -730,7 +820,35 @@ def _read_ts_number_line_masked(
         return None
     digits: list[str] = []
     scores: list[float] = []
+    max_tie_span = max(3, int(round(0.28 * s)))
+    min_digit_w = max(3, int(round(0.25 * s)))
     for gi, (c0, c1) in enumerate(groups):
+        # Trim thin horizontal tie/slur filaments entering the interior of a digit from outside.
+        col_spans = [
+            (int(ys[-1] - ys[0] + 1), int(ys[0]), int(ys[-1]))
+            if len(ys := np.flatnonzero(free[:, c])) > 0
+            else (0, 0, 0)
+            for c in range(c0, c1)
+        ]
+        tall = [(sp, y_lo, y_hi) for sp, y_lo, y_hi in col_spans if sp >= int(round(0.70 * s))]
+        if tall:
+            body_lo = min(t[1] for t in tall)
+            body_hi = max(t[2] for t in tall)
+            pad_edge = max(2, int(round(0.22 * s)))
+            while (c1 - c0) > min_digit_w:
+                sp, y_lo, y_hi = col_spans[0]
+                if sp <= max_tie_span and y_lo >= body_lo + pad_edge and y_hi <= body_hi - pad_edge:
+                    c0 += 1
+                    col_spans.pop(0)
+                else:
+                    break
+            while (c1 - c0) > min_digit_w:
+                sp, y_lo, y_hi = col_spans[-1]
+                if sp <= max_tie_span and y_lo >= body_lo + pad_edge and y_hi <= body_hi - pad_edge:
+                    c1 -= 1
+                    col_spans.pop()
+                else:
+                    break
         rows = np.where(free[:, c0:c1].any(axis=1))[0]
         if len(rows) == 0:
             return None
@@ -867,7 +985,7 @@ def _find_unnumbered_hbar(
         return False
     n_l, labels, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
     min_area = max(3, int(round(0.12 * s * s)))
-    # Only shapes reaching into the staff count (its unread number above it does not)
+    # Only shapes reaching into the staff count (a count digit above y0 that touches y0 does not)
     st_top, st_bot = rel_ys[0] - 0.3 * s, rel_ys[4] + 0.3 * s
     big = [
         lbl
@@ -875,6 +993,10 @@ def _find_unnumbered_hbar(
         if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area
         and stats[lbl, cv2.CC_STAT_TOP] + stats[lbl, cv2.CC_STAT_HEIGHT] > st_top
         and stats[lbl, cv2.CC_STAT_TOP] < st_bot
+        and not (
+            stats[lbl, cv2.CC_STAT_TOP] < rel_ys[0] - 0.15 * s
+            and stats[lbl, cv2.CC_STAT_TOP] + stats[lbl, cv2.CC_STAT_HEIGHT] <= rel_ys[1] + 0.25 * s
+        )
     ]
     if len(big) != 1:
         return False
@@ -1714,22 +1836,112 @@ def _analyze_measure_contents(
                     has_multibar_rest = True
                     multibar_count = tall_cnt
 
-    if not has_multibar_rest and stem_cols <= max(3, int(round(0.35 * s))) and lower_dens < 0.12:
+    if not has_multibar_rest:
         mid_y_lo = max(0, int(round(rel_ys[2] - 0.70 * s)))
         mid_y_hi = min(clean.shape[0], int(round(rel_ys[2] + 0.70 * s)))
         mid_band = clean[mid_y_lo:mid_y_hi, :]
         if mid_band.size > 0:
-            col_dark_rows = (mid_band > 0).sum(axis=0)
-            thick_cols = col_dark_rows >= max(2, int(round(0.35 * s)))
+            min_bar_t = max(2, int(round(0.32 * s)))
+            thick_cols = np.zeros(mid_band.shape[1], dtype=bool)
+            for idx_c in range(mid_band.shape[1]):
+                v_run = 0
+                v_best = 0
+                for px in mid_band[:, idx_c]:
+                    if px > 0:
+                        v_run += 1
+                        if v_run > v_best:
+                            v_best = v_run
+                    else:
+                        v_run = 0
+                thick_cols[idx_c] = v_best >= min_bar_t
             run = 0
             max_run = 0
-            for v in thick_cols:
-                run = run + 1 if v else 0
-                if run > max_run:
-                    max_run = run
+            run_start = 0
+            best_start_b = 0
+            best_end_b = 0
+            for idx_c, v in enumerate(thick_cols):
+                if v:
+                    if run == 0:
+                        run_start = idx_c
+                    run += 1
+                    if run > max_run:
+                        max_run = run
+                        best_start_b = run_start
+                        best_end_b = idx_c
+                else:
+                    run = 0
+            strict_ok = stem_cols <= max(3, int(round(0.35 * s))) and lower_dens < 0.12
+            wide_hbar_ok = False
+            eff_x0 = 0
+            bar_has_hollow = False
             if max_run >= cfg.multibar_bar_min_width_s * s:
+                # Reject hollow half/whole noteheads overlapping the candidate bar segment.
+                bar_x0 = max(0, best_start_b - 2)
+                bar_x1 = min(staff_clean.shape[1], best_end_b + 3)
+                hc_cnt, hc_hier = cv2.findContours(
+                    staff_clean[:, bar_x0:bar_x1], cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE
+                )
+                if hc_hier is not None:
+                    for h_idx, h_cnt in enumerate(hc_cnt):
+                        if hc_hier[0][h_idx][3] != -1:
+                            _, _, hcw, hch = cv2.boundingRect(h_cnt)
+                            hca = cv2.contourArea(h_cnt)
+                            if (
+                                0.56 * s <= hcw <= 1.45 * s
+                                and 0.38 * s <= hch <= 1.10 * s
+                                and hca >= 0.32 * hcw * hch
+                            ):
+                                bar_has_hollow = True
+                                break
+                if not strict_ok and max_run >= 1.8 * s and not bar_has_hollow:
+                    # Relax stem/density checks only for wide H-bars (tall end-serifs or leading
+                    # meter) when no solid noteheads or middle stems exist past any leading meter.
+                    if best_start_b >= int(round(1.2 * s)):
+                        lead_ts = read_time_signature_in_window(
+                            gray, bw, system, xa, xa + best_start_b, strict_mid_measure=False
+                        )
+                        if lead_ts is not None:
+                            eff_x0 = min(mw, max(0, int(round(lead_ts[2] - xa + 0.15 * s))))
+                    mask_outside_b = staff_clean[:, eff_x0:].copy()
+                    serif_pad = max(2, int(round(0.35 * s)))
+                    for sx_c in (best_start_b, best_end_b):
+                        ex0_b = max(0, sx_c - serif_pad - eff_x0)
+                        ex1_b = min(mask_outside_b.shape[1], sx_c + serif_pad + 1 - eff_x0)
+                        if ex1_b > ex0_b:
+                            mask_outside_b[:, ex0_b:ex1_b] = 0
+                    min_stem_h = max(4, int(round(1.8 * s)))
+                    stem_cols_b = 0
+                    for idx_c in range(mask_outside_b.shape[1]):
+                        s_run = 0
+                        s_best = 0
+                        for px in mask_outside_b[:, idx_c]:
+                            if px > 0:
+                                s_run += 1
+                                if s_run > s_best:
+                                    s_best = s_run
+                            else:
+                                s_run = 0
+                        if s_best >= min_stem_h:
+                            stem_cols_b += 1
+                    eff_lower = lower_staff[:, eff_x0:]
+                    eff_lower_dens = float((eff_lower > 0).mean()) if eff_lower.size > 0 else 0.0
+                    has_solid_nh = any(
+                        nh_h >= 0.70 * s and nh_w >= 0.72 * s
+                        for (_, _, nh_w, nh_h) in _extract_solid_notehead_boxes(staff_clean[:, eff_x0:], s)
+                    )
+                    wide_hbar_ok = (
+                        stem_cols_b <= max(3, int(round(0.35 * s)))
+                        and eff_lower_dens < 0.10
+                        and not has_solid_nh
+                    )
+            if (
+                not bar_has_hollow
+                and max_run >= cfg.multibar_bar_min_width_s * s
+                and (strict_ok or wide_hbar_ok)
+            ):
+                ab_crop_b = above_crop[:, eff_x0:] if eff_x0 > 0 else above_crop
                 cnt, conf, cnt_bb = read_number_from_crop(
-                    above_crop,
+                    ab_crop_b,
                     staff_space=s,
                     min_digit_h_s=1.45,
                     max_digit_h_s=2.50,
@@ -1737,7 +1949,88 @@ def _analyze_measure_contents(
                     min_score=cfg.ncc_digit_min_score,
                     filter_staff_connected_y=staff_top_rel_ab,
                 )
-                if cnt is not None and 2 <= cnt <= 99 and cnt_bb is not None and _is_isolated_multibar_numeral(cnt_bb):
+                if cnt_bb is not None and eff_x0 > 0:
+                    cnt_bb = BBox(cnt_bb.x0 + eff_x0, cnt_bb.y0, cnt_bb.x1 + eff_x0, cnt_bb.y1)
+                hbar_cx = 0.5 * (best_start_b + best_end_b)
+                if (
+                    (cnt is None or cnt < 2 or cnt > 99 or cnt_bb is None or not _is_isolated_multibar_numeral(cnt_bb))
+                    and max_run >= cfg.hbar_unread_min_width_s * s
+                ):
+                    # Try reading count digits touching y0 (after clearing the top staff-line band)
+                    # or slightly smaller counts centered directly over a wide confirmed H-bar.
+                    above_erased = above_crop.copy()
+                    half_ab = max(1, int(round(0.12 * s)))
+                    y0_a = max(0, staff_top_rel_ab - half_ab)
+                    y0_b = min(above_erased.shape[0], staff_top_rel_ab + half_ab + 1)
+                    above_erased[y0_a:y0_b, :] = 255
+                    if y0_b < above_erased.shape[0]:
+                        above_erased[y0_b:, :] = 255
+                    hx0 = max(eff_x0, int(round(best_start_b - 0.5 * s)))
+                    hx1 = min(above_erased.shape[1], int(round(best_end_b + 0.5 * s)))
+                    sub_ab = above_erased[:, hx0:hx1] if hx1 > hx0 + 4 else above_erased[:, eff_x0:]
+                    sub_off = hx0 if hx1 > hx0 + 4 else eff_x0
+                    cnt2, conf2, bb2 = read_number_from_crop(
+                        sub_ab,
+                        staff_space=s,
+                        min_digit_h_s=1.20,
+                        max_digit_h_s=2.50,
+                        font_styles=("tibo", "hebo", "tiro"),
+                        min_score=cfg.ncc_digit_min_score,
+                    )
+                    if cnt2 is not None and 2 <= cnt2 <= 99 and bb2 is not None:
+                        abs_bb2 = BBox(bb2.x0 + sub_off, bb2.y0, bb2.x1 + sub_off, bb2.y1)
+                        if _is_isolated_multibar_numeral(abs_bb2) and abs(abs_bb2.cx - hbar_cx) <= max(1.8 * s, 0.35 * max_run):
+                            cnt, conf, cnt_bb = cnt2, conf2, abs_bb2
+                if (
+                    (cnt is None or cnt < 2 or cnt > 99 or cnt_bb is None or not _is_isolated_multibar_numeral(cnt_bb))
+                    and max_run >= cfg.hbar_unread_min_width_s * s
+                ):
+                    # Also handle rest counts set inside the upper staff (above y2, straddling y0)
+                    # centered over a clear wide H-bar (modern editions setting digits inside the staff).
+                    upper_lim = min(clean.shape[0], int(round(rel_ys[2] + 0.25 * s)))
+                    sub_clean = clean[:upper_lim, best_start_b : best_end_b + 1]
+                    if sub_clean.size > 0:
+                        nc_u, lbls_u, st_u, _ = cv2.connectedComponentsWithStats(sub_clean, connectivity=8)
+                        digit_mask = np.zeros_like(sub_clean)
+                        for ui in range(1, nc_u):
+                            ux, uy, uw, uh, _ = [int(v) for v in st_u[ui]]
+                            if (
+                                1.1 * s <= uh <= 2.6 * s
+                                and uw <= 2.8 * s
+                                and uy >= int(round(rel_ys[0] - 0.90 * s))
+                                and int(round(rel_ys[0] - 0.05 * s)) <= (uy + uh) <= int(round(rel_ys[2] - 0.05 * s))
+                            ):
+                                digit_mask[lbls_u == ui] = 255
+                        if digit_mask.any():
+                            pad_img = np.full((upper_lim + 4, sub_clean.shape[1] + 8), 255, dtype=np.uint8)
+                            pad_img[2 : 2 + upper_lim, 4 : 4 + sub_clean.shape[1]][digit_mask > 0] = 0
+                            cnt3, conf3, bb3 = read_number_from_crop(
+                                pad_img,
+                                staff_space=s,
+                                min_digit_h_s=1.20,
+                                max_digit_h_s=2.50,
+                                font_styles=("tibo", "hebo", "tiro"),
+                                min_score=cfg.ncc_digit_min_score,
+                            )
+                            if cnt3 is not None and 2 <= cnt3 <= 99 and bb3 is not None:
+                                cx3 = best_start_b + bb3.cx - 4
+                                if abs(cx3 - hbar_cx) <= max(1.8 * s, 0.35 * max_run):
+                                    cnt = cnt3
+                                    cnt_bb = BBox(
+                                        best_start_b + bb3.x0 - 4,
+                                        bb3.y0,
+                                        best_start_b + bb3.x1 - 4,
+                                        bb3.y1,
+                                    )
+                                    has_multibar_rest = True
+                                    multibar_count = cnt3
+                if (
+                    not has_multibar_rest
+                    and cnt is not None
+                    and 2 <= cnt <= 99
+                    and cnt_bb is not None
+                    and _is_isolated_multibar_numeral(cnt_bb)
+                ):
                     has_multibar_rest = True
                     multibar_count = cnt
 
@@ -2574,14 +2867,24 @@ def analyze_systems_symbols(
             meter_read_here = False
             if measures and measures[-1].ends_with_kind not in ("double",) and cfg.read_meter_at_plain_barlines:
                 # Meter changes printed at an ordinary barline (strict reads only)
+                ts_xb = min(analysis_right_x, analysis_left_x + 3.8 * s)
                 plain_ts = read_time_signature_in_window(
                     page.gray,
                     bw,
                     sys,
                     max(sys.staff_x0, analysis_left_x - 0.1 * s),
-                    min(analysis_right_x, analysis_left_x + 3.8 * s),
+                    ts_xb,
                     strict_mid_measure=True,
                 )
+                if plain_ts is None:
+                    plain_ts = read_time_signature_in_window(
+                        page.gray,
+                        bw,
+                        sys,
+                        min(ts_xb, analysis_left_x + 0.5),
+                        ts_xb,
+                        strict_mid_measure=True,
+                    )
                 if plain_ts is not None:
                     meter_read_here = True
                     cur_ts_label, cur_bpb, ts_x1 = plain_ts
@@ -2759,14 +3062,30 @@ def analyze_systems_symbols(
                 and not tail_m.has_half_rest
                 and not tail_m.is_cue_rest
             )
+            c_xb = min(float(page.width), max(sys.staff_x1, tail_m.right_barline_x) + 1.5 * s)
             courtesy_ts = read_time_signature_in_window(
                 page.gray,
                 bw,
                 sys,
                 tail_m.left_barline_x,
-                min(float(page.width), tail_m.right_barline_x + 0.5 * s),
+                c_xb,
                 strict_mid_measure=False,
             )
+            if courtesy_ts is None and len(measures) >= 2:
+                prev_bar_xr = next(
+                    (b.x_right for b in sys.barlines if round(b.x, 2) == round(measures[-2].right_barline_x, 2)),
+                    tail_m.left_barline_x,
+                )
+                c_xa2 = max(tail_m.left_barline_x, prev_bar_xr) + 1.5
+                if c_xa2 < c_xb - 0.8 * s:
+                    courtesy_ts = read_time_signature_in_window(
+                        page.gray,
+                        bw,
+                        sys,
+                        c_xa2,
+                        c_xb,
+                        strict_mid_measure=False,
+                    )
             # Second opinion: the independent barline reader sees one bar fewer on this line,
             # so the narrow last "bar" is a courtesy meter whose digits did not read.
             second_reader_misses_it = False

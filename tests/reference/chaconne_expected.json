@@ -1,7 +1,7 @@
 {
   "piece": "Chaconne, violin part",
   "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
-  "generated": "2026-12-14 from build-1 auto mode (dpi auto, min scale 90%); turns after 105 and 132 (compressed last page) approved by Jasper 2026-12-14",
+  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score",
   "output_pages": 7,
   "movements": [
     {
@@ -46,9 +46,9 @@
     {
       "movement": "I",
       "orig_page": 5,
-      "orig_system": 7,
-      "cut_after_bar": 105,
-      "next_start_bar": 106,
+      "orig_system": 9,
+      "cut_after_bar": 107,
+      "next_start_bar": 108,
       "mid_line": false
     },
     {

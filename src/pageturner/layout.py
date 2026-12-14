@@ -68,6 +68,8 @@ class _PreparedCrop:
     hdr_foreign_mask: np.ndarray | None = None
     hdr_clear_mask: np.ndarray | None = None
     bridge_line_ys_rel: tuple[float, ...] | None = None
+    bridge_line_ys_start_rel: tuple[float, ...] | None = None
+    bridge_line_ys_end_rel: tuple[float, ...] | None = None
 
 
 def _detect_cut_crossings(
@@ -209,7 +211,13 @@ def _locate_local_staff_ys(
                 refined.append(float(p_row))
                 continue
         refined.append(float(ly))
-    return tuple(refined)
+    shifts = [refined[k] - nominal_ys[k] for k in range(len(refined))]
+    med_shift = float(np.median(shifts))
+    max_dev = max(2.0, 0.14 * max(4.0, float(s)))
+    return tuple(
+        float(nominal_ys[k] + med_shift) if abs(shifts[k] - med_shift) > max_dev else refined[k]
+        for k in range(len(refined))
+    )
 
 
 def _sample_staff_line_profile(
@@ -658,6 +666,8 @@ def _compose_line_crop(
         hdr_foreign_mask=hdr_f_sub,
         hdr_clear_mask=hdr_clear_mask,
         bridge_line_ys_rel=bridge_ys_comb,
+        bridge_line_ys_start_rel=hdr_ys_comb,
+        bridge_line_ys_end_rel=music_ys_comb,
     )
 
 
@@ -707,6 +717,10 @@ def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
         prep.hdr_clear_top_y = max(0, prep.hdr_clear_top_y - y_top)
         if prep.bridge_line_ys_rel is not None:
             prep.bridge_line_ys_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_rel)
+        if prep.bridge_line_ys_start_rel is not None:
+            prep.bridge_line_ys_start_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_start_rel)
+        if prep.bridge_line_ys_end_rel is not None:
+            prep.bridge_line_ys_end_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_end_rel)
 
     return prep
 
@@ -963,6 +977,8 @@ def compose_output_pdf(
                     hdr_foreign_mask=prep.hdr_foreign_mask,
                     hdr_clear_mask=prep.hdr_clear_mask,
                     bridge_line_ys_rel=prep.bridge_line_ys_rel,
+                    bridge_line_ys_start_rel=prep.bridge_line_ys_start_rel,
+                    bridge_line_ys_end_rel=prep.bridge_line_ys_end_rel,
                     ink_stacked=ink_tops is not None,
                 )
             )

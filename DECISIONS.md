@@ -200,3 +200,25 @@ Brahms output PDF and every planning field stay identical to `baseline-turns-v1`
     - Every turn in all five parts is unchanged.
   - Brahms is no longer byte-identical to `baseline-turns-v1`. Its turns, bars and every other report field still match. The new comparison baseline is `runs/brahms-baseline-v2`, kept outside the repo, with v1 kept alongside.
 - **Tests:** five older tests asserted a page scaled below 100%. They now accept "scaled, or kept at 100% by ink-outline stacking", with the same turns and the 90% floor. 122 tests pass with all five private parts present.
+
+## 2026-12-14 (`wip-staffline-fix`) — Staff-line, meter, H-bar, and turn-cut general fixes
+- **Staff detection (`src/pageturner/staffs.py`):**
+  - `_fit_five_lines_in_band`: blended local darkness (`0.65 * sharp + 0.35 * local_max`) with a `+0.15 * w` 5-line bonus, and added `band_ys[0] - 2.0 * s_est` candidate start so systems whose top 1–2 lines lose sharpness on bowed scans/dense beams do not shift down 1 staff space onto a lower beam (e.g. Sonata 2 `p10 S6` and Borodin `p9 S3`).
+  - `detect_systems_on_page` & `_recover_gap_staves`: iteratively split multi-staff bands at every gap `> 1.5 * s_est` while height `> 7.5 * s_est`, and recover bowed/tilted staves missed by the `0.11 * w` peak gate in wide vertical gaps (`>= 6.5 * s_est`, sharpness `> 0.045 * w`, span `>= 0.45 * w`).
+- **Barlines (`src/pageturner/barlines.py`):**
+  - `_has_notehead_attached` & `_outward_wing_has_notehead`: checked attached beams before noteheads; required immediate outward wing contact (`min_contact_span`) or rejected thin ties (`span0 > 2.2 * s` with `span1 < min_contact_span`); kept barlines whose right wing reads a stacked mid-measure time signature (`strict_mid_measure=True`).
+  - `detect_system_barlines`: pre-filtered strokes and tested tight double-barline pairs together across a clean staff-erased interior gap (`rows_with_ink <= max(3, round(0.35 * s))`, `ink_frac < 0.08`) so `||` pairs before meters (e.g. Fratres `p7 S9`) do not self-reject while stacked `3/8`/`5/8`/`6/8` digits are never merged as `'double'`.
+- **Time signatures & H-bar rests (`src/pageturner/symbols.py`, `src/pageturner/tempo.py`):**
+  - Added `_refine_time_sig_line_ys`, widened vertical window padding (`1.40 * s`), restricted `bridge_or=True` from validating `'8'`, fit 4-px staff-line thickness and trimmed thin tie filaments in `_read_ts_number_line_masked`, and widened trailing courtesy-meter right bounds (`staff_x1` / `tail_m.right_barline_x + 1.5 * s`).
+  - Style B multi-bar rests: counted contiguous vertical runs (`>= 0.32 * s`), rejected hollow half/whole noteheads overlapping the bar, and added a guarded wide-H-bar (`>= 1.8 * s`) path with leading-meter exclusion, zero solid noteheads, `y0`-erased numeral reading, and inside-staff upper numeral reading (`sonata2 p9 S2` 3-bar rest).
+  - Preserved high-band metronome search (`METRONOME_MAX_UP_S = 8.0`, bounded by `prev_system_y_floor`), `_rest_body_width`, `_has_ledger_stack`, and cross-line/page rest runs.
+- **Continuation bridges & mid-line cuts (`src/pageturner/layout.py`, `integrity.py`, `turns.py`):**
+  - `_locate_local_staff_ys`: snapped single-line outliers deviating `> max(2.0, 0.14 * s)` from the median seam shift back to nominal spacing.
+  - `layout.py` & `integrity.py`: stored and checked linearly interpolated bridge endpoints (`bridge_line_ys_start_rel`, `bridge_line_ys_end_rel`) so slight scale differences across scanned pages (e.g. Borodin `p4 line 1`) pass cleanly while preserving exact per-column continuity enforcement.
+  - `_filter_uncuttable_midline_candidates`: skipped non-required mid-line cuts where owned dark ink crosses past `1.6 * s` (`sonata2 p9 S6`).
+- **Verified results & references:**
+  - **Brahms Op. 25:** unchanged (`373 / 321 / 235 / 422`, both automatic and manual-turn acceptance tests pass).
+  - **Chaconne:** `173` bars (100% verified against printed bar numbers; `7` output pages, `6` turns).
+  - **Sonata 2:** `I: 235, II: 163` (`13` output pages, `12` turns; 100% verified line-by-line against printed bar numbers, fixing `p9 S2` 3-bar rest `94–96` and `p10 S6` `158 | 3/8 159`).
+  - **Fratres:** `94` bars (`8` output pages, `7` turns; 100% verified manually barline-by-barline across all 7 pages, recovering `p1`/`p2` dropped staves and `p7 S9` `|| 6/4`).
+  - **Borodin Quartet No. 2 (scan):** updated to `I: 563, II: 739` (`18` output pages, `17` turns), recovering the dropped staves on `p4 S3` (`8` bars), `p5 S1` (`9` bars), and `p8 S5` (`NOTTURNO.` opening cue line), while avoiding per-piece patches for remaining scan-only misses (unrecovered top curved staff under `Violino I.` on `p8`, pencilled `(ff)` circle barline occlusion on `p9 S3`, faded barline gaps on `p9 S2`, and Belaieff `y2`-centered/small-numeral/below-staff H-bar rests on `p3 S5`, `p6 S12`, `p8 S5/S11`, `p9 S2/S4/S10/S11/S12`, `p11 S1/S2`, `p13 S4/S12`).

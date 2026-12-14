@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 
+import numpy as np
+
 from pageturner.barnumbers import measure_bar_number_style
 from pageturner.compress import CompressFit, CompressModel
 from pageturner.config import Config
@@ -1644,6 +1646,112 @@ def _analyze_poor_or_bad_alternative(
     }
 
 
+def _filter_uncuttable_midline_candidates(
+    candidates: list[TurnCandidate],
+    all_systems: list[System],
+    pages: list[PageImage],
+    required_cuts: set[tuple[int, int]] | None,
+) -> list[TurnCandidate]:
+    """Drop non-required mid-line cuts where owned ink crosses the barline past `1.6 s`
+    so `layout.compose_output_pdf` will never slice a symbol on the right crop edge."""
+    req = required_cuts or set()
+    page_map = {p.page_number: p for p in pages}
+    sys_by_idx = {s.global_index: s for s in all_systems}
+    sys_by_page: dict[int, list[System]] = {}
+    for s in all_systems:
+        sys_by_page.setdefault(s.orig_page, []).append(s)
+
+    from pageturner.ownership import compute_page_staff_ownership
+
+    own_cache: dict[int, tuple] = {}
+    kept: list[TurnCandidate] = []
+    for c in candidates:
+        if (
+            not c.mid_line
+            or c.is_piece_end
+            or c.is_movement_end
+            or (c.movement_index, c.cut_after_bar) in req
+        ):
+            kept.append(c)
+            continue
+        pg = page_map.get(c.orig_page)
+        sys_obj = sys_by_idx.get(c.global_system_index)
+        if pg is None or sys_obj is None:
+            kept.append(c)
+            continue
+        s = float(sys_obj.staff_space)
+        ya = max(0, int(round(sys_obj.crop_y0)))
+        yb = min(pg.height, int(round(sys_obj.crop_y1)))
+        if yb <= ya + 2:
+            kept.append(c)
+            continue
+        right_edge = c.x_right if c.x_right > 0.0 else c.x
+        base_xb = min(pg.width, int(np.ceil(right_edge)) + 1)
+        line_band = max(2, int(round(0.28 * s)))
+        x_mid_s = 0.5 * (sys_obj.staff_x0 + sys_obj.staff_x1)
+        slope = float(sys_obj.staff_slope)
+
+        def _allowed_col(abs_x: int) -> tuple[np.ndarray, list[float]]:
+            dx = abs_x - x_mid_s
+            local_lys = [ly + slope * dx - ya for ly in sys_obj.line_ys]
+            allowed = np.zeros(yb - ya, dtype=bool)
+            for ly_rel in local_lys:
+                r0 = max(0, int(np.floor(ly_rel)) - line_band)
+                r1 = min(yb - ya, int(np.ceil(ly_rel)) + line_band + 1)
+                allowed[r0:r1] = True
+            return allowed, local_lys
+
+        # Fast check: if base_xb - 1 already has no non-staff dark ink, it's definitely clean
+        if base_xb >= pg.width:
+            kept.append(c)
+            continue
+        allowed0, _ = _allowed_col(base_xb - 1)
+        if not ((pg.gray[ya:yb, base_xb - 1] < 200) & (~allowed0)).any():
+            kept.append(c)
+            continue
+
+        if c.orig_page not in own_cache:
+            psys = sorted(sys_by_page.get(c.orig_page, []), key=lambda x: x.orig_system)
+            own = compute_page_staff_ownership(pg, psys)
+            idx_map = {ss.global_index: k for k, ss in enumerate(psys)}
+            own_cache[c.orig_page] = (own.owner_map, idx_map)
+        own_map, idx_map = own_cache[c.orig_page]
+        local_k = idx_map.get(sys_obj.global_index, -1)
+        if local_k < 0:
+            kept.append(c)
+            continue
+
+        xb = base_xb
+        for _ in range(4):
+            if xb >= pg.width:
+                break
+            allowed, local_lys = _allowed_col(xb - 1)
+            r_c0 = max(0, int(np.floor(local_lys[0])))
+            r_c1 = min(yb - ya, int(np.ceil(local_lys[4])) + 1)
+            col_dark = pg.gray[ya:yb, xb - 1] < 200
+            if r_c1 > r_c0 and (col_dark[r_c0:r_c1] & (~allowed[r_c0:r_c1])).any():
+                xb += 1
+            else:
+                break
+        max_r_ext = min(pg.width, base_xb + max(4, int(round(1.6 * s))))
+        clean_found = False
+        while xb <= max_r_ext:
+            if xb >= pg.width:
+                clean_found = True
+                break
+            allowed, _ = _allowed_col(xb - 1)
+            col_dark = (pg.gray[ya:yb, xb - 1] < 200) & (~allowed) & (own_map[ya:yb, xb - 1] == local_k)
+            if not col_dark.any():
+                clean_found = True
+                break
+            xb += 1
+        if clean_found:
+            kept.append(c)
+    for new_idx, c in enumerate(kept):
+        c.index = new_idx
+    return kept
+
+
 def _plan_auto_segment(
     all_systems: list[System],
     sub_systems: list[System],
@@ -1660,6 +1768,8 @@ def _plan_auto_segment(
         return []
     req_cuts = fixes.forced_cuts if fixes is not None else None
     candidates = build_turn_candidates(sub_systems, movements, cfg, required_cuts=req_cuts)
+    if pages is not None:
+        candidates = _filter_uncuttable_midline_candidates(candidates, all_systems, pages, req_cuts)
     if len(candidates) < 2:
         return []
 

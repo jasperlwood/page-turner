@@ -58,6 +58,8 @@ class PastedLineRecord:
     hdr_foreign_mask: np.ndarray | None = None
     hdr_clear_mask: np.ndarray | None = None
     bridge_line_ys_rel: tuple[float, ...] | None = None
+    bridge_line_ys_start_rel: tuple[float, ...] | None = None
+    bridge_line_ys_end_rel: tuple[float, ...] | None = None
     ink_stacked: bool = False  # compressed page: placed by ink outline, white is transparent
 
 
@@ -520,7 +522,24 @@ def _verify_single_line_pixels(
             raise ImageIntegrityError(
                 f"Foreign ink leaked into continuation header on output p{out_pg} line {rec.line_index}."
             )
-        if rec.bridge_w > 0 and rec.bridge_line_ys_rel is not None:
+        if (
+            rec.bridge_w > 0
+            and rec.bridge_line_ys_start_rel is not None
+            and rec.bridge_line_ys_end_rel is not None
+        ):
+            bridge = emb[:, rec.hdr_w : rec.hdr_w + rec.bridge_w]
+            for s_ly, e_ly in zip(rec.bridge_line_ys_start_rel, rec.bridge_line_ys_end_rel):
+                for col_off in range(rec.bridge_w):
+                    alpha = (col_off + 0.5) / float(rec.bridge_w)
+                    yc = (1.0 - alpha) * s_ly + alpha * e_ly
+                    r0 = max(0, int(np.floor(yc)) - 2)
+                    r1 = min(emb.shape[0], int(np.ceil(yc)) + 3)
+                    if r1 <= r0 or int(bridge[r0:r1, col_off].min()) >= 190:
+                        raise ImageIntegrityError(
+                            f"Discontinuous staff-line bridge on output p{out_pg} line {rec.line_index} "
+                            f"(bars {rec.bar_start}-{rec.bar_end})."
+                        )
+        elif rec.bridge_w > 0 and rec.bridge_line_ys_rel is not None:
             bridge = emb[:, rec.hdr_w : rec.hdr_w + rec.bridge_w]
             for ly in rec.bridge_line_ys_rel:
                 r0 = max(0, int(np.floor(ly)) - 2)

@@ -236,6 +236,9 @@ def _has_notehead_attached(
     slope: float,
     x_mid: float,
     s: float,
+    *,
+    page_gray: np.ndarray | None = None,
+    system: System | None = None,
 ) -> bool:
     """Return True if 0-gap connected ink forms a filled/hollow notehead or attached beam."""
     h, w = bw.shape
@@ -281,6 +284,10 @@ def _has_notehead_attached(
         min_contact_span = max(5, int(round(0.48 * s)))
         if max(span0, span1) < min_contact_span:
             return False
+        # A 1-px vertical barline edge sliver (span0 > 2.2s) followed by a thin horizontal tie
+        # (span1 < min_contact_span) must not chain outward into a distant notehead.
+        if span0 > 2.2 * s and span1 < min_contact_span:
+            return False
 
         cols_out = 0
         tall_cols = 0
@@ -313,11 +320,6 @@ def _has_notehead_attached(
             r_band = nh_conn[max(0, yr - max_tie_h) : min(nh_conn.shape[0], yr + max_tie_h + 1), r_adj]
             if int(l_band.sum()) < max_tie_h and int(r_band.sum()) < max_tie_h:
                 nh_conn[yr, :] = False
-
-    left_wing = nh_conn[:, :rel_xl][:, ::-1]
-    right_wing = nh_conn[:, rel_xr + 1 :]
-    if _outward_wing_has_notehead(left_wing) or _outward_wing_has_notehead(right_wing):
-        return True
 
     def _wing_has_beam(wing: np.ndarray) -> bool:
         if wing.shape[1] < 6 or not wing[:, 0].any():
@@ -352,6 +354,34 @@ def _has_notehead_attached(
         if b1 > b0:
             if _wing_has_beam(conn[b0:b1, :rel_xl][:, ::-1]) or _wing_has_beam(conn[b0:b1, rel_xr + 1 :]):
                 return True
+
+    left_wing = nh_conn[:, :rel_xl][:, ::-1]
+    right_wing = nh_conn[:, rel_xr + 1 :]
+    if _outward_wing_has_notehead(left_wing):
+        return True
+    if _outward_wing_has_notehead(right_wing):
+        # A stacked time signature touching the right edge of a barline spans most of the
+        # staff vertically (unlike a localized notehead); keep the barline when a meter reads there.
+        ys_rw = np.where(right_wing)[0]
+        if (
+            page_gray is not None
+            and system is not None
+            and len(ys_rw) > 0
+            and int(ys_rw[-1] - ys_rw[0] + 1) >= int(round(2.8 * s))
+        ):
+            from pageturner.symbols import read_time_signature_in_window
+
+            ts = read_time_signature_in_window(
+                page_gray,
+                bw,
+                system,
+                float(xr + 1),
+                min(float(w), float(xr) + 4.2 * s),
+                strict_mid_measure=True,
+            )
+            if ts is not None:
+                return False
+        return True
     return False
 
 
@@ -469,7 +499,7 @@ def detect_system_barlines(
         strokes.append((cur_l, cur_r))
 
     # Filter out note stems and clef spines
-    valid_strokes: list[tuple[int, int]] = []
+    pre_strokes: list[tuple[int, int, bool]] = []
     for xl, xr in strokes:
         xc = (xl + xr) // 2
         sw = xr - xl + 1
@@ -497,13 +527,71 @@ def detect_system_barlines(
                 continue
             if not _vertical_overhang_clear(bw, xc, y0_c, y4_c, s):
                 continue
-            if _has_notehead_attached(bw, xl, xr, system.line_ys, slope, x_mid, s):
-                continue
-        valid_strokes.append((xl, xr))
+        pre_strokes.append((xl, xr, is_near_end or is_near_start))
+
+    max_dist = max(3.0, cfg.barline_cluster_dist_s * s)
+    max_thin_stroke = max(4, int(round(0.38 * s)))
+    max_pair_gap = max(6, int(round(0.65 * s)))
+    valid_strokes: list[tuple[int, int]] = []
+    i = 0
+    while i < len(pre_strokes):
+        xl, xr, bypass = pre_strokes[i]
+        if bypass:
+            valid_strokes.append((xl, xr))
+            i += 1
+            continue
+        # Test a tight double-barline pair as one combined span so the two strokes don't
+        # mistake each other for attached noteheads across a staff-line sliver, while
+        # rejecting pairs bridged by interior digit curves (e.g. stacked 3/8, 5/8, 6/8).
+        pair_accepted = False
+        if (
+            i + 1 < len(pre_strokes)
+            and not pre_strokes[i + 1][2]
+            and (xr - xl + 1) <= max_thin_stroke
+        ):
+            xl2, xr2, _ = pre_strokes[i + 1]
+            gap_w = xl2 - xr - 1
+            if (
+                1 <= gap_w <= max_pair_gap
+                and (xr2 - xl2 + 1) <= max_thin_stroke
+                and (xr2 - xl + 1) <= max(8, int(round(1.2 * s)))
+            ):
+                pair_xc = 0.5 * (xl + xr2)
+                pair_dy = slope * (pair_xc - x_mid)
+                local_ys = tuple(ly + pair_dy for ly in system.line_ys)
+                g_ya = max(0, int(round(local_ys[0] - 0.5 * s)))
+                g_yb = min(h, int(round(local_ys[4] + 0.5 * s)))
+                g_sub = bw[g_ya:g_yb, xl : xr2 + 1]
+                if g_sub.shape[0] > 4 and g_sub.shape[1] >= 3:
+                    g_rel_ys = refine_local_line_ys(g_sub, tuple(ly - g_ya for ly in local_ys), s)
+                    g_clean = erase_staff_lines(g_sub, g_rel_ys, s)
+                    gy0 = max(0, int(round(g_rel_ys[0])))
+                    gy4 = min(g_clean.shape[0], int(round(g_rel_ys[4])) + 1)
+                    interior = g_clean[gy0:gy4, xr - xl + 1 : xl2 - xl]
+                    if interior.size > 0:
+                        rows_with_ink = int((interior > 0).any(axis=1).sum())
+                        ink_frac = float((interior > 0).mean())
+                        if (
+                            rows_with_ink <= max(3, int(round(0.35 * s)))
+                            and ink_frac < 0.08
+                            and not _has_notehead_attached(
+                                bw, xl, xr2, system.line_ys, slope, x_mid, s, page_gray=page.gray, system=system
+                            )
+                        ):
+                            valid_strokes.append((xl, xr))
+                            valid_strokes.append((xl2, xr2))
+                            i += 2
+                            pair_accepted = True
+        if pair_accepted:
+            continue
+        if not _has_notehead_attached(
+            bw, xl, xr, system.line_ys, slope, x_mid, s, page_gray=page.gray, system=system
+        ):
+            valid_strokes.append((xl, xr))
+        i += 1
 
     # Cluster strokes within barline_cluster_dist_s into barlines
     clusters: list[list[tuple[int, int]]] = []
-    max_dist = max(3.0, cfg.barline_cluster_dist_s * s)
     for st in valid_strokes:
         if not clusters or (st[0] - clusters[-1][-1][1]) > max_dist:
             clusters.append([st])
