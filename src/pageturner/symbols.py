@@ -16,7 +16,7 @@ from pageturner.barlines import (
 )
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
-from pageturner.staffs import binarize_gray
+from pageturner.staffs import binarize_gray, erase_staff_lines
 from pageturner.tempo import (
     beat_unit_for_time_sig,
     detect_tempo_in_region,
@@ -321,7 +321,7 @@ def read_time_signature_in_window(
     dx = 0.5 * (xa + xb) - 0.5 * w
     nom_ys = tuple(ly + system.staff_slope * dx - ya for ly in system.line_ys)
     rel_ys = _refine_local_line_ys(sub, nom_ys, s)
-    clean = erase_staff_lines(sub, rel_ys, s)
+    clean = erase_staff_lines(sub, rel_ys, s, fit_line_thickness=True)
 
     rel_y0, rel_y1, rel_y2, rel_y3, rel_y4 = rel_ys
     frac = _read_stacked_fraction(clean, rel_ys, s, xa, strict_mid_measure)
@@ -1128,31 +1128,6 @@ def _detect_mid_line_key_change(bw: np.ndarray, system: System, cut_x: float) ->
     return accs >= 1
 
 
-def erase_staff_lines(
-    bw_crop: np.ndarray,
-    line_ys_rel: tuple[float, ...],
-    s: float,
-) -> np.ndarray:
-    """Remove horizontal staff lines while preserving symbols crossing them."""
-    out = bw_crop.copy()
-    h, w = out.shape
-    probe = max(1, int(round(0.14 * s)))
-    half_t = max(1, int(round(0.08 * s)))
-    for ly in line_ys_rel:
-        yc = int(round(ly))
-        y_top = max(0, yc - half_t)
-        y_bot = min(h, yc + half_t + 1)
-        y_above = max(0, y_top - probe)
-        y_below = min(h - 1, y_bot + probe - 1)
-        # Only erase column pixels on the staff line where ink does NOT continue above and below
-        above_ink = (bw_crop[y_above:y_top, :] > 0).any(axis=0) if y_top > y_above else np.zeros(w, dtype=bool)
-        below_ink = (bw_crop[y_bot : y_below + 1, :] > 0).any(axis=0) if y_below >= y_bot else np.zeros(w, dtype=bool)
-        # Erase pixels not anchored both/either strongly above & below
-        erase_cols = ~(above_ink | below_ink)
-        out[y_top:y_bot, erase_cols] = 0
-    return out
-
-
 def _refine_local_line_ys(
     sub_bw: np.ndarray,
     nominal_rel_ys: tuple[float, ...],
@@ -1539,6 +1514,49 @@ def _find_mid_measure_clefs(
     return found
 
 
+def _rest_body_width(img: np.ndarray, x: int, y: int, w: int, h: int) -> int:
+    """Width of a block at its middle row (its body), ignoring wider rows at its edges."""
+    if w <= 0 or h <= 0:
+        return w
+    row = img[y + h // 2, x : x + w] > 0
+    cols = np.flatnonzero(row)
+    return int(cols[-1] - cols[0] + 1) if cols.size else w
+
+
+def _has_ledger_stack(clean: np.ndarray, rel_ys: tuple[float, ...], s: float) -> bool:
+    """Notes far above or below the staff: two or more short thin horizontal strokes (ledger
+    lines) about one staff space apart, outside the staff. A bar with no rest symbol whose
+    staff is empty is only silent if it has none (its notes may sit on ledger lines beyond the
+    note search window)."""
+    if clean.size == 0:
+        return False
+    k = max(3, int(round(0.8 * s)))
+    opened = cv2.morphologyEx(
+        (clean > 0).astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (k, 1))
+    )
+    bands = (
+        (0, max(0, int(rel_ys[0] - 0.6 * s))),
+        (min(clean.shape[0], int(rel_ys[4] + 0.6 * s)), clean.shape[0]),
+    )
+    for b0, b1 in bands:
+        if b1 - b0 < int(1.2 * s):
+            continue
+        n, _, st, _ = cv2.connectedComponentsWithStats(opened[b0:b1], connectivity=8)
+        strokes = [
+            (int(st[i][0]), int(st[i][1]), int(st[i][2]))
+            for i in range(1, n)
+            if 0.9 * s <= st[i][2] <= 3.2 * s and st[i][3] <= 0.35 * s
+        ]
+        for a in range(len(strokes)):
+            for b in range(a + 1, len(strokes)):
+                xa_, ya_, wa = strokes[a]
+                xb_, yb_, wb = strokes[b]
+                overlap = min(xa_ + wa, xb_ + wb) - max(xa_, xb_)
+                if overlap >= 0.5 * min(wa, wb) and 0.7 * s <= abs(ya_ - yb_) <= 1.3 * s:
+                    return True
+    return False
+
+
 def _analyze_measure_contents(
     gray: np.ndarray,
     bw: np.ndarray,
@@ -1788,7 +1806,9 @@ def _analyze_measure_contents(
     for lbl in range(1, num_l):
         rx, ry, rw, rh, area = [int(v) for v in stats[lbl]]
         if (
-            cfg.whole_half_rest_min_width_s * s <= rw <= cfg.whole_half_rest_max_width_s * s
+            cfg.whole_half_rest_min_width_s * s
+            <= _rest_body_width(clean, rx, ry, rw, rh)
+            <= cfg.whole_half_rest_max_width_s * s
             and cfg.whole_half_rest_min_height_s * s <= rh <= max_rest_h
             and area >= 0.55 * rw * rh
         ):
@@ -2032,9 +2052,12 @@ def _analyze_measure_contents(
             ry1_s = (abs_cy1 - rel_ys[0]) / float(max(1.0, s))
             fill = area / float(max(1, cw * ch))
 
-            # Bar rest block (whole/half rest strictly without attached stem/notehead)
+            # Bar rest block (whole/half rest strictly without attached stem/notehead). Its width
+            # is judged on its body: the staff-line row it hangs from / sits on can stay attached
+            # one pixel wider than the block, depending on how it falls on the pixel grid.
+            body_w = _rest_body_width(pitch_clean, cx, cy, cw, ch)
             is_bar_rest = (
-                cfg.whole_half_rest_min_width_s * s <= cw <= cfg.whole_half_rest_max_width_s * s
+                cfg.whole_half_rest_min_width_s * s <= body_w <= cfg.whole_half_rest_max_width_s * s
                 and cfg.whole_half_rest_min_height_s * s <= ch <= max_rest_h
                 and fill >= 0.55
                 and (
@@ -2152,7 +2175,12 @@ def _analyze_measure_contents(
                 note_events.append((nx, nx + nw))
 
         if not note_events:
-            if has_whole_rest or (not rest_glyphs and staff_ink_dens < 0.03):
+            empty_is_silent = (
+                not rest_glyphs
+                and staff_ink_dens < 0.03
+                and not _has_ledger_stack(clean_no_clefs, rel_ys, s)
+            )
+            if has_whole_rest or empty_is_silent:
                 is_full_rest_bar = True
                 trailing_rest_beats = float(beats_per_bar)
                 leading_rest_beats = float(beats_per_bar)
@@ -2543,6 +2571,7 @@ def analyze_systems_symbols(
                 analysis_left_x = max(analysis_left_x, float(bar.x_right) if bar.x_right > 0 else right_x)
                 continue
 
+            meter_read_here = False
             if measures and measures[-1].ends_with_kind not in ("double",) and cfg.read_meter_at_plain_barlines:
                 # Meter changes printed at an ordinary barline (strict reads only)
                 plain_ts = read_time_signature_in_window(
@@ -2554,6 +2583,7 @@ def analyze_systems_symbols(
                     strict_mid_measure=True,
                 )
                 if plain_ts is not None:
+                    meter_read_here = True
                     cur_ts_label, cur_bpb, ts_x1 = plain_ts
                     cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
                     cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
@@ -2571,6 +2601,7 @@ def analyze_systems_symbols(
                     strict_mid_measure=True,
                 )
                 if mid_ts is not None:
+                    meter_read_here = True
                     cur_ts_label, cur_bpb, ts_x1 = mid_ts
                     cur_beat_unit = beat_unit_for_time_sig(cur_ts_label)
                     cur_beat_bpm = quarter_bpm_to_beat_bpm(cur_quarter_bpm, cur_ts_label)
@@ -2613,17 +2644,25 @@ def analyze_systems_symbols(
 
             prev_kind = measures[-1].ends_with_kind if measures else None
             has_tempo_start = bool(sys_start_has_tempo and not measures)
-            if measures and prev_kind in ("double", "repeat_end", "repeat_start"):
+            # Mid-line tempo: after a double/repeat barline or a meter change any tempo mark counts;
+            # at any other barline only a metronome mark over that bar (words are too easily
+            # confused with other text there).
+            section_start = bool(measures) and (
+                prev_kind in ("double", "repeat_end", "repeat_start") or meter_read_here
+            )
+            if measures:
                 mid_tempo = detect_tempo_in_region(
                     page.gray,
                     sys,
                     max(0.0, left_x - 0.8 * s),
-                    min(float(page.width), max(left_x + 22.0 * s, right_x)),
+                    min(float(page.width), max(left_x + 22.0 * s, right_x) if section_start else right_x),
                     is_movement_start=False,
                     prev_system_y_floor=prev_y_floor,
                     current_quarter_bpm=cur_quarter_bpm,
                     mvt_opening_quarter_bpm=mvt_opening_quarter_bpm,
                 )
+                if mid_tempo is not None and not section_start and mid_tempo.source != "metronome":
+                    mid_tempo = None
                 if mid_tempo is not None:
                     cur_quarter_bpm = mid_tempo.quarter_bpm
                     cur_tempo_label = mid_tempo.label

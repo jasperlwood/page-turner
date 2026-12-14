@@ -584,12 +584,45 @@ def detect_tempo_in_region(
     current_quarter_bpm: float = 100.0,
     mvt_opening_quarter_bpm: float = 100.0,
 ) -> TempoDetection | None:
-    """Detect metronome mark or tempo heading + modifiers in `[x_start, x_end]` above `system`."""
+    """Detect metronome mark or tempo heading + modifiers in `[x_start, x_end]` above `system`.
+
+    Words are only looked for in the usual band above the staff. A metronome mark (a note,
+    '=' and a number: hard to mistake for anything else) is also looked for higher up, to
+    METRONOME_MAX_UP_S, when the usual band has nothing: marks stacked above fingerings or
+    high notes sit there. The band never reaches into the line above (`prev_system_y_floor`).
+    """
+    max_up_s = 6.2 if is_movement_start else 4.6
+    found = _detect_tempo_in_band(
+        gray, system, x_start, x_end, max_up_s, prev_system_y_floor,
+        current_quarter_bpm, mvt_opening_quarter_bpm, words=True,
+    )
+    if found is None and METRONOME_MAX_UP_S > max_up_s:
+        found = _detect_tempo_in_band(
+            gray, system, x_start, x_end, METRONOME_MAX_UP_S, prev_system_y_floor,
+            current_quarter_bpm, mvt_opening_quarter_bpm, words=False,
+        )
+    return found
+
+
+METRONOME_MAX_UP_S = 8.0
+
+
+def _detect_tempo_in_band(
+    gray: np.ndarray,
+    system: System,
+    x_start: float,
+    x_end: float,
+    max_up_s: float,
+    prev_system_y_floor: float,
+    current_quarter_bpm: float,
+    mvt_opening_quarter_bpm: float,
+    *,
+    words: bool,
+) -> TempoDetection | None:
     h, w = gray.shape
     s = system.staff_space
     y0 = system.line_ys[0]
 
-    max_up_s = 6.2 if is_movement_start else 4.6
     ya = max(int(round(prev_system_y_floor)), max(0, int(round(y0 - max_up_s * s))))
     yb = min(h, int(round(y0 - 0.15 * s)))
     xa = max(0, int(round(x_start)))
@@ -613,6 +646,8 @@ def detect_tempo_in_region(
     mm_det = _detect_metronome_mark(band, bw, s)
     if mm_det is not None:
         return mm_det
+    if not words:
+        return None
 
     # 2. Match word clusters across tight (0.28s) and wide-tracked (0.56s) engraving spacing
     tight_hits = _match_word_clusters(bw, s, dilate_factor_s=0.28, min_score=0.56)

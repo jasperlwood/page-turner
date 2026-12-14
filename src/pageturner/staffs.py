@@ -21,20 +21,39 @@ def erase_staff_lines(
     bw_crop: np.ndarray,
     line_ys_rel: tuple[float, ...],
     s: float,
+    *,
+    fit_line_thickness: bool = True,
 ) -> np.ndarray:
-    """Erase horizontal staff lines while preserving crossing stems, notes, and rests."""
+    """Remove horizontal staff lines while preserving symbols crossing them.
+
+    `fit_line_thickness`: widen each line's band over neighbouring rows that are (nearly)
+    full-width ink, so a line thicker than the nominal band leaves no sliver joining symbols on
+    it (bold engraving, heavy scans). Only for crops several staff spaces wide: in a narrow crop
+    a vertical stroke (a barline) fills every row and would be cut."""
     out = bw_crop.copy()
     h, w = out.shape
     probe = max(1, int(round(0.14 * s)))
     half_t = max(1, int(round(0.08 * s)))
+    row_cov = (bw_crop > 0).mean(axis=1) if w > 0 else np.zeros(h)
+    reach = half_t + 2 if (fit_line_thickness and w >= 2.5 * s) else 0
     for ly in line_ys_rel:
         yc = int(round(ly))
         y_top = max(0, yc - half_t)
         y_bot = min(h, yc + half_t + 1)
+        r = y_top - 1
+        while r >= max(0, yc - reach) and row_cov[r] >= 0.6:
+            y_top = r
+            r -= 1
+        r = y_bot
+        while r < min(h, yc + reach + 1) and row_cov[r] >= 0.6:
+            y_bot = r + 1
+            r += 1
         y_above = max(0, y_top - probe)
         y_below = min(h - 1, y_bot + probe - 1)
+        # Only erase column pixels on the staff line where ink does NOT continue above and below
         above_ink = (bw_crop[y_above:y_top, :] > 0).any(axis=0) if y_top > y_above else np.zeros(w, dtype=bool)
         below_ink = (bw_crop[y_bot : y_below + 1, :] > 0).any(axis=0) if y_below >= y_bot else np.zeros(w, dtype=bool)
+        # Erase pixels not anchored both/either strongly above & below
         erase_cols = ~(above_ink | below_ink)
         out[y_top:y_bot, erase_cols] = 0
     return out
