@@ -289,6 +289,11 @@ class PagePlan:
     runner_up: Optional[TurnCandidate] = None
     alternatives: list[TurnCandidate] = field(default_factory=list)
     best_window_alternative: Optional[dict] = None
+    # Compressed page: lines stacked by ink outline, `system_gap_px` is then the planned
+    # clearance between the nearest markings of neighbouring lines (before scaling).
+    compressed: bool = False
+    compress_gap_frac: float = 1.0  # clearance as a fraction of the normal gap
+    compression_note: str = ""
 
 
 @dataclass

@@ -163,3 +163,40 @@ Brahms output PDF and every planning field stay identical to `baseline-turns-v1`
 - **How parts are found:** `tests/private_pdfs.find_private_pdf` picks each PDF by name in `PAGE_TURNER_PRIVATE_DIR` and the test is skipped if it is missing, so one private folder can hold all five parts. The Brahms tests now also pick Brahms by name first (then fall back to the old single-PDF folder rule).
 - **Reference = current behaviour (13d73d2), not an approval of every turn.** Sonata 2 has 8 multi-bar rests (6 read and confirmed by printed bar numbers; 2 whole-rest bars lengthened to 2 bars from a bar-number gap, reported as guesses), Borodin 2 (read; no printed bar numbers to confirm). Several Sonata 2 / Borodin turns are graded poor or bad. A change meant to improve any of them must be checked against the printed part and the reference regenerated on purpose, with a DECISIONS entry.
 - **Checked:** with all parts present 116 tests pass; with none, all 6 private tests skip; run on the code before the bar-56 fix, the Sonata 2 reference fails (old 11-bar rest at p3 S1, missing 7-bar rest at bar 56) and the other three pass.
+
+## 2026-12-13 (Claude) — Compress a page to reach a better turn (`build-1`, uncommitted, for Jasper's review)
+**Problem.** Chaconne: the rest turn after bar 132 (4.0 s) was skipped for a turn after bar 140 in running notes. The 9 lines after it did not fit: the planner stacks lines by their crop boxes, and each box runs from a line's highest to its lowest marking across the whole width. Box stacking needed 86.7% even with gaps at 40%, below the 90% floor.
+**Rule (general, all values in `Config`).**
+- **When it is tried:** a page that does not fit, or is not allowed, at normal layout may be compressed if it serves a real-rest turn (>= 2 beats, poor or better, or a movement end). It is allowed only if either:
+  - the turn ending the page beats every turn reachable at normal layout; or
+  - the turn starting the page is a real rest and no good turn is reachable after it at normal layout.
+
+  So a page is never compressed just to save one when the turns are already good.
+- **How it compresses:** lines are stacked by their ink outlines, including the box of any added bar number, with a 0.5 s sideways margin. The clearance between the nearest markings goes from the normal gap (2.4 s) down to `compress_min_gap_frac` = 40%. Only then is the whole page scaled uniformly, down to `min_scale` (90%). The least compression that fits is used, and it is uniform within the page.
+- **Drawing:** line images are unchanged. On compressed pages white is drawn transparent (soft mask), so neighbouring boxes may share area without hiding ink.
+- **Scoring:**
+  - A compressed page costs -600, or -500 on a movement's or the piece's last page, plus up to -100 for the gap reduction and -200 for the scaling.
+  - A rest turn with compression therefore beats a no-rest turn, and among similar turns less compression wins.
+- **Safety net:** the old planner runs first. The compressed plan is used only if its turns are better: fewer no-rest turns, or as many and a higher summed turn score. Pages that don't need compression come out exactly as before.
+- **Integrity:** boxes may share area only on compressed pages. There the check confirms the two lines' ink stays >= 0.3 s apart and that, on the rendered page, both lines' ink is still visible (1 px tolerance for resampling). Pixel-exact, foreign-ink and bar-number checks are unchanged.
+- **Report:**
+  - Each compressed page is listed with its gap (% of normal) and scale, and is flagged AT MINIMUM GAP or AT MINIMUM SCALE when it hits a limit.
+  - Fallbacks are found by planning again with the scale limit 10 points lower. Any over-limit page that plan would use is reported, with the rest turns it would keep and the turns used instead.
+**Results:**
+- **Chaconne:** turns after 105 and 132 instead of 106 and 140. The last page has 9 lines, gaps at 40% (at the minimum) and 96% scale; nearest ink 0.92 s apart; bar count matched.
+- **Brahms:** byte-identical to `baseline-turns-v1`.
+- **Sonata 2, Fratres, Borodin:** byte-identical to the previous round. Borodin reports one fallback: the page after I:210 would need 81%, so a bad turn after I:281 was added.
+- **Reference test:** `tests/reference/chaconne_expected.json` still holds the old turns, so that test fails until the new turns are approved and the reference is regenerated.
+**Not done:** pages the old planner already shrinks with box spacing (Brahms pp. 2, 4, 19 at 93–97%) could often stay at 100% with outline spacing. They were left alone to keep Brahms byte-identical; switching them is a separate decision.
+
+## 2026-12-14 (Claude) — Compression approved; shrunk pages re-laid by ink outline (`build-1`)
+- **Approved:** Jasper approved the compressed Chaconne p. 7 (9 lines, gaps 40%, 96%). `tests/reference/chaconne_expected.json` was regenerated: turns after 105 and 132, which before were 106 and 140. The other three references regenerate unchanged.
+- **Least compression for pages already shrunk (`compress.restack_shrunk_pages`, run after planning):**
+  - Rule: a page the planner shrank with box spacing is re-laid by ink outline when that needs less scaling.
+  - Turns and line content are fixed before this runs, so they cannot change.
+  - Effect:
+    - Brahms pp. 2, 4 and 19 go from 97/93/95% to 100%, with gaps at 82/75/74% of normal.
+    - Borodin p. 12 goes from 98% to 100% (gaps 93%) and Chaconne p. 2 from 92% to 100% (gaps 68%).
+    - Every turn in all five parts is unchanged.
+  - Brahms is no longer byte-identical to `baseline-turns-v1`. Its turns, bars and every other report field still match. The new comparison baseline is `runs/brahms-baseline-v2`, kept outside the repo, with v1 kept alongside.
+- **Tests:** five older tests asserted a page scaled below 100%. They now accept "scaled, or kept at 100% by ink-outline stacking", with the same turns and the 90% floor. 122 tests pass with all five private parts present.

@@ -13,6 +13,8 @@ from pageturner.barlines import (
     detect_system_barlines,
     reconcile_movements_and_bar_numbers,
 )
+from pageturner.barnumbers import measure_bar_number_style
+from pageturner.compress import restack_shrunk_pages
 from pageturner.cache import (
     cache_path_for,
     compute_file_sha256,
@@ -162,6 +164,7 @@ def run_pipeline(
 
     # Step 4: Score barline candidates and plan pages via DP or manual turns
     dp_diagnostics: dict[str, int] = {}
+    compression_fallbacks: list[dict] = []
     if is_manual:
         assert turns is not None
         pm_kwargs: dict = {"turns_spec": turns, "cfg": active_cfg}
@@ -174,7 +177,22 @@ def run_pipeline(
             pp_kwargs["fixes"] = resolved_fixes
         if "dp_diagnostics_out" in inspect.signature(plan_pages).parameters:
             pp_kwargs["dp_diagnostics_out"] = dp_diagnostics
+        if "compression_fallbacks_out" in inspect.signature(plan_pages).parameters:
+            pp_kwargs["compression_fallbacks_out"] = compression_fallbacks
         page_plans = plan_pages(pages, planning_systems, movements, **pp_kwargs)
+
+    # Least compression: pages the planner shrank with box spacing are re-laid by ink outline
+    # when that needs less scaling. Turns and line content stay exactly as planned.
+    music_pg = [p for p in pages if not p.is_title_page] or pages
+    bn_style = measure_bar_number_style(planning_systems, pages=pages)
+    restack_shrunk_pages(
+        page_plans,
+        pages,
+        planning_systems,
+        float(music_pg[0].height),
+        active_cfg,
+        bar_number_box=(bn_style.dx_s, bn_style.dy_above_y0_s, bn_style.font_height_s),
+    )
 
     allow_short_explicit = bool(
         is_manual or (resolved_fixes is not None and bool(resolved_fixes.forced_cuts))
@@ -252,6 +270,7 @@ def run_pipeline(
         previous_run=previous_run,
         integrity_summary=integrity_summary,
         dp_diagnostics=dp_diagnostics,
+        compression_fallbacks=compression_fallbacks,
     )
     if reading_warnings:
         report_data["reading"]["barline_warnings"] = list(reading_warnings)

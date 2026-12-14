@@ -203,8 +203,10 @@ def test_fixes_ok_to_shrink_and_no_shrink(tmp_path: Path) -> None:
     fixes_ok.write_text("ok to shrink page 1\n", encoding="utf-8")
     rep_ok = run_pipeline(pdf_pref, out_dir=tmp_path / "out_ok_shrink", dpi="auto", fixes=fixes_ok)
     assert len(rep_ok["pages"]) == 1
-    assert 0.90 <= rep_ok["pages"][0]["scale"] < 1.0
-    assert "ok to shrink page 1" in rep_ok["pages"][0]["scale_reason"]
+    # Shrunk, or (least compression, 2026-12-14) kept at 100% with lines stacked by ink outline
+    p_ok = rep_ok["pages"][0]
+    assert p_ok["scale"] >= 0.90 and (p_ok["scale"] < 1.0 or "compression" in p_ok)
+    assert "ok to shrink page 1" in (p_ok["scale_reason"] or p_ok["compression"]["note"])
 
     # Part B: 11 busy systems where baseline scales 1 page to ~94% -> `no shrink` forces 100%
     specs_sub4 = []

@@ -840,8 +840,9 @@ def test_scaling_to_reach_excellent_turn_beats_weak_turn_at_100(tmp_path: Path) 
     assert len(rep["turns"]) == 1
     p1 = rep["pages"][0]
     assert rep["turns"][0]["cut_after_bar"] == 40
-    assert 0.90 <= p1["scale"] < 1.0
-    assert "4.0-beat" in p1["scale_reason"] or "whole rest" in p1["scale_reason"]
+    assert p1["scale"] >= 0.90 and (p1["scale"] < 1.0 or "compression" in p1)  # or closer lines at 100%
+    why = p1["scale_reason"] or p1["compression"]["note"]
+    assert "4.0-beat" in why or "whole rest" in why
 
 
 def test_played_bars_not_detected_as_rests(tmp_path: Path) -> None:
@@ -1269,9 +1270,9 @@ def test_shrink_one_extra_line_for_good_turn_beats_bad_turn(tmp_path: Path) -> N
     assert rep["turns"][0]["cut_after_bar"] == 40
     assert rep["turns"][0]["turn_grade"] == "good"
     assert rep["turns"][0]["silence_seconds"] >= 4.5
-    assert 0.90 <= rep["pages"][0]["scale"] < 1.0
-    assert len(rep["scaled_pages"]) == 1
-    assert rep["scaled_pages"][0]["output_page"] == 1
+    p_1 = rep["pages"][0]  # shrunk, or kept at 100% by stacking lines by ink outline
+    assert p_1["scale"] >= 0.90 and (p_1["scale"] < 1.0 or "compression" in p_1)
+    assert [p["output_page"] for p in rep["scaled_pages"] + rep["compressed_pages"]] == [1]
     md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
     assert "Shrunk pages (< 100%):" in md_text
     assert "| Silence | Grade |" in md_text
@@ -1469,7 +1470,9 @@ def test_full_bar_rest_beats_sub_beat_turn_even_with_shrink_and_fullness(
 
     rep_a = run_pipeline(pdf_a, out_dir=tmp_path / "out_presto_shrink", dpi="auto")
     assert rep_a["turns"][0]["cut_after_bar"] == 40
-    assert 0.90 <= rep_a["pages"][0]["scale"] < 1.0
+    assert rep_a["pages"][0]["scale"] >= 0.90 and (
+        rep_a["pages"][0]["scale"] < 1.0 or "compression" in rep_a["pages"][0]
+    )  # or closer lines at 100%
 
     # Case B: Line 7 has a full-bar rest in Presto 2/4; fuller Line 9 has only a sub-beat (~0.5b) rest.
     specs_b = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]

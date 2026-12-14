@@ -28,6 +28,21 @@ class Config:
     title_block_max_frac: float = 0.20
     title_to_music_gap_s: float = 1.8
     min_system_gap_s: float = 1.1
+
+    # Page compression to reach a better turn (general rules; see DECISIONS 2026-12-13).
+    # A page that does not fit at normal layout may be stacked by its lines' ink outlines
+    # instead of their crop boxes: first the clearance between the nearest markings of
+    # neighbouring lines is reduced (normal_system_gap_s down to compress_min_gap_frac of it),
+    # then, only if still needed, the whole page is scaled uniformly down to min_scale.
+    normal_system_gap_s: float = 2.4
+    compress_min_gap_frac: float = 0.40
+    compress_ink_threshold: int = 250  # pixels darker than this are ink (and opaque when stacked)
+    compress_ink_hpad_s: float = 0.5  # markings of neighbouring lines keep this sideways margin too
+    penalty_compressed_page: float = -600.0
+    penalty_compressed_final_page: float = -500.0  # cheaper on a movement's / the piece's last page
+    penalty_compress_gap_full: float = -100.0  # at the minimum gap (linear in the gap reduction)
+    penalty_compress_scale_full: float = -200.0  # at min_scale (linear in the scale reduction)
+    compress_report_scale_margin: float = 0.10  # report rest turns lost to the limit by up to this much scale
     system_crop_above_s: float = 4.2
     system_crop_below_s: float = 3.8
 

@@ -179,6 +179,7 @@ def build_report_data(
     previous_run: dict | None = None,
     integrity_summary: dict | None = None,
     dp_diagnostics: dict[str, int] | None = None,
+    compression_fallbacks: list[dict] | None = None,
 ) -> dict:
     """Build deterministic report dictionary (facts, coordinates, scales, counts)."""
     music_pages = [p for p in pages if not p.is_title_page]
@@ -294,8 +295,7 @@ def build_report_data(
                 )
         else:
             bar_span_str = ""
-        page_scales.append(
-            {
+        page_entry = {
                 "output_page": plan.output_page,
                 "include_title": plan.include_title,
                 "line_count": len(plan.lines),
@@ -310,7 +310,18 @@ def build_report_data(
                     else ""
                 ),
             }
-        )
+        if plan.compressed:
+            at_min_gap = plan.compress_gap_frac <= cfg.compress_min_gap_frac + 1e-3
+            at_min_scale = plan.scale <= cfg.min_scale + 1e-4
+            page_entry["compression"] = {
+                "gap_pct_of_normal": round(plan.compress_gap_frac * 100.0, 1),
+                "gap_reduction_pct": round((1.0 - plan.compress_gap_frac) * 100.0, 1),
+                "scale_pct": round(plan.scale * 100.0, 2),
+                "at_min_gap": at_min_gap,
+                "at_min_scale": at_min_scale,
+                "note": plan.compression_note,
+            }
+        page_scales.append(page_entry)
 
     changes_vs_last_run = _compute_changes_vs_last_run(
         previous_run=previous_run,
@@ -366,6 +377,16 @@ def build_report_data(
         },
         "pages": page_scales,
         "scaled_pages": [p for p in page_scales if p["scale"] < 1.0 - 1e-6],
+        "compressed_pages": [
+            {"output_page": p["output_page"], "line_count": p["line_count"], "range": p["range"], **p["compression"]}
+            for p in page_scales
+            if "compression" in p
+        ],
+        "compression_limits": {
+            "min_gap_pct_of_normal": round(cfg.compress_min_gap_frac * 100.0, 1),
+            "min_scale_pct": round(cfg.min_scale * 100.0, 1),
+        },
+        "compression_fallbacks": list(compression_fallbacks or []),
         "flagged_crossings": [fc.to_dict() for fc in flagged_crossings],
         "added_bar_numbers_count": sum(
             1 for m in rendered_metrics if m.added_bar_number is not None
@@ -411,6 +432,22 @@ def format_report_markdown(data: dict) -> str:
                 for p in data.get("scaled_pages", [])
             )
             or "None (all 100%)"
+        ),
+        "- **Compressed pages (closer lines, then scale):** "
+        + (
+            ", ".join(
+                f"p.{c['output_page']} (gaps {c['gap_pct_of_normal']:.0f}% of normal, {c['scale_pct']:.1f}% scale"
+                + ("; AT MINIMUM GAP" if c["at_min_gap"] else "")
+                + ("; AT MINIMUM SCALE" if c["at_min_scale"] else "")
+                + ")"
+                for c in data.get("compressed_pages", [])
+            )
+            or "None"
+        ),
+        "- **Rest turns lost to the compression limits:** "
+        + (
+            "; ".join(f["note"] for f in data.get("compression_fallbacks", []))
+            or "None"
         ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
         f"- **DP candidates scored:** {data.get('dp_diagnostics', {}).get('transitions_scored', 0)} transitions ({data.get('dp_diagnostics', {}).get('full_100_scored', 0)} full 100%, {data.get('dp_diagnostics', {}).get('short_100_scored', 0)} short 100% incl. {data.get('dp_diagnostics', {}).get('four_line_scored', 0)} at 4 lines, {data.get('dp_diagnostics', {}).get('shrunk_scored', 0)} shrunk <100%)",

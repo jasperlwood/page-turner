@@ -58,6 +58,7 @@ class PastedLineRecord:
     hdr_foreign_mask: np.ndarray | None = None
     hdr_clear_mask: np.ndarray | None = None
     bridge_line_ys_rel: tuple[float, ...] | None = None
+    ink_stacked: bool = False  # compressed page: placed by ink outline, white is transparent
 
 
 def _verify_page_geometry_and_overlaps(
@@ -66,8 +67,13 @@ def _verify_page_geometry_and_overlaps(
     recs: list[PastedLineRecord],
     img_infos: list[dict],
     footer_rect_pt: tuple[float, float, float, float] | None,
+    stacked_pairs_out: list[tuple[int, int]] | None = None,
 ) -> list[pymupdf.Rect]:
-    """Verify non-overlapping pasted image placements within page and footer bounds."""
+    """Verify non-overlapping pasted image placements within page and footer bounds.
+
+    Lines of a compressed page (both `ink_stacked`) may share box area; those pairs are
+    returned in `stacked_pairs_out` for the ink-clearance check instead of failing here.
+    """
     if len(img_infos) != len(recs):
         raise ImageIntegrityError(
             f"Image count mismatch on output p{out_pg}: expected {len(recs)} pasted lines, "
@@ -103,6 +109,9 @@ def _verify_page_geometry_and_overlaps(
             rj = rects[j]
             inter = ri & rj
             if not inter.is_empty and inter.width > 0.05 and inter.height > 0.05:
+                if recs[i].ink_stacked and recs[j].ink_stacked and stacked_pairs_out is not None:
+                    stacked_pairs_out.append((i, j))
+                    continue
                 raise ImageIntegrityError(
                     f"Overlapping pasted lines on output p{out_pg} between line "
                     f"{recs[i].line_index} (bars {recs[i].bar_start}-{recs[i].bar_end}) and "
@@ -573,6 +582,94 @@ def _verify_line_bar_number(
         )
 
 
+def _embedded_gray(doc: pymupdf.Document, xref: int) -> np.ndarray:
+    pix = pymupdf.Pixmap(doc, xref)
+    if pix.n != 1 or pix.alpha:
+        pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+
+
+def _verify_ink_stacked_pair(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    out_pg: int,
+    rec_a: PastedLineRecord,
+    rec_b: PastedLineRecord,
+    xref_a: int,
+    xref_b: int,
+    rect_a: pymupdf.Rect,
+    rect_b: pymupdf.Rect,
+    staff_space_px: float,
+    px_per_pt_x: float,
+    px_per_pt_y: float,
+    ink_threshold: int = 250,
+    min_clearance_s: float = 0.3,
+) -> float:
+    """Check two lines of a compressed page whose boxes share area.
+
+    Their ink must not meet (at least `min_clearance_s` staff spaces apart, after scaling), and on
+    the rendered page every core ink pixel of both lines must still be dark (no line hides the
+    other). Returns the measured clearance in staff spaces.
+    """
+    inter = rect_a & rect_b
+    # Check a band one staff space taller than the shared area on each side, so ink just
+    # outside the shared area still counts
+    margin_pt = staff_space_px * rec_a.scale / px_per_pt_y
+    gx0 = int(np.floor(inter.x0 * px_per_pt_x))
+    gy0 = int(np.floor(max(min(rect_a.y0, rect_b.y0), inter.y0 - margin_pt) * px_per_pt_y))
+    gx1 = int(np.ceil(inter.x1 * px_per_pt_x))
+    gy1 = int(np.ceil(min(max(rect_a.y1, rect_b.y1), inter.y1 + margin_pt) * px_per_pt_y))
+    if gx1 <= gx0 or gy1 <= gy0:
+        return float("inf")
+    xs = (np.arange(gx0, gx1) + 0.5) / px_per_pt_x
+    ys = (np.arange(gy0, gy1) + 0.5) / px_per_pt_y
+
+    def _sample(xref: int, rect: pymupdf.Rect) -> np.ndarray:
+        emb = _embedded_gray(doc, xref)
+        fx = np.floor((xs - rect.x0) / rect.width * emb.shape[1]).astype(int)
+        fy = np.floor((ys - rect.y0) / rect.height * emb.shape[0]).astype(int)
+        out = emb[np.ix_(np.clip(fy, 0, emb.shape[0] - 1), np.clip(fx, 0, emb.shape[1] - 1))].copy()
+        out[(fy < 0) | (fy >= emb.shape[0]), :] = 255  # outside this line's image: white
+        out[:, (fx < 0) | (fx >= emb.shape[1])] = 255
+        return out
+
+    g_a = _sample(xref_a, rect_a)
+    g_b = _sample(xref_b, rect_b)
+    ink_a = g_a < ink_threshold
+    ink_b = g_b < ink_threshold
+    scaled_s = staff_space_px * rec_a.scale
+    clearance_s = float("inf")
+    if ink_a.any() and ink_b.any():
+        dist_a = cv2.distanceTransform((~ink_a).astype(np.uint8), cv2.DIST_L2, 3)
+        clearance_s = float(dist_a[ink_b].min()) / max(1e-6, scaled_s)
+        if clearance_s < min_clearance_s:
+            raise ImageIntegrityError(
+                f"Compressed output p{out_pg}: ink of line {rec_a.line_index} and line {rec_b.line_index} "
+                f"comes within {clearance_s:.2f} staff spaces (< {min_clearance_s})."
+            )
+    # Rendered page: both lines' core ink must stay visible where the boxes overlap
+    pix = page.get_pixmap(
+        matrix=pymupdf.Matrix(px_per_pt_x, px_per_pt_y),
+        clip=pymupdf.Rect(gx0 / px_per_pt_x, gy0 / px_per_pt_y, gx1 / px_per_pt_x, gy1 / px_per_pt_y),
+        colorspace=pymupdf.csGRAY,
+        alpha=False,
+    )
+    rend = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width)
+    hh, ww = min(rend.shape[0], g_a.shape[0]), min(rend.shape[1], g_a.shape[1])
+    core = (g_a[:hh, :ww] < 96) | (g_b[:hh, :ww] < 96)
+    if core.sum() >= 20:
+        # 1-pixel tolerance for resampling when the page is scaled; ink hidden by the other
+        # line would be gone entirely, not shifted by a pixel
+        rend_near = cv2.erode(np.ascontiguousarray(rend[:hh, :ww]), np.ones((3, 3), np.uint8))
+        visible = float((rend_near[core] < 200).mean())
+        if visible < 0.99:
+            raise ImageIntegrityError(
+                f"Compressed output p{out_pg}: only {visible * 100:.1f}% of the ink where line "
+                f"{rec_a.line_index} and line {rec_b.line_index} share box area is visible."
+            )
+    return clearance_s
+
+
 def verify_image_integrity(
     pdf_bytes: bytes,
     pages: list[PageImage],
@@ -594,6 +691,8 @@ def verify_image_integrity(
         recs_by_page.setdefault(r.output_page, []).append(r)
 
     verified_lines = 0
+    stacked_pair_count = 0
+    min_clearance_s = float("inf")
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         if len(doc) != len(recs_by_page):
@@ -605,13 +704,38 @@ def verify_image_integrity(
             page = doc[out_pg - 1]
             recs = sorted(recs_by_page[out_pg], key=lambda item: item.line_index)
             img_infos = page.get_image_info(xrefs=True)
+            stacked_pairs: list[tuple[int, int]] = []
             rects = _verify_page_geometry_and_overlaps(
                 out_pg=out_pg,
                 page=page,
                 recs=recs,
                 img_infos=img_infos,
                 footer_rect_pt=footer_rects_by_page.get(out_pg),
+                stacked_pairs_out=stacked_pairs,
             )
+            for ia, ib in stacked_pairs:
+                psys_a = page_sys_map.get(recs[ia].orig_page, [])
+                s_px = (
+                    float(psys_a[recs[ia].local_system_index].staff_space)
+                    if 0 <= recs[ia].local_system_index < len(psys_a)
+                    else 20.0
+                )
+                cl = _verify_ink_stacked_pair(
+                    doc,
+                    page,
+                    out_pg,
+                    recs[ia],
+                    recs[ib],
+                    int(img_infos[ia]["xref"]),
+                    int(img_infos[ib]["xref"]),
+                    rects[ia],
+                    rects[ib],
+                    s_px,
+                    px_per_pt_x,
+                    px_per_pt_y,
+                )
+                stacked_pair_count += 1
+                min_clearance_s = min(min_clearance_s, cl)
             words = page.get_text("words")
             for rec, info, bbox in zip(recs, img_infos, rects):
                 emb_music = _verify_single_line_pixels(
@@ -648,4 +772,6 @@ def verify_image_integrity(
         "clipping_violations": [],
         "overlap_violations": [],
         "all_lines_numbered": True,
+        "ink_stacked_pairs": stacked_pair_count,
+        "min_ink_clearance_s": round(min_clearance_s, 2) if stacked_pair_count else None,
     }

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 
+from pageturner.barnumbers import measure_bar_number_style
+from pageturner.compress import CompressFit, CompressModel
 from pageturner.config import Config
 from pageturner.fixes import FixesError, ResolvedFixes
 from pageturner.models import (
@@ -847,8 +849,15 @@ def _run_dp_pass(
     strict_100: bool,
     fixes: ResolvedFixes | None = None,
     bypass_penalties_for_forced: bool = True,
+    compress: CompressModel | None = None,
+    compressed_out: dict[int, CompressFit] | None = None,
 ) -> tuple[list[int], dict[int, float], dict[int, float], float, dict[str, int]] | None:
-    """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at, total_score, stats) or None."""
+    """Execute one unified whole-part DP pass over all candidates; returns (path, scale_at, gap_at, total_score, stats) or None.
+
+    With `compress`, a page that does not fit (or is not allowed) at normal layout may be
+    compressed by ink outline when that serves a real-rest turn; `compressed_out` receives the
+    chosen path's compressed pages (keyed by end candidate).
+    """
     n_c = len(candidates)
     n_sys = len(all_systems)
     next_req_after, req_set, forbidden_set, locked_jump = _build_fix_constraints(
@@ -1025,6 +1034,71 @@ def _run_dp_pass(
             default=-1,
         )
 
+    best_any_grade_100_at: list[int] = [
+        max(g_map.values(), default=-1) for g_map in best_grade_by_lines_100
+    ]
+
+    def _real_rest(c: TurnCandidate) -> bool:
+        return c.is_movement_end or (
+            c.grade_rank >= 1 and c.combined_rest_beats >= cfg.min_acceptable_rest_beats
+        )
+
+    def _score_compressed(
+        i: int, j: int, n_lines: int
+    ) -> tuple[float | None, CompressFit | None]:
+        """Score page (i, j] compressed by ink outline, or (None, None) when not allowed.
+
+        Compression must serve a real-rest turn: the turn ending the page is a real rest that
+        beats every turn reachable from i at normal layout, or the turn starting the page is a
+        real rest and no good turn is reachable after it at normal layout (so compressing is
+        never just a way to save a page when the turns are already good).
+        """
+        assert compress is not None
+        if n_lines > 15 or no_shrink or strict_100:
+            return (None, None)
+        c_start = candidates[i]
+        c_end = candidates[j]
+        is_final = c_end.is_piece_end or c_end.is_movement_end
+        is_single_span = (i == 0) and c_end.is_piece_end
+        is_forced = (i in req_set) or (j in req_set) or (i in locked_jump)
+        bypass_rules = bool(is_forced and bypass_penalties_for_forced)
+        if not bypass_rules and not is_final and c_end.next_starts_note_then_rest:
+            return (None, None)
+        if n_lines < cfg.min_lines_without_scaling and not is_single_span and not bypass_rules:
+            return (None, None)
+        start_rest = i > 0 and _real_rest(c_start)
+        end_rest = (not is_final) and _real_rest(c_end)
+        justified = (end_rest and c_end.grade_rank > best_full_grade_100_at[i]) or (
+            start_rest and best_any_grade_100_at[i] < 2
+        )
+        if not justified and not bypass_rules:
+            return (None, None)
+        cf = compress.span_fit(c_start, c_end)
+        if cf is None:
+            return (None, None)
+        if not cf.fits:
+            return (None, None)
+        min_frac = cfg.compress_min_gap_frac
+        gap_part = (1.0 - cf.gap_frac) / max(1e-6, 1.0 - min_frac)
+        scale_part = (1.0 - cf.scale) / max(1e-6, 1.0 - cfg.min_scale)
+        comp_pen = (
+            (cfg.penalty_compressed_final_page if is_final else cfg.penalty_compressed_page)
+            + cfg.penalty_compress_gap_full * max(0.0, gap_part)
+            + cfg.penalty_compress_scale_full * max(0.0, scale_part)
+        )
+        stub_pen = 0.0 if bypass_rules else _fast_stub_penalty(c_start, c_end, n_lines)
+        orphan_pen = (
+            cfg.penalty_single_bar_orphan_line
+            if (not bypass_rules and not is_final and c_end.is_single_bar_orphan)
+            else 0.0
+        )
+        fill_bonus = cfg.page_fill_bonus_per_line * min(n_lines, cfg.target_lines_per_page)
+        turn_reward = 0.0 if c_end.is_piece_end else c_end.score
+        return (
+            turn_reward + orphan_pen + stub_pen + comp_pen + fill_bonus + cfg.penalty_page_count,
+            cf,
+        )
+
     def _has_valid_100_split(i: int, j: int) -> bool:
         cs, ce = candidates[i], candidates[j]
         for kk in range(i + 1, j):
@@ -1159,6 +1233,7 @@ def _run_dp_pass(
         "short_100_scored": 0,
         "four_line_scored": 0,
         "shrunk_scored": 0,
+        "compressed_scored": 0,
     }
 
     def _record_dp_stat(i_idx: int, n_l_val: int, scale_val: float) -> None:
@@ -1181,6 +1256,7 @@ def _run_dp_pass(
         prev = [-1] * n_c
         best_scale_at: dict[int, float] = {}
         best_gap_at: dict[int, float] = {}
+        comp_at: dict[int, CompressFit | None] = {}
         dp[0] = 0.0
 
         for i in range(n_c - 1):
@@ -1201,14 +1277,17 @@ def _run_dp_pass(
                     break
                 fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
                 dp_stats["transitions_evaluated"] += 1
-                if not fits:
-                    if i not in locked_jump and n_l > 15:
+                trans = _score_transition(i, j, 0, n_l, scale) if fits else None
+                cfit: CompressFit | None = None
+                if trans is None and compress is not None:
+                    trans, cfit = _score_compressed(i, j, n_l)
+                if trans is None:
+                    if not fits and i not in locked_jump and n_l > 15:
                         break
                     continue
-
-                trans = _score_transition(i, j, 0, n_l, scale)
-                if trans is None:
-                    continue
+                if cfit is not None:
+                    scale, gap_px = cfit.scale, cfit.clearance_px
+                    dp_stats["compressed_scored"] += 1
                 _record_dp_stat(i, n_l, scale)
                 cand_val = dp[i] + trans
                 if cand_val > dp[j]:
@@ -1216,6 +1295,7 @@ def _run_dp_pass(
                     prev[j] = i
                     best_scale_at[j] = scale
                     best_gap_at[j] = gap_px
+                    comp_at[j] = cfit
 
         end_idx = n_c - 1
         if prev[end_idx] == -1:
@@ -1227,12 +1307,18 @@ def _run_dp_pass(
             path.append(cur)
             cur = prev[cur]
         path.reverse()
+        if compressed_out is not None:
+            for k_p in path[1:]:
+                cf_k = comp_at.get(k_p)
+                if cf_k is not None:
+                    compressed_out[k_p] = cf_k
         return (path, best_scale_at, best_gap_at, float(dp[end_idx]), dp_stats)
 
     # Sparse 2D DP keyed by `(page_count_so_far, cand_idx)` so `ok to shrink page <n>` targets exact page `<n>`
     max_pages = max(max(ok_shrink_pages) + 4, n_sys + 4)
     layers: list[dict[int, float]] = [{} for _ in range(max_pages + 1)]
     parent: dict[tuple[int, int], tuple[int, int, float, float]] = {}
+    comp_2d: dict[tuple[int, int], CompressFit | None] = {}
     layers[0][0] = 0.0
 
     for p_cnt in range(max_pages):
@@ -1258,20 +1344,24 @@ def _run_dp_pass(
                     break
                 fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
                 dp_stats["transitions_evaluated"] += 1
-                if not fits:
-                    if i not in locked_jump and n_l > 15:
+                trans = _score_transition(i, j, next_page_num, n_l, scale) if fits else None
+                cfit2: CompressFit | None = None
+                if trans is None and compress is not None:
+                    trans, cfit2 = _score_compressed(i, j, n_l)
+                if trans is None:
+                    if not fits and i not in locked_jump and n_l > 15:
                         break
                     continue
-
-                trans = _score_transition(i, j, next_page_num, n_l, scale)
-                if trans is None:
-                    continue
+                if cfit2 is not None:
+                    scale, gap_px = cfit2.scale, cfit2.clearance_px
+                    dp_stats["compressed_scored"] += 1
                 _record_dp_stat(i, n_l, scale)
                 cand_val = base_val + trans
                 nxt_layer = layers[next_page_num]
                 if j not in nxt_layer or cand_val > nxt_layer[j]:
                     nxt_layer[j] = cand_val
                     parent[(next_page_num, j)] = (p_cnt, i, scale, gap_px)
+                    comp_2d[(next_page_num, j)] = cfit2
 
     end_idx = n_c - 1
     best_end_p = -1
@@ -1297,6 +1387,9 @@ def _run_dp_pass(
         prev_p, prev_i, sc, gp = parent[cur_state]
         scale_by_end[cur_i] = sc
         gap_by_end[cur_i] = gp
+        cf_2d = comp_2d.get(cur_state)
+        if cf_2d is not None and compressed_out is not None:
+            compressed_out[cur_i] = cf_2d
         cur_state = (prev_p, prev_i)
     path.reverse()
     return (path, scale_by_end, gap_by_end, float(best_end_score), dp_stats)
@@ -1351,6 +1444,7 @@ def _analyze_poor_or_bad_alternative(
     page_h: float,
     cfg: Config,
     fixes: ResolvedFixes | None,
+    compress: CompressModel | None = None,
 ) -> dict | None:
     """Find the best unchosen same-movement alternative within +/- 1 page for a `poor`/`bad` turn and explain why it lost."""
     c_start = candidates[i_start]
@@ -1474,6 +1568,7 @@ def _analyze_poor_or_bad_alternative(
         strict_100=False,
         fixes=forced_fixes,
         bypass_penalties_for_forced=False,
+        compress=compress,
     )
     reasons_lost: list[str] = []
     if no_higher_grade:
@@ -1513,6 +1608,7 @@ def _analyze_poor_or_bad_alternative(
             strict_100=False,
             fixes=forced_fixes,
             bypass_penalties_for_forced=True,
+            compress=compress,
         )
         if forced_dp is None:
             reasons_lost.append(
@@ -1556,6 +1652,8 @@ def _plan_auto_segment(
     cfg: Config,
     fixes: ResolvedFixes | None = None,
     dp_diagnostics_out: dict[str, int] | None = None,
+    pages: list[PageImage] | None = None,
+    compression_fallbacks_out: list[dict] | None = None,
 ) -> list[PagePlan]:
     """Plan pages for `sub_systems`, strongly preferring 100%-scale solutions."""
     if not sub_systems:
@@ -1583,7 +1681,53 @@ def _plan_auto_segment(
             + ")."
         )
 
+    # Second pass: may compress a page (ink-outline stacking, then uniform scale) to reach a
+    # real-rest turn. Used only when its turns are better than the normal-layout plan's.
+    compressed_at: dict[int, CompressFit] = {}
+    compress_model: CompressModel | None = None
+    full_model: CompressModel | None = None
+    if pages is not None and not (fixes is not None and fixes.no_shrink):
+        bn = measure_bar_number_style(all_systems, pages=pages)
+        compress_model = CompressModel(
+            pages, all_systems, page_h, cfg, bar_number_box=(bn.dx_s, bn.dy_above_y0_s, bn.font_height_s)
+        )
+        full_model = compress_model
+        comp_out: dict[int, CompressFit] = {}
+        dp_b = _run_dp_pass(
+            all_systems,
+            candidates,
+            page_h,
+            cfg,
+            strict_100=False,
+            fixes=fixes,
+            compress=compress_model,
+            compressed_out=comp_out,
+        )
+        if dp_b is not None and comp_out and _turns_better(candidates, dp_b[0], dp_res[0]):
+            dp_res = dp_b
+            compressed_at = comp_out
+        else:
+            compress_model = None
+
     path, best_scale_at, best_gap_at, chosen_total_score, dp_stats = dp_res
+    if compression_fallbacks_out is not None and full_model is not None:
+        # What did the limits cost? Plan again with the scale limit lowered a little: a rest turn
+        # that plan would use, next to a page needing more than the limits, is a reported fallback.
+        relaxed_out: dict[int, CompressFit] = {}
+        dp_c = _run_dp_pass(
+            all_systems,
+            candidates,
+            page_h,
+            cfg,
+            strict_100=False,
+            fixes=fixes,
+            compress=full_model.with_min_scale(max(0.5, cfg.min_scale - cfg.compress_report_scale_margin)),
+            compressed_out=relaxed_out,
+        )
+        if dp_c is not None and _turns_better(candidates, dp_c[0], path):
+            compression_fallbacks_out.extend(
+                _compression_fallbacks(candidates, path, dp_c[0], relaxed_out, movements, cfg)
+            )
     if dp_diagnostics_out is not None:
         for k_s, v_s in dp_stats.items():
             dp_diagnostics_out[k_s] = dp_diagnostics_out.get(k_s, 0) + int(v_s)
@@ -1605,7 +1749,10 @@ def _plan_auto_segment(
         slices = _slice_system_span(all_systems, ci, cj)
         scale_val = round(best_scale_at[i_end], 4)
         out_p_no = p_idx + 1
-        if scale_val < 1.0 - 1e-6 and fixes is not None and out_p_no in fixes.ok_to_shrink_pages:
+        cf_page = compressed_at.get(i_end)
+        if cf_page is not None:
+            reason_str = ""
+        elif scale_val < 1.0 - 1e-6 and fixes is not None and out_p_no in fixes.ok_to_shrink_pages:
             reason_str = (
                 f"permitted by fix 'ok to shrink page {out_p_no}'; "
                 f"scaled {len(slices)} lines to {int(round(best_scale_at[i_end] * 100))}%"
@@ -1648,7 +1795,19 @@ def _plan_auto_segment(
                     page_h,
                     cfg,
                     fixes,
+                    compress=compress_model,
                 )
+        comp_note = ""
+        if cf_page is not None:
+            served: list[str] = []
+            if i_start > 0 and not ci.is_piece_end:
+                served.append(f"the turn before it (after bar {ci.cut_after_bar}, {ci.turn_grade})")
+            if not cj.is_piece_end and not cj.is_movement_end:
+                served.append(f"its own turn (after bar {cj.cut_after_bar}, {cj.turn_grade})")
+            comp_note = (
+                f"{len(slices)} lines do not fit at normal layout; compressed to keep "
+                + " and ".join(served or ["a rest turn"])
+            )
         plans.append(
             PagePlan(
                 output_page=out_p_no,
@@ -1661,9 +1820,106 @@ def _plan_auto_segment(
                 runner_up=alts[0] if alts else None,
                 alternatives=alts,
                 best_window_alternative=best_win_alt,
+                compressed=cf_page is not None,
+                compress_gap_frac=round(cf_page.gap_frac, 4) if cf_page is not None else 1.0,
+                compression_note=comp_note,
             )
         )
     return plans
+
+
+def _turn_quality(candidates: list[TurnCandidate], path: list[int]) -> tuple[int, float]:
+    """(turns without a real rest, summed turn score) of a planned path."""
+    turns = [candidates[k] for k in path[1:-1]]
+    bad = sum(1 for c in turns if c.grade_rank == 0 and not c.is_movement_end)
+    return bad, float(sum(c.score for c in turns))
+
+
+def _turns_better(candidates: list[TurnCandidate], path_b: list[int], path_a: list[int]) -> bool:
+    """True when plan B has fewer no-rest turns, or as many and a higher summed turn score."""
+    if path_b == path_a:
+        return False
+    bad_b, sum_b = _turn_quality(candidates, path_b)
+    bad_a, sum_a = _turn_quality(candidates, path_a)
+    return bad_b < bad_a or (bad_b == bad_a and sum_b > sum_a + 1e-6)
+
+
+def _compression_fallbacks(
+    candidates: list[TurnCandidate],
+    path: list[int],
+    relaxed_path: list[int],
+    relaxed_compressed: dict[int, CompressFit],
+    movements: list[Movement],
+    cfg: Config,
+) -> list[dict]:
+    """Pages the plan would compress beyond the scale limit, and what the limit cost there.
+
+    `relaxed_path` was planned with a lower scale limit. For each of its pages that needs more
+    than the real limits: the rest turns it keeps that the real plan does not use, and the real
+    plan's turns inside that page (extra or replacement turns, usually worse).
+    """
+    on_path = set(path)
+    relaxed_set = set(relaxed_path)
+    mvt_label = {m.index: m.label for m in movements}
+
+    def _name(c: TurnCandidate) -> str:
+        return f"{mvt_label.get(c.movement_index, str(c.movement_index))}:{c.cut_after_bar}"
+
+    out: list[dict] = []
+    for a, b in zip(relaxed_path, relaxed_path[1:]):
+        cf = relaxed_compressed.get(b)
+        if cf is None or cf.scale >= cfg.min_scale - 1e-6:
+            continue
+        lost = [
+            candidates[k]
+            for k in (a, b)
+            if k != 0
+            and k not in on_path
+            and not candidates[k].is_piece_end
+            and (candidates[k].is_movement_end or (
+                candidates[k].grade_rank >= 1
+                and candidates[k].combined_rest_beats >= cfg.min_acceptable_rest_beats
+            ))
+        ]
+        used = [candidates[k] for k in path[1:-1] if a < k < b and k not in relaxed_set]
+        if not lost and not used:
+            continue
+        ca, cb = candidates[a], candidates[b]
+        if a == 0:
+            span = f"the opening {cf.n_lines}-line page"
+        elif cb.is_piece_end:
+            span = f"the {cf.n_lines}-line last page after {_name(ca)}"
+        else:
+            span = f"the {cf.n_lines}-line page from after {_name(ca)} to {_name(cb)}"
+        parts = [
+            f"{span} would need {cf.scale * 100:.1f}% scale with gaps at {cf.gap_frac * 100:.0f}% "
+            f"(limits {cfg.min_scale * 100:.0f}% / {cfg.compress_min_gap_frac * 100:.0f}%)"
+        ]
+        if lost:
+            parts.append(
+                "rest turn "
+                + ", ".join(f"after {_name(c)} ({c.turn_grade}, ~{c.silence_seconds:.1f}s)" for c in lost)
+                + " not used"
+            )
+        if used:
+            parts.append(
+                "turned after "
+                + ", ".join(f"{_name(c)} ({c.turn_grade})" for c in used)
+                + (" instead" if lost else " as well")
+            )
+        out.append(
+            {
+                "page_after_turn": _name(ca) if a != 0 else None,
+                "page_ends_at": None if cb.is_piece_end else _name(cb),
+                "lines": cf.n_lines,
+                "needed_scale": round(cf.scale, 4),
+                "needed_gap_frac": round(cf.gap_frac, 4),
+                "lost_rest_turns": [_name(c) for c in lost],
+                "turns_used_instead": [{"turn": _name(c), "grade": c.turn_grade} for c in used],
+                "note": "; ".join(parts),
+            }
+        )
+    return out
 
 
 def plan_pages(
@@ -1673,6 +1929,7 @@ def plan_pages(
     cfg: Config = Config(),
     fixes: ResolvedFixes | None = None,
     dp_diagnostics_out: dict[str, int] | None = None,
+    compression_fallbacks_out: list[dict] | None = None,
 ) -> list[PagePlan]:
     """Run deterministic DP over turn candidates to produce optimal output pages."""
     if not systems:
@@ -1689,6 +1946,8 @@ def plan_pages(
         cfg,
         fixes=fixes,
         dp_diagnostics_out=dp_diagnostics_out,
+        pages=pages,
+        compression_fallbacks_out=compression_fallbacks_out,
     )
 
 
