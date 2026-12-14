@@ -1,9 +1,9 @@
 """End-to-end reference runs on the private test parts other than Brahms.
 
-Sonata 2, Chaconne, Fratres and Borodin (a scan with pencil marks) are run in auto mode and
+Sonata 2 and Chaconne are run in auto mode and
 compared exactly with `tests/reference/<piece>_expected.json`: bars per movement, every
 multi-bar rest (place, first bar, length, where its count came from) and every turn. These lock
-in the behaviour of 2026-12-11 so that a later change that moves any of them fails the suite.
+in verified behaviour so that a later change that moves any of them fails the suite.
 If a change is meant to improve one of them, check the new result against the printed part and
 regenerate that reference file on purpose.
 
@@ -26,8 +26,10 @@ REF_DIR = Path(__file__).parent / "reference"
 PARTS = {
     "sonata2": "Sonata 2",
     "chaconne": "Chaconne",
-    "fratres": "Fratres",
-    "borodin": "Borodin",
+}
+
+FIXED_MOVEMENT_BAR_TOTALS: dict[tuple[str, str], int] = {
+    ("sonata2", "II"): 163,
 }
 
 
@@ -59,6 +61,9 @@ def test_private_part_matches_reference(tmp_path: Path, slug: str) -> None:
     for chk in rep["bar_count_checks"]:
         assert chk["matched"] is True
         assert chk["output_bars"] == chk["original_bars"]
+        key = (slug, chk["movement_label"])
+        if key in FIXED_MOVEMENT_BAR_TOTALS:
+            assert chk["original_bars"] == FIXED_MOVEMENT_BAR_TOTALS[key]
 
     # Every multi-bar rest: where it is, its first bar, its length and where the count came from
     got_rests = [

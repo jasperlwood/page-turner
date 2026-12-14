@@ -870,6 +870,127 @@ def _detect_movement_heading_above(
     return False
 
 
+def _detect_movement_title_above(
+    page: PageImage,
+    system: System,
+    prev_system: System | None,
+) -> bool:
+    """Detect an isolated centered movement title above a system (without fixed keywords)."""
+    s = system.staff_space
+    y_lo = (
+        int(round(prev_system.line_ys[4] + 2.4 * s))
+        if prev_system is not None
+        else int(round(max(0.075 * page.height, 4.0 * s)))
+    )
+    y_hi = int(round(system.line_ys[0] - 2.4 * s))
+    if y_hi - y_lo < max(8, int(round(1.8 * s))):
+        return False
+
+    x_lo = max(0, int(round(system.staff_x0)))
+    x_hi = min(page.width, int(round(system.staff_x1)))
+    staff_w = float(x_hi - x_lo)
+    if staff_w < 10.0 * s:
+        return False
+
+    crop_gray = page.gray[y_lo:y_hi, x_lo:x_hi]
+    if crop_gray.size == 0:
+        return False
+    bw = (crop_gray < 200).astype(np.uint8) * 255
+
+    n_cc, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    min_h = 1.15 * s
+    max_h = 3.8 * s
+    min_w = max(2.0, 0.18 * s)
+    max_w = 2.8 * s
+    min_area = max(8, int(round(0.15 * s * s)))
+
+    glyphs: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, n_cc):
+        gx, gy, gw, gh, area = [int(v) for v in stats[lbl]]
+        if min_h <= gh <= max_h and min_w <= gw <= max_w and area >= min_area:
+            glyphs.append((gx, gy, gw, gh))
+    if len(glyphs) < 2:
+        return False
+
+    glyphs.sort(key=lambda c: c[0])
+    clusters: list[list[tuple[int, int, int, int]]] = []
+    for g in glyphs:
+        placed = False
+        for cl in clusters:
+            last = cl[-1]
+            same_base = abs((g[1] + g[3]) - (last[1] + last[3])) <= 0.35 * s
+            sim_h = (min(g[3], last[3]) / float(max(1, max(g[3], last[3])))) >= 0.62
+            h_gap = g[0] - (last[0] + last[2])
+            if same_base and sim_h and (-0.25 * s <= h_gap <= 1.6 * s):
+                cl.append(g)
+                placed = True
+                break
+        if not placed:
+            clusters.append([g])
+
+    ch_bw, cw_bw = bw.shape
+    min_tall_h = max(3, int(round(0.60 * s)))
+    req_h_iso = int(round(4.0 * s))
+    req_v_iso = max(3, int(round(0.65 * s)))
+
+    for cl in clusters:
+        if len(cl) < 2:
+            continue
+        gx0 = min(c[0] for c in cl)
+        gy0 = min(c[1] for c in cl)
+        gx1 = max(c[0] + c[2] for c in cl)
+        gy1 = max(c[1] + c[3] for c in cl)
+        cl_w = gx1 - gx0
+        if cl_w > 0.48 * staff_w:
+            continue
+        cl_cx = 0.5 * (gx0 + gx1)
+        if abs(cl_cx - 0.5 * staff_w) > 0.10 * staff_w:
+            continue
+
+        # Horizontal isolation: at least 4.0*s on BOTH left & right has zero tall ink (>= 0.6s)
+        by0 = max(0, int(round(gy0 - 0.2 * s)))
+        by1 = min(ch_bw, int(round(gy1 + 0.2 * s)))
+        l_x1 = gx0
+        l_x0 = max(0, l_x1 - req_h_iso)
+        r_x0 = gx1
+        r_x1 = min(cw_bw, r_x0 + req_h_iso)
+        if (l_x1 - l_x0) < req_h_iso or (r_x1 - r_x0) < req_h_iso:
+            continue
+        left_band = bw[by0:by1, l_x0:l_x1]
+        right_band = bw[by0:by1, r_x0:r_x1]
+        if int((left_band > 0).sum(axis=0).max(initial=0)) >= min_tall_h:
+            continue
+        if int((right_band > 0).sum(axis=0).max(initial=0)) >= min_tall_h:
+            continue
+
+        # Vertical isolation: >= 0.65*s of clean rows (< 3 dark pixels in [gx0..gx1]) below and above
+        if ch_bw - gy1 < req_v_iso:
+            continue
+        below_rows = (bw[gy1 : gy1 + req_v_iso, gx0:gx1] > 0).sum(axis=1)
+        if int((below_rows >= 3).sum()) > 0:
+            continue
+        if gy0 >= req_v_iso:
+            above_rows = (bw[gy0 - req_v_iso : gy0, gx0:gx1] > 0).sum(axis=1)
+            if int((above_rows >= 3).sum()) > 0:
+                continue
+
+        # Exclude centered page numbers near the top of a page
+        if prev_system is None and (y_lo + gy0) < 0.10 * page.height and len(cl) <= 3:
+            pad_x0 = max(0, gx0 - 2)
+            pad_x1 = min(crop_gray.shape[1], gx1 + 2)
+            pad_y0 = max(0, gy0 - 2)
+            pad_y1 = min(crop_gray.shape[0], gy1 + 2)
+            pnum_val, _, _ = read_number_from_crop(
+                crop_gray[pad_y0:pad_y1, pad_x0:pad_x1], staff_space=s
+            )
+            if pnum_val is not None:
+                continue
+
+        return True
+
+    return False
+
+
 def movement_start_candidates(
     pages: list[PageImage],
     systems: list[System],
@@ -877,7 +998,8 @@ def movement_start_candidates(
     """Systems that may start a movement, with the evidence seen for each (before meters are read).
 
     Evidence tags: 'first system', 'final barline before', 'new page', 'heading gap above',
-    'bar numbers restart'. A candidate is confirmed later by `confirm_movement_starts`.
+    'movement title above', 'bar numbers restart'. A candidate is confirmed later by
+    `confirm_movement_starts`.
     """
     if not systems:
         return {}
@@ -895,6 +1017,9 @@ def movement_start_candidates(
         has_heading_gap = _detect_movement_heading_above(
             page_map[curr_sys.orig_page], curr_sys, same_page_prev
         )
+        has_title = _detect_movement_title_above(
+            page_map[curr_sys.orig_page], curr_sys, same_page_prev
+        )
         curr_pnum = curr_sys.printed_bar_number
         is_explicit_reset = (
             has_heading_gap
@@ -903,7 +1028,7 @@ def movement_start_candidates(
             and prev_sys.printed_bar_number is not None
             and prev_sys.printed_bar_number > 40
         )
-        if (prev_ended_final and (not same_page or has_heading_gap)) or is_explicit_reset:
+        if (prev_ended_final and (not same_page or has_heading_gap)) or is_explicit_reset or has_title:
             ev: list[str] = []
             if prev_ended_final:
                 ev.append("final barline before")
@@ -911,6 +1036,8 @@ def movement_start_candidates(
                 ev.append("new page")
             if has_heading_gap:
                 ev.append("heading gap above")
+            if has_title:
+                ev.append("movement title above")
             if is_explicit_reset:
                 ev.append(f"bar numbers restart ({prev_sys.printed_bar_number} -> {curr_pnum})")
             cands[idx] = ev
@@ -923,10 +1050,11 @@ def confirm_movement_starts(
 ) -> dict[int, list[str]]:
     """Keep only movement starts with strong evidence; return {system index: reasons}.
 
-    Rule: the first system always starts movement I. Any other start needs two independent
-    clues: a final barline before it AND (a heading gap above, a bar-number restart, or a
-    time signature printed at its opening), or a heading gap AND a bar-number restart.
-    A page break is never evidence by itself.
+    Rule: the first system always starts movement I. A centered movement title above a
+    system starts a movement unless printed bar numbers continue monotonically across it.
+    Otherwise a start needs two independent clues: a final barline before it AND
+    (a heading gap above, a bar-number restart, or a time signature printed at its opening),
+    or a heading gap AND a bar-number restart. A page break is never evidence by itself.
     """
     confirmed: dict[int, list[str]] = {}
     for idx, ev in sorted(candidates.items()):
@@ -939,9 +1067,28 @@ def confirm_movement_starts(
             reasons.append(f"time signature {sys.opening_time_sig} at its start")
         has_final = "final barline before" in ev
         has_gap = "heading gap above" in ev
+        has_title = "movement title above" in ev
         has_reset = any(r.startswith("bar numbers restart") for r in ev)
         has_meter = sys.opening_time_sig is not None
-        if (has_final and (has_gap or has_reset or has_meter)) or (has_gap and has_reset):
+
+        prev_p = systems[idx - 1].printed_bar_number
+        curr_p = sys.printed_bar_number
+        next_p = systems[idx + 1].printed_bar_number if idx + 1 < len(systems) else None
+        bar_numbers_continue = (
+            prev_p is not None and curr_p is not None and curr_p > 12 and curr_p > prev_p
+        ) or (
+            prev_p is not None
+            and curr_p is None
+            and next_p is not None
+            and next_p > 20
+            and next_p > prev_p
+        )
+
+        if (
+            (has_title and not bar_numbers_continue)
+            or (has_final and (has_gap or has_reset or has_meter))
+            or (has_gap and has_reset)
+        ):
             confirmed[idx] = [r for r in reasons if r != "new page"] or reasons
     return confirmed
 

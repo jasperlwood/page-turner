@@ -7,11 +7,16 @@ import numpy as np
 import pymupdf
 import pytest
 
-from pageturner.barlines import detect_system_barlines
+from pageturner.barlines import (
+    confirm_movement_starts,
+    detect_system_barlines,
+    movement_start_candidates,
+    reconcile_movements_and_bar_numbers,
+)
 from pageturner.config import Config
 from pageturner.integrity import ImageIntegrityError, PastedLineRecord, verify_image_integrity
 from pageturner.layout import _draw_continuous_staff_bridge, _locate_local_staff_ys
-from pageturner.models import BBox, Measure, PageImage, System, TurnCandidate
+from pageturner.models import BBox, Barline, Measure, PageImage, System, TurnCandidate
 from pageturner.ownership import compute_page_staff_ownership
 from pageturner.staffs import (
     _fit_five_lines_in_band,
@@ -495,3 +500,155 @@ def test_filter_uncuttable_midline_candidates_skips_ink_crossed_cut() -> None:
         [blocked, clean_c], [sys_obj], [pg], required_cuts={(1, 1)}
     )
     assert [c.cut_after_bar for c in out_req] == [1, 2]
+
+
+def _stamp_digits(gray: np.ndarray, text: str, cx: int, y_top: int, target_h: int) -> None:
+    """Stamp one or more digits centered horizontally at `cx` with top row `y_top`."""
+    parts = [_digit_ink(ch, target_h) for ch in text]
+    gap = 2
+    tot_w = sum(p.shape[1] for p in parts) + gap * max(0, len(parts) - 1)
+    x_cur = int(round(cx - 0.5 * tot_w))
+    for p in parts:
+        ph, pw = p.shape
+        roi = gray[y_top : y_top + ph, x_cur : x_cur + pw]
+        roi[:] = np.minimum(roi, 255 - p)
+        x_cur += pw + gap
+
+
+def test_general_numbered_rest_above_and_below_all_styles() -> None:
+    """General rule reads counts above or below any rest symbol (whole, H-bar, block, combo)."""
+    s = 20.0
+    h, w = 260, 360
+    line_ys = (80.0, 100.0, 120.0, 140.0, 160.0)
+    sys_obj = _make_system(line_ys, x0=10.0, x1=float(w - 10), s=s)
+    sys_obj.crop_y0 = 0.0
+    sys_obj.crop_y1 = float(h)
+    cfg = Config()
+
+    # 1. H-bar with '20' printed below y4 (e.g., Vivace 20)
+    g1 = np.full((h, w), 255, dtype=np.uint8)
+    _draw_thick_staff(g1, line_ys, 10, w - 10, thickness=2)
+    g1[116:125, 110:250] = 0
+    g1[100:141, 110:113] = 0
+    g1[100:141, 247:250] = 0
+    _stamp_digits(g1, "20", 180, 174, int(round(1.65 * s)))
+    res1 = _analyze_measure_contents(g1, binarize_gray(g1), sys_obj, 10.0, float(w - 10), cfg)
+    assert res1["has_multibar_rest"] is True
+    assert res1["multibar_count"] == 20
+
+    # 2. Whole rest hanging below y1 with '1' touching y0 -> stays 1-bar rest, never multi-bar
+    g2 = np.full((h, w), 255, dtype=np.uint8)
+    _draw_thick_staff(g2, line_ys, 10, w - 10, thickness=2)
+    g2[100:110, 168:192] = 0
+    _stamp_digits(g2, "1", 180, int(round(line_ys[0] - 1.65 * s)) + 1, int(round(1.65 * s)))
+    res2 = _analyze_measure_contents(g2, binarize_gray(g2), sys_obj, 10.0, float(w - 10), cfg)
+    assert res2["has_multibar_rest"] is False
+    assert res2["multibar_count"] == 1
+    assert res2["is_full_rest_bar"] is True
+    assert res2["has_whole_rest"] is True
+
+    # 3. Vertical block rest (y1..y3) with '4' kissing y0 -> 4-bar rest
+    g3 = np.full((h, w), 255, dtype=np.uint8)
+    _draw_thick_staff(g3, line_ys, 10, w - 10, thickness=2)
+    g3[100:141, 174:186] = 0
+    _stamp_digits(g3, "4", 180, int(round(line_ys[0] - 1.65 * s)) + 1, int(round(1.65 * s)))
+    res3 = _analyze_measure_contents(g3, binarize_gray(g3), sys_obj, 10.0, float(w - 10), cfg)
+    assert res3["has_multibar_rest"] is True
+    assert res3["multibar_count"] == 4
+
+    # 4. Block (y1..y2) + whole rest (y1) combination with '3' above y0 -> 3-bar rest
+    g4 = np.full((h, w), 255, dtype=np.uint8)
+    _draw_thick_staff(g4, line_ys, 10, w - 10, thickness=2)
+    g4[100:121, 152:161] = 0  # 1-space block y1..y2
+    g4[100:110, 185:209] = 0  # whole rest hanging from y1
+    _stamp_digits(g4, "3", 180, 42, int(round(1.65 * s)))
+    res4 = _analyze_measure_contents(g4, binarize_gray(g4), sys_obj, 10.0, float(w - 10), cfg)
+    assert res4["has_multibar_rest"] is True
+    assert res4["multibar_count"] == 3
+
+    # 5. Whole rest hanging below y1 with '6' printed below y4 -> 6-bar rest
+    g5 = np.full((h, w), 255, dtype=np.uint8)
+    _draw_thick_staff(g5, line_ys, 10, w - 10, thickness=2)
+    g5[100:110, 168:192] = 0
+    _stamp_digits(g5, "6", 180, 174, int(round(1.65 * s)))
+    res5 = _analyze_measure_contents(g5, binarize_gray(g5), sys_obj, 10.0, float(w - 10), cfg)
+    assert res5["has_multibar_rest"] is True
+    assert res5["multibar_count"] == 6
+
+
+def test_movement_title_starts_new_movement_and_restarts_bar_numbers() -> None:
+    """Centered movement title starts a new movement & resets bar numbers unless bar numbers continue."""
+    s = 14.0
+    h, w = 800, 1000
+    gray = np.full((h, w), 255, dtype=np.uint8)
+
+    y_tops = [100.0, 275.0, 450.0, 625.0]  # 119 px gaps (= 8.5*s, below 10.2*s gap heuristic)
+    systems: list[System] = []
+
+    def _make_dummy_sys(idx: int, y0: float, n_meas: int, printed_num: int | None) -> System:
+        lys = (y0, y0 + s, y0 + 2 * s, y0 + 3 * s, y0 + 4 * s)
+        _draw_thick_staff(gray, lys, 80, 920, thickness=2)
+        sys_o = _make_system(lys, x0=80.0, x1=920.0, s=s, sys_idx=idx + 1, global_idx=idx)
+        sys_o.opening_time_sig = "4/4" if idx == 0 else None
+        sys_o.opening_beats_per_bar = 4.0 if idx == 0 else None
+        sys_o.printed_bar_number = printed_num
+        dx = 840.0 / float(n_meas)
+        sys_o.barlines = [
+            Barline(
+                x=80.0 + k * dx,
+                x_left=79.0 + k * dx,
+                x_right=81.0 + k * dx,
+                y0=lys[0],
+                y4=lys[4],
+                kind="single",
+                orig_page=1,
+                orig_system=idx + 1,
+                is_system_start=(k == 0),
+                is_system_end=(k == n_meas),
+            )
+            for k in range(n_meas + 1)
+        ]
+        sys_o.measures = [
+            Measure(
+                orig_page=1,
+                orig_system=idx + 1,
+                movement_index=1,
+                bar_start=k + 1,
+                bar_end=k + 1,
+                bar_span=1,
+                bbox=BBox(80.0 + k * dx, y0, 80.0 + (k + 1) * dx, y0 + 4 * s),
+                left_barline_x=80.0 + k * dx,
+                right_barline_x=80.0 + (k + 1) * dx,
+                time_sig="4/4",
+                beats_per_bar=4.0,
+            )
+            for k in range(n_meas)
+        ]
+        return sys_o
+
+    # Stamp centered movement title above S2 (y in ~203..225) and centered "TRIO" above S4 (y in ~553..575)
+    cv2.putText(gray, "ADAGIO", (440, 225), cv2.FONT_HERSHEY_SIMPLEX, 0.80, 0, 3)
+    cv2.putText(gray, "TRIO", (465, 575), cv2.FONT_HERSHEY_SIMPLEX, 0.80, 0, 3)
+
+    s0 = _make_dummy_sys(0, y_tops[0], 3, None)
+    s1 = _make_dummy_sys(1, y_tops[1], 14, None)
+    s2 = _make_dummy_sys(2, y_tops[2], 4, 15)
+    s3 = _make_dummy_sys(3, y_tops[3], 3, 19)
+    systems = [s0, s1, s2, s3]
+
+    pg = _make_page(gray)
+    cands = movement_start_candidates([pg], systems)
+    confirmed = confirm_movement_starts(cands, systems)
+    for i, sy in enumerate(systems):
+        sy.starts_new_movement = i in confirmed
+    s1.opening_time_sig = "4/4"
+    s1.opening_beats_per_bar = 4.0
+
+    mvts = reconcile_movements_and_bar_numbers([pg], systems)
+    assert len(mvts) == 2
+    assert [(m.label, m.bar_count) for m in mvts] == [("I", 3), ("II", 21)]
+    assert s1.starts_new_movement is True
+    assert s1.first_bar == 1
+    assert s3.starts_new_movement is False
+    assert s3.first_bar == 19
+    assert s3.last_bar == 21

@@ -1679,6 +1679,309 @@ def _has_ledger_stack(clean: np.ndarray, rel_ys: tuple[float, ...], s: float) ->
     return False
 
 
+def _read_isolated_rest_count(
+    crop_gray: np.ndarray,
+    staff_space: float,
+    *,
+    is_above: bool,
+    staff_line_rel: int,
+    rest_cx_rel: float,
+    mw: int,
+    eff_x0: int,
+    cfg: Config,
+) -> int | None:
+    """Read an isolated integer count (1..99) printed above y0 or below y4 over a rest symbol."""
+    if crop_gray.size == 0 or crop_gray.shape[1] < 4:
+        return None
+    s = staff_space
+    erased = crop_gray.copy()
+    half_band = max(1, int(round(0.18 * s)))
+    if is_above:
+        clear_y0 = max(0, staff_line_rel - half_band)
+        if clear_y0 < erased.shape[0]:
+            erased[clear_y0:, :] = 255
+    else:
+        clear_y1 = min(erased.shape[0], staff_line_rel + half_band + 1)
+        if clear_y1 > 0:
+            erased[:clear_y1, :] = 255
+
+    val, _conf, bb = read_number_from_crop(
+        erased,
+        staff_space=s,
+        min_digit_h_s=1.10,
+        max_digit_h_s=2.55,
+        font_styles=("tibo", "hebo", "tiro"),
+        min_score=cfg.ncc_digit_min_score,
+    )
+    if val is None or not (1 <= val <= 99) or bb is None:
+        return None
+    if is_above and bb.y0 <= 1.0:
+        return None
+    if not is_above and bb.y1 >= erased.shape[0] - 1.0:
+        return None
+
+    abs_cx = eff_x0 + bb.cx
+    cx_frac = abs_cx / float(max(1, mw))
+    if not (0.12 <= cx_frac <= 0.88):
+        return None
+    if abs(abs_cx - rest_cx_rel) > max(2.2 * s, 0.38 * mw):
+        return None
+
+    _, c_bw = cv2.threshold(erased, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n_cc, _, st_cc, _ = cv2.connectedComponentsWithStats(c_bw, connectivity=8)
+    for lbl in range(1, n_cc):
+        ax, ay, aw, ah, _ = [int(v) for v in st_cc[lbl]]
+        if ah < 0.45 * s:
+            continue
+        if (ax + aw < bb.x0 - 0.1 * s or ax > bb.x1 + 0.1 * s) and (
+            ay < bb.y1 and ay + ah > bb.y0
+        ):
+            if abs(ax - bb.x1) < 1.6 * s or abs(bb.x0 - (ax + aw)) < 1.6 * s:
+                return None
+
+    if is_above:
+        # Reject volta brackets ("1.", "2."): horizontal dark run >= 2.5s just above the numeral.
+        vy0 = max(0, int(round(bb.y0 - 0.90 * s)))
+        vy1 = min(c_bw.shape[0], int(round(bb.y0 + 0.15 * s)))
+        vx0 = max(0, int(round(bb.x0 - 0.50 * s)))
+        vx1 = min(c_bw.shape[1], int(round(bb.x1 + 2.50 * s)))
+        if vy1 > vy0 and vx1 > vx0:
+            roof_cols = (c_bw[vy0:vy1, vx0:vx1] > 0).any(axis=0)
+            h_run = 0
+            max_h_run = 0
+            for flag in roof_cols:
+                if flag:
+                    h_run += 1
+                    if h_run > max_h_run:
+                        max_h_run = h_run
+                else:
+                    h_run = 0
+            if max_h_run >= 2.5 * s:
+                return None
+    return int(val)
+
+
+def _detect_numbered_rest_in_empty_bar(
+    gray: np.ndarray,
+    bw: np.ndarray,
+    clean: np.ndarray,
+    clean_no_clefs: np.ndarray,
+    staff_clean: np.ndarray,
+    hollow_boxes: list[tuple[int, int, int, int]],
+    rel_ys: tuple[float, float, float, float, float],
+    system: System,
+    xa: int,
+    xb: int,
+    ya: int,
+    cfg: Config,
+) -> int | None:
+    """General rule: in an otherwise empty bar containing any rest symbol (whole rest,
+    H-bar, vertical block rest, or combinations), read a count printed above y0 or below y4."""
+    s = system.staff_space
+    mw = clean.shape[1]
+    if mw < 4:
+        return None
+    y0, _y1, _y2, _y3, y4 = system.line_ys
+    h_img = bw.shape[0]
+
+    # Exclude any leading time signature inside [xa..xa+4.2s] before empty-bar checks.
+    eff_x0 = 0
+    if mw > 4.5 * s and (staff_clean[:, : min(mw, max(4, int(round(3.5 * s))))] > 0).any():
+        lead_ts = read_time_signature_in_window(
+            gray, bw, system, xa, min(xb, xa + int(round(4.2 * s))), strict_mid_measure=False
+        )
+        if lead_ts is not None and (lead_ts[2] - xa) <= 0.60 * mw:
+            eff_x0 = min(mw - 4, max(0, int(round(lead_ts[2] - xa + 0.15 * s))))
+
+    if any(hx >= eff_x0 for (hx, _, _, _) in hollow_boxes):
+        return None
+
+    c_slice = clean[:, eff_x0:]
+    cnc_slice = clean_no_clefs[:, eff_x0:]
+    sc_slice = staff_clean[:, eff_x0:]
+    if c_slice.shape[1] < 4 or _has_ledger_stack(cnc_slice, rel_ys, s):
+        return None
+
+    r_y0 = max(0, int(round(rel_ys[0])))
+    r_y1m = min(c_slice.shape[0], max(r_y0 + 1, int(round(rel_ys[1] - 0.15 * s))))
+    r_y3 = max(0, int(round(rel_ys[3])))
+    r_y3p = min(c_slice.shape[0], max(0, int(round(rel_ys[3] + 0.15 * s))))
+    r_y4p = min(c_slice.shape[0], int(round(rel_ys[4])) + 1)
+    if r_y4p <= r_y0:
+        return None
+    top_space_dens = float((c_slice[r_y0:r_y1m, :] > 0).mean()) if r_y1m > r_y0 else 1.0
+    bot_space_dens = float((c_slice[r_y3p:r_y4p, :] > 0).mean()) if r_y4p > r_y3p else 1.0
+    lower_dens_eff = float((c_slice[r_y3:r_y4p, :] > 0).mean()) if r_y4p > r_y3 else 1.0
+    if top_space_dens >= 0.085 or bot_space_dens >= 0.085 or lower_dens_eff >= 0.12:
+        return None
+
+    rest_x_spans: list[tuple[int, int]] = []
+    rest_boxes: list[tuple[int, int, int, int]] = []  # slice-relative (x0, y0, x1, y1) on c_slice
+    hbar_spans: list[tuple[int, int]] = []
+
+    # Detect any H-bar rest spanning >= 1.2s around y2
+    mid_lo = max(0, int(round(rel_ys[2] - 0.70 * s)))
+    mid_hi = min(c_slice.shape[0], int(round(rel_ys[2] + 0.70 * s)))
+    if mid_hi > mid_lo:
+        mid_b = c_slice[mid_lo:mid_hi, :]
+        min_t = max(2, int(round(0.30 * s)))
+        h_run = 0
+        best_h = 0
+        h_start = 0
+        b_start = 0
+        b_end = 0
+        for ic in range(mid_b.shape[1]):
+            v_run = 0
+            v_best = 0
+            for px in mid_b[:, ic]:
+                if px > 0:
+                    v_run += 1
+                    if v_run > v_best:
+                        v_best = v_run
+                else:
+                    v_run = 0
+            if v_best >= min_t:
+                if h_run == 0:
+                    h_start = ic
+                h_run += 1
+                if h_run > best_h:
+                    best_h = h_run
+                    b_start = h_start
+                    b_end = ic
+            else:
+                h_run = 0
+        if best_h >= 1.2 * s:
+            hbar_spans.append((b_start, b_end + 1))
+            rest_x_spans.append((eff_x0 + b_start, eff_x0 + b_end + 1))
+
+    # Classify components strictly inside the staff [y0..y4] (numerals kissing y0/y4 sit outside)
+    max_rest_h = cfg.whole_half_rest_max_height_s * s + 1.0
+    band_y0 = max(0, int(round(rel_ys[0] + 0.05 * s)))
+    band_y1 = min(cnc_slice.shape[0], int(round(rel_ys[4] - 0.05 * s)))
+    band_slice = cnc_slice[band_y0:band_y1, :]
+    n_cc, _, st_cc, _ = cv2.connectedComponentsWithStats(band_slice, connectivity=8)
+    min_comp_area = max(3, int(round(0.05 * s * s)))
+    slice_w = cnc_slice.shape[1]
+    serif_pad = max(2, int(round(0.40 * s)))
+
+    for lbl in range(1, n_cc):
+        cx, cy, cw, ch, area = [int(v) for v in st_cc[lbl]]
+        if area < min_comp_area:
+            continue
+        abs_cy0 = band_y0 + cy
+        abs_cy1 = abs_cy0 + ch
+        abs_mid_y = abs_cy0 + 0.5 * ch
+        fill = area / float(max(1, cw * ch))
+
+        # Thin staff-line slivers or measure-edge barline stubs
+        if ch <= max(3, int(round(0.28 * s))):
+            continue
+        if (
+            (cx <= 0.40 * s or (cx + cw) >= slice_w - 0.40 * s)
+            and cw <= 0.42 * s
+            and abs_cy0 <= rel_ys[0] + 0.35 * s
+            and abs_cy1 >= rel_ys[4] - 0.35 * s
+            and fill >= 0.60
+        ):
+            continue
+
+        # Whole rest (hanging below y1)
+        body_w = _rest_body_width(band_slice, cx, cy, cw, ch)
+        is_whole = (
+            cfg.whole_half_rest_min_width_s * s <= body_w <= cfg.whole_half_rest_max_width_s * s
+            and cfg.whole_half_rest_min_height_s * s <= ch <= max_rest_h
+            and fill >= 0.55
+            and abs(abs_mid_y - (rel_ys[1] + 0.30 * s)) <= 0.45 * s
+        )
+        # Vertical block rest (1-space y1..y2 or 2-space y1..y3 breve/longa block)
+        is_block = (
+            0.22 * s <= cw <= 1.25 * s
+            and 0.65 * s <= ch <= 2.35 * s
+            and fill >= 0.60
+            and abs_cy0 >= rel_ys[1] - 0.25 * s
+            and abs_cy1 <= rel_ys[3] + 0.25 * s
+        )
+        in_hbar = any(not (cx + cw < hx0 - serif_pad or cx > hx1 + serif_pad) for (hx0, hx1) in hbar_spans)
+        if is_whole or is_block or in_hbar:
+            rest_boxes.append((cx, abs_cy0, cx + cw, abs_cy1))
+            if is_whole or is_block:
+                rest_x_spans.append((eff_x0 + cx, eff_x0 + cx + cw))
+        else:
+            # Any non-rest played symbol inside the staff disqualifies "empty rest bar"
+            return None
+
+    if not rest_x_spans:
+        return None
+
+    # Collect solid noteheads outside rest shapes (ignoring sub-notehead digit serifs outside the staff)
+    for nx, ny, nw, nh in _extract_solid_notehead_boxes(cnc_slice, s):
+        nx_mid = nx + 0.5 * nw
+        ny_mid = ny + 0.5 * nh
+        if ny_mid < rel_ys[0] - 2.0 * s or ny_mid > rel_ys[4] + 2.0 * s:
+            continue
+        in_rest = any(
+            (rx0 - 2 <= nx_mid <= rx1 + 2) and (ry0 - 2 <= ny_mid <= ry1 + 2)
+            for (rx0, ry0, rx1, ry1) in rest_boxes
+        ) or any((hx0 - serif_pad <= nx_mid <= hx1 + serif_pad) for (hx0, hx1) in hbar_spans)
+        if in_rest:
+            continue
+        # Outside [y0-0.35s .. y4+0.35s], tiny (<0.62s) blobs belong to text/digit loops rather than noteheads
+        if (ny_mid < rel_ys[0] - 0.35 * s or ny_mid > rel_ys[4] + 0.35 * s) and (
+            nw < 0.62 * s or nh < 0.62 * s
+        ):
+            continue
+        return None
+
+    # Reject note stems outside classified rest symbols
+    mask_stem = sc_slice.copy()
+    for rx0, _, rx1, _ in rest_boxes:
+        mask_stem[:, max(0, rx0 - 1) : min(slice_w, rx1 + 2)] = 0
+    for hx0, hx1 in hbar_spans:
+        mask_stem[:, max(0, hx0 - serif_pad) : min(slice_w, hx1 + serif_pad + 1)] = 0
+    min_stem_h = max(4, int(round(1.6 * s)))
+    stem_cols = int(((mask_stem > 0).sum(axis=0) >= min_stem_h).sum())
+    if stem_cols > max(2, int(round(0.25 * s))):
+        return None
+
+    rest_cx = 0.5 * (min(a for a, _ in rest_x_spans) + max(b for _, b in rest_x_spans))
+    xa_eff = xa + eff_x0
+
+    above_y0 = max(0, int(round(y0 - 3.8 * s)))
+    above_y1 = min(h_img, int(round(y0 + 0.25 * s)))
+    if above_y1 > above_y0 + 4:
+        val_ab = _read_isolated_rest_count(
+            gray[above_y0:above_y1, xa_eff:xb],
+            s,
+            is_above=True,
+            staff_line_rel=int(round(y0)) - above_y0,
+            rest_cx_rel=rest_cx,
+            mw=mw,
+            eff_x0=eff_x0,
+            cfg=cfg,
+        )
+        if val_ab is not None:
+            return val_ab
+
+    below_y0 = max(0, int(round(y4 - 0.25 * s)))
+    below_cap = min(y4 + 3.8 * s, system.crop_y1) if system.crop_y1 > y4 else (y4 + 3.8 * s)
+    below_y1 = min(h_img, int(round(below_cap)))
+    if below_y1 > below_y0 + 4:
+        val_bl = _read_isolated_rest_count(
+            gray[below_y0:below_y1, xa_eff:xb],
+            s,
+            is_above=False,
+            staff_line_rel=int(round(y4)) - below_y0,
+            rest_cx_rel=rest_cx,
+            mw=mw,
+            eff_x0=eff_x0,
+            cfg=cfg,
+        )
+        if val_bl is not None:
+            return val_bl
+
+    return None
+
+
 def _analyze_measure_contents(
     gray: np.ndarray,
     bw: np.ndarray,
@@ -2311,11 +2614,37 @@ def _analyze_measure_contents(
     note_count = 0
     is_full_rest_bar = False
 
+    if not has_multibar_rest and not is_cue_rest:
+        gen_cnt = _detect_numbered_rest_in_empty_bar(
+            gray,
+            bw,
+            clean,
+            clean_no_clefs,
+            staff_clean,
+            hollow_boxes,
+            rel_ys,
+            system,
+            xa,
+            xb,
+            ya,
+            cfg,
+        )
+        if gen_cnt is not None:
+            hbar_count_unread = False
+            if gen_cnt >= 2:
+                has_multibar_rest = True
+                multibar_count = gen_cnt
+            else:
+                has_multibar_rest = False
+                multibar_count = 1
+                has_whole_rest = True
+                is_full_rest_bar = True
+
     if has_multibar_rest:
         is_full_rest_bar = True
         trailing_rest_beats = float(beats_per_bar * multibar_count)
         leading_rest_beats = float(beats_per_bar * multibar_count)
-    elif is_cue_rest or hbar_count_unread:
+    elif is_cue_rest or hbar_count_unread or is_full_rest_bar:
         is_full_rest_bar = True
         trailing_rest_beats = float(beats_per_bar)
         leading_rest_beats = float(beats_per_bar)
