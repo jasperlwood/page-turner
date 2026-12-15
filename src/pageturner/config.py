@@ -28,6 +28,21 @@ class Config:
     title_block_max_frac: float = 0.20
     title_to_music_gap_s: float = 1.8
     min_system_gap_s: float = 1.1
+
+    # Page compression to reach a better turn (general rules; see DECISIONS 2026-12-13).
+    # A page that does not fit at normal layout may be stacked by its lines' ink outlines
+    # instead of their crop boxes: first the clearance between the nearest markings of
+    # neighbouring lines is reduced (normal_system_gap_s down to compress_min_gap_frac of it),
+    # then, only if still needed, the whole page is scaled uniformly down to min_scale.
+    normal_system_gap_s: float = 2.4
+    compress_min_gap_frac: float = 0.40
+    compress_ink_threshold: int = 250  # pixels darker than this are ink (and opaque when stacked)
+    compress_ink_hpad_s: float = 0.5  # markings of neighbouring lines keep this sideways margin too
+    penalty_compressed_page: float = -600.0
+    penalty_compressed_final_page: float = -500.0  # cheaper on a movement's / the piece's last page
+    penalty_compress_gap_full: float = -100.0  # at the minimum gap (linear in the gap reduction)
+    penalty_compress_scale_full: float = -200.0  # at min_scale (linear in the scale reduction)
+    compress_report_scale_margin: float = 0.10  # report rest turns lost to the limit by up to this much scale
     system_crop_above_s: float = 4.2
     system_crop_below_s: float = 3.8
 
@@ -50,6 +65,8 @@ class Config:
     multibar_bar_min_width_s: float = 1.15
     multibar_bar_min_height_s: float = 0.40
     multibar_bar_max_height_s: float = 1.25
+    # An H-bar with no readable number must be clearly wider than a whole rest (<= 1.45 s)
+    hbar_unread_min_width_s: float = 2.0
     whole_half_rest_min_width_s: float = 0.65
     whole_half_rest_max_width_s: float = 1.45
     whole_half_rest_min_height_s: float = 0.30
@@ -176,6 +193,19 @@ class Config:
     target_lines_per_page: int = 11
     min_half_line_width_frac: float = 0.14
     min_remainder_width_frac: float = 0.14
+
+    # Scan cleanup & reading limits (general rules, not tuned to any part)
+    scan_speck_gate_per_mp: float = 1500.0  # tiny (<= 4 px) specks per megapixel that mark a dirty scan
+    scan_speck_max_area_s2: float = 0.045  # specks smaller than this x s^2 are removed (a staccato dot is ~0.1 s^2)
+    scan_nominal_staff_space_in: float = 0.0675  # nominal staff space (inches) before staves are found
+    scan_density_min: float = 0.25  # lowest ink density kept after descreening
+    scan_density_max: float = 0.60  # highest density threshold Otsu may choose
+    deskew_min_deg: float = 0.25  # straighten a scan only when tilted at least this much
+    deskew_max_deg: float = 2.0
+    ownership_max_components: int = 20000  # above this, nearby specks are grouped before ownership
+    ownership_page_time_limit_s: float = 45.0  # per-page ownership budget before a one-shot fallback
+    counted_bar_numbers_max_printed_frac: float = 0.25
+    read_meter_at_plain_barlines: bool = True  # also look for meter changes at ordinary barlines  # below this share of printed numbers => "counted"
 
     # Reference / diagnostics
     known_clef_names: tuple[str, ...] = field(

@@ -163,8 +163,13 @@ def verify_bar_counts(
     movements: list[Movement],
     rendered_metrics: list[RenderedLineMetrics] | None = None,
     pages: list[PageImage] | None = None,
+    reading_warnings: list[str] | None = None,
 ) -> list[BarCountCheck]:
     """Independently verify complete, exact-once, in-order bar continuity per movement.
+
+    If `reading_warnings` is given, a disagreement between the two barline readers on an
+    original line is recorded there (a reading guess) instead of stopping the run; the
+    original-vs-output checks below always stay strict.
 
     Enforces:
     - Raw detected multi-bar rest counts on every measure are never silently altered.
@@ -186,11 +191,20 @@ def verify_bar_counts(
         if page_map and sys.orig_page in page_map and not page_map[sys.orig_page].is_title_page:
             ind_bars = _independent_count_system_barlines(page_map[sys.orig_page], sys)
             if len(ind_bars) != len(sys.measures):
-                raise BarCountMismatchError(
+                msg = (
                     f"Independent barline count mismatch in Movement {label} "
                     f"(orig p{sys.orig_page} S{sys.orig_system}): "
                     f"detected_measures={len(sys.measures)} != independent_barlines={len(ind_bars)}"
                 )
+                if reading_warnings is None:
+                    raise BarCountMismatchError(msg)
+                note = (
+                    f"Movement {label} p{sys.orig_page} S{sys.orig_system} (bars {sys.first_bar}-{sys.last_bar}): "
+                    f"the two barline readers disagree ({len(sys.measures)} vs {len(ind_bars)} bars); "
+                    f"kept {len(sys.measures)}. Check this line's bar numbers."
+                )
+                if note not in reading_warnings:
+                    reading_warnings.append(note)
         if sys.trusted_printed_bar_number is not None and sys.first_bar != sys.trusted_printed_bar_number:
             raise BarCountMismatchError(
                 f"Bar anchor mismatch in Movement {label} (p{sys.orig_page} S{sys.orig_system}): "

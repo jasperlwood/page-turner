@@ -10,6 +10,7 @@ import numpy as np
 import pymupdf
 
 from pageturner.barnumbers import BarNumberStyle, draw_missing_bar_numbers, measure_bar_number_style
+from pageturner.compress import CompressFit, ink_outline, least_compression
 from pageturner.config import Config
 from pageturner.integrity import ImageIntegrityError, PastedLineRecord, verify_image_integrity
 from pageturner.models import (
@@ -67,6 +68,8 @@ class _PreparedCrop:
     hdr_foreign_mask: np.ndarray | None = None
     hdr_clear_mask: np.ndarray | None = None
     bridge_line_ys_rel: tuple[float, ...] | None = None
+    bridge_line_ys_start_rel: tuple[float, ...] | None = None
+    bridge_line_ys_end_rel: tuple[float, ...] | None = None
 
 
 def _detect_cut_crossings(
@@ -208,7 +211,13 @@ def _locate_local_staff_ys(
                 refined.append(float(p_row))
                 continue
         refined.append(float(ly))
-    return tuple(refined)
+    shifts = [refined[k] - nominal_ys[k] for k in range(len(refined))]
+    med_shift = float(np.median(shifts))
+    max_dev = max(2.0, 0.14 * max(4.0, float(s)))
+    return tuple(
+        float(nominal_ys[k] + med_shift) if abs(shifts[k] - med_shift) > max_dev else refined[k]
+        for k in range(len(refined))
+    )
 
 
 def _sample_staff_line_profile(
@@ -401,6 +410,13 @@ def _compose_line_crop(
         xa = max(0, int(round(ln.staff_x0 - pad_left)))
         if printed_bn_tuple is not None:
             xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
+        # Owned ink (e.g. a clef on a scan whose staff lines start faint) may begin left of the
+        # padded staff start: widen until the left edge is clear, as the right edge does.
+        min_xa = max(0, xa - max(4, int(round(3.0 * s))))
+        while xa > min_xa and (
+            (src_page.gray[ya:yb, xa] < 200) & (own.owner_map[ya:yb, xa] == local_k)
+        ).any():
+            xa -= 1
         if ln.is_half_left:
             right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
             xb = _extend_half_left_right_edge(
@@ -410,7 +426,7 @@ def _compose_line_crop(
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
             xb = base_xb
-            max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+            max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
             while xb < max_r_ext and (
                 (src_page.gray[ya:yb, xb - 1] < 200)
                 & (own.owner_map[ya:yb, xb - 1] == local_k)
@@ -420,7 +436,7 @@ def _compose_line_crop(
         rel_y0 = ln.line_ys[0] - ya
         rel_y4 = ln.line_ys[4] - ya
         owner_sub = own.owner_map[ya:yb, xa:xb]
-        f_mask = build_foreign_mask(owner_sub, local_k)
+        f_mask = build_foreign_mask(owner_sub, local_k, crop)
         # Also mask any non-owned dark chrome left of opening barline (e.g. close "Violine" label)
         staff_x0_in_crop = ln.staff_x0 - xa
         mask_x = max(0, int(round(staff_x0_in_crop - 0.35 * s)))
@@ -458,7 +474,7 @@ def _compose_line_crop(
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
         music_xb = base_xb
-        max_r_ext = min(src_page.width, base_xb + max(4, int(round(2.5 * s))))
+        max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
         while music_xb < max_r_ext and (
             (src_page.gray[ya:yb, music_xb - 1] < 200)
             & (own.owner_map[ya:yb, music_xb - 1] == local_k)
@@ -482,7 +498,14 @@ def _compose_line_crop(
             unmasked_in_staff > 0
             and sp_dark_in_staff >= max(3, int(round(0.55 * unmasked_in_staff)))
         )
-        outside_dark = dark_rel[:out_r0].any() or dark_rel[out_r1:].any()
+        # Only ink that stays in the crop counts: another staff's ink here is whitened anyway.
+        # Staff-line pixels are not glyph ink either (on scans a line can sit a few px off its fit).
+        kept_dark = (
+            dark_rel
+            & ~allowed
+            & ~build_foreign_mask(own.owner_map[ya:yb, music_xa : music_xa + 1], local_k)[:, 0]
+        )
+        outside_dark = kept_dark[:out_r0].any() or kept_dark[out_r1:].any()
         if tall_barline_edge or (sp_dark_in_staff > 0 and not outside_dark):
             music_xa += 1
         else:
@@ -505,7 +528,9 @@ def _compose_line_crop(
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
     rel_y4 = ln.line_ys[4] - ya
-    music_f_mask = build_foreign_mask(own.owner_map[ya:yb, music_xa:music_xb], local_k)
+    music_f_mask = build_foreign_mask(
+        own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
+    )
     music_crop[music_f_mask] = 255
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
@@ -533,6 +558,23 @@ def _compose_line_crop(
     # Expand vertical bounds if needed so the prepended clef is NEVER clipped at top or bottom
     hdr_min_y = max(0, int(np.floor(hdr_end_ys[0] - 2.35 * s)))
     hdr_max_y = min(hdr_page.height, int(np.ceil(hdr_end_ys[4] + 2.35 * s)))
+    # Owned header ink still touching an edge (a clef on a scan can start left of the found
+    # staff start, or reach further up/down): widen until the edge is clear, within limits.
+    def _owned_dark(y0: int, y1: int, x0: int, x1: int) -> bool:
+        return bool(
+            ((hdr_page.gray[y0:y1, x0:x1] < 200) & (hdr_own.owner_map[y0:y1, x0:x1] == hdr_local_k)).any()
+        )
+
+    ext = max(4, int(round(3.0 * s)))
+    hxa_min = max(0, hxa - ext)
+    while hxa > hxa_min and _owned_dark(hdr_min_y, hdr_max_y, hxa, hxa + 1):
+        hxa -= 1
+    y_min_lim = max(0, hdr_min_y - max(2, int(round(1.0 * s))))
+    while hdr_min_y > y_min_lim and _owned_dark(hdr_min_y, hdr_min_y + 1, hxa, hxb):
+        hdr_min_y -= 1
+    y_max_lim = min(hdr_page.height, hdr_max_y + max(2, int(round(1.0 * s))))
+    while hdr_max_y < y_max_lim and _owned_dark(hdr_max_y - 1, hdr_max_y, hxa, hxb):
+        hdr_max_y += 1
     mh = music_crop.shape[0]
     rel_comb_top = min(0, hdr_min_y - dy_hdr)
     rel_comb_bot = max(mh, hdr_max_y - dy_hdr)
@@ -546,7 +588,9 @@ def _compose_line_crop(
     dst_y1 = dst_y0 + max(0, src_y1 - src_y0)
 
     hdr_patch_raw = hdr_page.gray[src_y0:src_y1, hxa:hxb].copy()
-    hdr_f_sub = build_foreign_mask(hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k)
+    hdr_f_sub = build_foreign_mask(
+        hdr_own.owner_map[src_y0:src_y1, hxa:hxb], hdr_local_k, hdr_page.gray[src_y0:src_y1, hxa:hxb]
+    )
     hdr_patch_raw[hdr_f_sub] = 255
 
     # Erase ONLY hdr_sys's printed bar number / disconnected above-staff text (never touch connected clef curl)
@@ -622,6 +666,8 @@ def _compose_line_crop(
         hdr_foreign_mask=hdr_f_sub,
         hdr_clear_mask=hdr_clear_mask,
         bridge_line_ys_rel=bridge_ys_comb,
+        bridge_line_ys_start_rel=hdr_ys_comb,
+        bridge_line_ys_end_rel=music_ys_comb,
     )
 
 
@@ -671,8 +717,65 @@ def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
         prep.hdr_clear_top_y = max(0, prep.hdr_clear_top_y - y_top)
         if prep.bridge_line_ys_rel is not None:
             prep.bridge_line_ys_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_rel)
+        if prep.bridge_line_ys_start_rel is not None:
+            prep.bridge_line_ys_start_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_start_rel)
+        if prep.bridge_line_ys_end_rel is not None:
+            prep.bridge_line_ys_end_rel = tuple(ly - y_top for ly in prep.bridge_line_ys_end_rel)
 
     return prep
+
+
+def _ink_stack_layout(
+    prepared: list[_PreparedCrop],
+    cfg: Config,
+    style: BarNumberStyle,
+    avail_h_px: float,
+) -> tuple[list[float], CompressFit]:
+    """Line tops (unscaled px from the first line's top) for a page stacked by ink outline.
+
+    Uses the composed crops themselves, plus the box of any bar number that will be added
+    above a line start, so the clearance holds for everything that is drawn.
+    """
+    outlines: list[tuple[np.ndarray, np.ndarray]] = []
+    sx0s = [int(round(prep.sx0_in_crop)) for prep in prepared]
+    origin = max(sx0s)
+    grid_w = origin + max(prep.crop.shape[1] - sx0 for prep, sx0 in zip(prepared, sx0s)) + 1
+    for prep, sx0 in zip(prepared, sx0s):
+        s = prep.ln.staff_space
+        pad = max(1, int(round(cfg.compress_ink_hpad_s * s)))
+        first, last = ink_outline(prep.crop < cfg.compress_ink_threshold, pad)
+        if prep.ln.needs_bar_number:
+            fs = style.font_height_s * s
+            text_w = pymupdf.get_text_length(str(prep.ln.bar_start), fontname=style.fontname, fontsize=fs)
+            bx0 = int(np.floor(prep.sx0_in_crop + style.dx_s * s - 0.2 * s)) - pad
+            bx1 = int(np.ceil(prep.sx0_in_crop + style.dx_s * s + text_w + 0.2 * s)) + pad
+            base_y = prep.rel_y0 - style.dy_above_y0_s * s
+            lo, hi = max(0, bx0), min(len(first), bx1)
+            if hi > lo:
+                first[lo:hi] = np.minimum(first[lo:hi], base_y - 1.05 * fs)
+                last[lo:hi] = np.maximum(last[lo:hi], base_y + 0.3 * fs)
+        top_g = np.full(grid_w, 1.0e7, np.float32)
+        bot_g = np.full(grid_w, -1.0e7, np.float32)
+        shift = origin - sx0
+        top_g[shift : shift + len(first)] = first
+        bot_g[shift : shift + len(last)] = last
+        outlines.append((top_g, bot_g))
+    dists = [
+        max(0.0, float(np.max(outlines[k][1] - outlines[k + 1][0]))) for k in range(len(prepared) - 1)
+    ]
+    s_med = float(np.mean([prep.ln.staff_space for prep in prepared]))
+    fit = least_compression(
+        dists, float(prepared[-1].crop.shape[0]), avail_h_px, cfg.normal_system_gap_s * s_med, cfg
+    )
+    tops = [0.0]
+    for d in dists:
+        tops.append(tops[-1] + d + fit.clearance_px)
+    return tops, fit
+
+
+def _ink_mask_png(gray: np.ndarray, threshold: int) -> bytes:
+    """Soft mask: ink opaque, white transparent, so stacked lines never hide each other."""
+    return _gray_to_png_bytes(np.where(gray < threshold, 255, 0).astype(np.uint8))
 
 
 def _gray_to_png_bytes(gray: np.ndarray) -> bytes:
@@ -760,7 +863,28 @@ def compose_output_pdf(
         min_gap_px = 1.5 if len(prepared) > 1 else 0.0
         min_gaps_total = max(0, len(prepared) - 1) * min_gap_px
         total_scaled_h = sum_raw_h * scale
-        if total_scaled_h + min_gaps_total > avail_h_px:
+        ink_tops: list[float] | None = None
+        page_top_px = cur_y_px
+        if plan.compressed and prepared:
+            # Compressed page: stack by ink outline, least compression measured on the real crops
+            ink_tops, fit = _ink_stack_layout(prepared, cfg, bar_num_style, avail_h_px)
+            if not fit.fits:
+                raise ImageIntegrityError(
+                    f"Output p{plan.output_page}: compressed lines exceed usable height even at the "
+                    f"limits ({fit.scale * 100:.1f}% < {cfg.min_scale * 100:.0f}% with gaps at "
+                    f"{cfg.compress_min_gap_frac * 100:.0f}%)."
+                )
+            scale = fit.scale
+            plan.scale = round(scale, 4)
+            plan.system_gap_px = round(fit.clearance_px, 2)
+            plan.compress_gap_frac = round(fit.gap_frac, 4)
+            plan.scale_reason = (
+                f"{plan.compression_note}; scaled {len(prepared)} lines to {int(round(scale * 100))}%"
+                if scale < 1.0 - 1e-6
+                else ""
+            )
+            total_scaled_h = (ink_tops[-1] + prepared[-1].crop.shape[0]) * scale
+        elif total_scaled_h + min_gaps_total > avail_h_px:
             needed_scale = (avail_h_px - min_gaps_total) / max(1.0, sum_raw_h)
             if needed_scale < cfg.min_scale - 1e-6:
                 raise ImageIntegrityError(
@@ -773,7 +897,9 @@ def compose_output_pdf(
                 plan.scale_reason = "scaled to fit trimmed crops without overlap"
             total_scaled_h = sum_raw_h * scale
 
-        if len(prepared) > 1:
+        if ink_tops is not None:
+            gap_px = plan.system_gap_px * scale
+        elif len(prepared) > 1:
             avail_gap_total = max(min_gaps_total, avail_h_px - total_scaled_h)
             gap_px = max(
                 min_gap_px,
@@ -787,6 +913,8 @@ def compose_output_pdf(
         pending_records: list[PastedLineRecord] = []
         for idx_l, prep in enumerate(prepared):
             ln = prep.ln
+            if ink_tops is not None:
+                cur_y_px = page_top_px + ink_tops[idx_l] * scale
             disp_w = prep.crop.shape[1] * scale
             disp_h = prep.crop.shape[0] * scale
             x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
@@ -800,7 +928,15 @@ def compose_output_pdf(
                 (cur_y_px + disp_h) / px_per_pt_y,
             )
             rect = pymupdf.Rect(*rect_tuple)
-            out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
+            if ink_tops is not None:
+                out_page.insert_image(
+                    rect,
+                    stream=_gray_to_png_bytes(prep.crop),
+                    mask=_ink_mask_png(prep.crop, cfg.compress_ink_threshold),
+                    keep_proportion=True,
+                )
+            else:
+                out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
             rendered_y0_px = cur_y_px + prep.rel_y0 * scale
             line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
 
@@ -842,6 +978,9 @@ def compose_output_pdf(
                     hdr_foreign_mask=prep.hdr_foreign_mask,
                     hdr_clear_mask=prep.hdr_clear_mask,
                     bridge_line_ys_rel=prep.bridge_line_ys_rel,
+                    bridge_line_ys_start_rel=prep.bridge_line_ys_start_rel,
+                    bridge_line_ys_end_rel=prep.bridge_line_ys_end_rel,
+                    ink_stacked=ink_tops is not None,
                 )
             )
 

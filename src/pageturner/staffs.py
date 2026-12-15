@@ -21,20 +21,39 @@ def erase_staff_lines(
     bw_crop: np.ndarray,
     line_ys_rel: tuple[float, ...],
     s: float,
+    *,
+    fit_line_thickness: bool = True,
 ) -> np.ndarray:
-    """Erase horizontal staff lines while preserving crossing stems, notes, and rests."""
+    """Remove horizontal staff lines while preserving symbols crossing them.
+
+    `fit_line_thickness`: widen each line's band over neighbouring rows that are (nearly)
+    full-width ink, so a line thicker than the nominal band leaves no sliver joining symbols on
+    it (bold engraving, heavy scans). Only for crops several staff spaces wide: in a narrow crop
+    a vertical stroke (a barline) fills every row and would be cut."""
     out = bw_crop.copy()
     h, w = out.shape
     probe = max(1, int(round(0.14 * s)))
     half_t = max(1, int(round(0.08 * s)))
+    row_cov = (bw_crop > 0).mean(axis=1) if w > 0 else np.zeros(h)
+    reach = half_t + 2 if (fit_line_thickness and w >= 2.5 * s) else 0
     for ly in line_ys_rel:
         yc = int(round(ly))
         y_top = max(0, yc - half_t)
         y_bot = min(h, yc + half_t + 1)
+        r = y_top - 1
+        while r >= max(0, yc - reach) and row_cov[r] >= 0.6:
+            y_top = r
+            r -= 1
+        r = y_bot
+        while r < min(h, yc + reach + 1) and row_cov[r] >= 0.6:
+            y_bot = r + 1
+            r += 1
         y_above = max(0, y_top - probe)
         y_below = min(h - 1, y_bot + probe - 1)
+        # Only erase column pixels on the staff line where ink does NOT continue above and below
         above_ink = (bw_crop[y_above:y_top, :] > 0).any(axis=0) if y_top > y_above else np.zeros(w, dtype=bool)
         below_ink = (bw_crop[y_bot : y_below + 1, :] > 0).any(axis=0) if y_below >= y_bot else np.zeros(w, dtype=bool)
+        # Erase pixels not anchored both/either strongly above & below
         erase_cols = ~(above_ink | below_ink)
         out[y_top:y_bot, erase_cols] = 0
     return out
@@ -163,12 +182,14 @@ def _fit_five_lines_in_band(
     for py in band_ys:
         if py <= y_max + tol:
             start_candidates.append(py)
-    # Also allow starting one s_est above the 2nd line in case line 0 peak was weak
+    # Also allow starting one or two s_est above the first peak in case line 0 (or lines 0-1)
+    # had weak sharpness on bowed scans / dense notation.
     if len(band_ys) >= 4:
         start_candidates.append(band_ys[0] - s_est)
+        start_candidates.append(band_ys[0] - 2.0 * s_est)
 
     for y0_init in start_candidates:
-        if y0_init < max(0.0, y_min - s_est):
+        if y0_init < max(0.0, y_min - 2.0 * s_est):
             continue
         for s_try in s_candidates:
             grid = [y0_init + k * s_try for k in range(5)]
@@ -182,7 +203,7 @@ def _fit_five_lines_in_band(
                 hi = min(h - 1, int(round(gk + tol * 0.55)))
                 seg = row_dark[lo : hi + 1]
                 local_max = float(np.max(seg))
-                score += float(np.max(sharp[lo : hi + 1]))
+                score += 0.65 * float(np.max(sharp[lo : hi + 1])) + 0.35 * local_max
                 if local_max >= 0.14 * page_w:
                     support_count += 1
                 # Sub-pixel centroid around local max
@@ -198,6 +219,8 @@ def _fit_five_lines_in_band(
             med_d = float(np.median(diffs))
             if np.any(np.abs(diffs - med_d) > max(2.2, cfg.staff_line_uniformity_tol * med_d)):
                 continue
+            if support_count == 5:
+                score += 0.15 * page_w
             score -= 0.45 * page_w * abs(s_try - s_est) / max(1.0, s_est)
             if score > best_score:
                 best_score = score
@@ -321,6 +344,199 @@ def _estimate_system_slope_and_span(
     return (float(slope), float(x0), float(x1))
 
 
+def _faint_lines_continue(
+    gray: np.ndarray,
+    lines: tuple[float, ...],
+    slope: float,
+    x_mid: float,
+    xa: int,
+    xb: int,
+    s: float,
+    direction: int = 1,
+) -> int:
+    """Rightmost x in [xa, xb) up to which >= 3 of 5 lines continue at a light threshold
+    (strips of ~1 s; the first offset is searched within +-0.45 s, then re-fit within +-1 px
+    per strip, following a bowed page); xa - 1 if they do not."""
+    h, w = gray.shape
+    ink = gray < 215
+    step = max(6, int(round(1.0 * s)))
+    cur = 0
+    last_ok = xa - 1 if direction > 0 else xb
+    misses = 0
+    x = xa if direction > 0 else xb - step
+    wide = max(2, int(round(0.45 * s)))
+    first = True
+    while (x + step <= min(xb, w)) if direction > 0 else (x >= max(xa, 0)):
+        best_n, best_dy = -1, cur
+        span = range(cur - wide, cur + wide + 1) if first else range(cur - 1, cur + 2)
+        for dy in span:
+            n = 0
+            for ly in lines:
+                yy = int(round(ly + slope * (x + 0.5 * step - x_mid))) + dy
+                if 1 <= yy < h - 1 and ink[yy - 1 : yy + 2, x : x + step].any(axis=0).mean() >= 0.5:
+                    n += 1
+            if n > best_n or (n == best_n and abs(dy - cur) < abs(best_dy - cur)):
+                best_n, best_dy = n, dy
+        if best_n >= 3:
+            cur = best_dy
+            last_ok = x + step - 1 if direction > 0 else x
+            misses = 0
+            first = False
+        else:
+            misses += 1
+            if misses > 2:
+                break
+        x += step * direction
+    return last_ok
+
+
+def _recover_gap_staves(
+    bw: np.ndarray,
+    row_dark: np.ndarray,
+    s_est: float,
+    staves: list[tuple[tuple[float, float, float, float, float], float, float, float, float]],
+    cfg: Config,
+) -> list[tuple[tuple[float, float, float, float, float], float, float, float, float]]:
+    """Recover bowed/tilted staves sitting in wide vertical gaps where global sharpness fell below 0.11*w."""
+    if not staves:
+        return staves
+    h, w = bw.shape
+    ordered = sorted(staves, key=lambda st: st[0][0])
+    pad = 1.8 * s_est
+    gaps: list[tuple[int, int]] = []
+    if ordered[0][0][0] - pad >= 6.5 * s_est:
+        gaps.append((0, int(round(ordered[0][0][0] - pad))))
+    for a, b in zip(ordered, ordered[1:]):
+        ya = int(round(a[0][4] + pad))
+        yb = int(round(b[0][0] - pad))
+        if yb - ya >= 6.5 * s_est:
+            gaps.append((ya, yb))
+    if (h - ordered[-1][0][4] - pad) >= 6.5 * s_est:
+        gaps.append((int(round(ordered[-1][0][4] + pad)), h))
+    if not gaps:
+        return staves
+
+    med_win = max(9, int(round(0.008 * h)) | 1)
+    bg = median_filter(row_dark, size=med_win)
+    sharp = row_dark - bg
+    min_sharp = 0.045 * w
+    min_tot = 0.14 * w
+    max_merge = max(2, int(round(0.0015 * h)))
+
+    recovered = list(ordered)
+    for ya, yb in gaps:
+        cand = np.where((sharp[ya:yb] > min_sharp) & (row_dark[ya:yb] > min_tot))[0] + ya
+        if len(cand) < 4:
+            continue
+        peaks: list[float] = []
+        grp = [int(cand[0])]
+        for y in cand[1:]:
+            if int(y) - grp[-1] <= max_merge:
+                grp.append(int(y))
+            else:
+                g = np.array(grp, dtype=np.int32)
+                wt = np.maximum(sharp[g], 1.0)
+                peaks.append(float(np.sum(g * wt) / np.sum(wt)))
+                grp = [int(y)]
+        g = np.array(grp, dtype=np.int32)
+        wt = np.maximum(sharp[g], 1.0)
+        peaks.append(float(np.sum(g * wt) / np.sum(wt)))
+
+        bands: list[list[float]] = []
+        cur: list[float] = []
+        for py in peaks:
+            if not cur or (py - cur[-1]) <= 3.2 * s_est:
+                cur.append(py)
+            else:
+                if len(cur) >= 4:
+                    bands.append(cur)
+                cur = [py]
+        if len(cur) >= 4:
+            bands.append(cur)
+
+        for band in bands:
+            lines = _fit_five_lines_in_band(band, row_dark, s_est, w, cfg)
+            if lines is None:
+                continue
+            s_sys = float(np.median(np.diff(lines)))
+            if abs(s_sys - s_est) > 0.12 * s_est:
+                continue
+            tol_r = max(2, int(round(0.22 * s_sys)))
+            line_maxes = [
+                float(np.max(row_dark[max(0, int(round(ly)) - tol_r) : min(h, int(round(ly)) + tol_r + 1)]))
+                for ly in lines
+            ]
+            if min(line_maxes) < 0.16 * w or float(np.median(line_maxes)) < 0.22 * w:
+                continue
+            slope, sx0, sx1 = _estimate_system_slope_and_span(bw, lines, s_sys)
+            if (sx1 - sx0) < 0.45 * w:
+                continue
+            recovered.append((lines, s_sys, sx0, sx1, slope))
+
+    recovered.sort(key=lambda st: st[0][0])
+    return recovered
+
+
+def _drop_crowded_staves(staves: list[tuple], page: PageImage) -> list[tuple]:
+    """Two staves closer than 1.5 s cannot both be real (e.g. a ladder of ledger lines over
+    dense notes passes as five lines): keep the one with the longer span."""
+    if len(staves) < 2:
+        return staves
+    order = sorted(range(len(staves)), key=lambda i: staves[i][0][0])
+    keep = [True] * len(staves)
+    for a, b in zip(order, order[1:]):
+        if not (keep[a] and keep[b]):
+            continue
+        la, sa, xa0, xa1, _ = staves[a]
+        lb, sb, xb0, xb1, _ = staves[b]
+        if lb[0] - la[4] < 1.5 * max(sa, sb):
+            drop = a if (xa1 - xa0) < (xb1 - xb0) else b
+            keep[drop] = False
+            ld = staves[drop][0]
+            page.notes.append(
+                f"dropped a false staff at y={int(ld[0])}-{int(ld[4])} (too close to another; "
+                f"likely ledger lines)"
+            )
+    return [st for i, st in enumerate(staves) if keep[i]]
+
+
+def _extend_short_staff_ends(
+    gray: np.ndarray,
+    staves: list[tuple],
+    page: PageImage,
+) -> list[tuple]:
+    """A staff ending > 4 s short of the page's common right (or left) edge is re-checked with
+    a lighter ink threshold, and extended as far as its lines really continue (faint scans,
+    bowed pages, or lines hidden under dense beams that threw off the straight-line fit)."""
+    if len(staves) < 3:
+        return staves
+    med_x1 = float(np.median([st[3] for st in staves]))
+    med_x0 = float(np.median([st[2] for st in staves]))
+    out = []
+    for lines, s_sys, sx0, sx1, slope in staves:
+        if med_x1 - sx1 > 4.0 * s_sys:
+            x_mid = 0.5 * (sx0 + sx1)
+            new_x1 = _faint_lines_continue(gray, lines, slope, x_mid, int(sx1) + 1, int(med_x1 + 1.0 * s_sys), s_sys)
+            if new_x1 > sx1 + 2.0 * s_sys:
+                note = (
+                    f"staff {len(out) + 1}: faint staff lines followed past x={int(sx1)} to x={new_x1}"
+                )
+                page.notes.append(note)
+                sx1 = float(min(new_x1, med_x1 + 0.5 * s_sys))
+        if sx0 - med_x0 > 4.0 * s_sys:
+            x_mid = 0.5 * (sx0 + sx1)
+            new_x0 = _faint_lines_continue(
+                gray, lines, slope, x_mid, int(med_x0 - 1.0 * s_sys), int(sx0), s_sys, direction=-1
+            )
+            if new_x0 < sx0 - 2.0 * s_sys:
+                page.notes.append(
+                    f"staff {len(out) + 1}: faint staff lines followed back from x={int(sx0)} to x={new_x0}"
+                )
+                sx0 = float(max(new_x0, med_x0 - 0.5 * s_sys))
+        out.append((lines, s_sys, sx0, sx1, slope))
+    return out
+
+
 def detect_systems_on_page(
     page: PageImage,
     global_start_index: int = 0,
@@ -354,11 +570,18 @@ def detect_systems_on_page(
 
     detected_staves: list[tuple[tuple[float, float, float, float, float], float, float, float, float]] = []
     for band in bands:
-        sub_bands: list[list[float]] = [band]
-        if band[-1] - band[0] > 7.5 * s_est and len(band) >= 9:
-            diffs = np.diff(band)
-            split_idx = int(np.argmax(diffs)) + 1
-            sub_bands = [band[:split_idx], band[split_idx:]]
+        sub_bands: list[list[float]] = []
+        queue: list[list[float]] = [band]
+        while queue:
+            sb = queue.pop(0)
+            if sb[-1] - sb[0] > 7.5 * s_est and len(sb) >= 9:
+                diffs = np.diff(sb)
+                split_idx = int(np.argmax(diffs)) + 1
+                if float(diffs[split_idx - 1]) > 1.5 * s_est:
+                    queue.insert(0, sb[split_idx:])
+                    queue.insert(0, sb[:split_idx])
+                    continue
+            sub_bands.append(sb)
 
         for sb in sub_bands:
             if len(sb) < 4:
@@ -376,6 +599,11 @@ def detect_systems_on_page(
         page.is_title_page = True
         page.title_bbox = None
         return []
+
+    detected_staves = _drop_crowded_staves(detected_staves, page)
+    detected_staves = _recover_gap_staves(bw, row_dark, s_est, detected_staves, cfg)
+    detected_staves = _drop_crowded_staves(detected_staves, page)
+    detected_staves = _extend_short_staff_ends(page.gray, detected_staves, page)
 
     systems: list[System] = []
     for idx, (lines, s_sys, sx0, sx1, slope) in enumerate(detected_staves):
@@ -396,7 +624,10 @@ def detect_systems_on_page(
             )
         )
 
-    ownership = compute_page_staff_ownership(page, systems)
+    ownership = compute_page_staff_ownership(page, systems, cfg=cfg)
+    for note in ownership.notes:
+        if note not in page.notes:
+            page.notes.append(note)
     if ownership_out is not None:
         ownership_out[page.page_number] = ownership
     for sys_obj, (ya, yb) in zip(systems, ownership.crop_bounds):

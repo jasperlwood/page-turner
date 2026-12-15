@@ -156,16 +156,19 @@ def quarter_bpm_to_beat_bpm(quarter_bpm: float, ts_label: str) -> float:
     return round(float(quarter_bpm), 2)
 
 
+MM_UNIT_QUARTERS = {"eighth": 0.5, "quarter": 1.0, "dotted-quarter": 1.5, "half": 2.0, "dotted-half": 3.0}
+
+
+def mm_unit_in_quarters(mm_unit: str) -> float:
+    """Length of a metronome unit in quarter notes (eighth = 0.5, dotted-quarter = 1.5, ...)."""
+    return MM_UNIT_QUARTERS.get(mm_unit, 1.0)
+
+
 def metronome_bpm_to_beat_bpm(mm_bpm: float, mm_unit: str, ts_label: str) -> float:
     """Convert a printed metronome marking `(mm_bpm, mm_unit)` into active meter beat-unit BPM."""
-    if mm_unit == "dotted-quarter":
-        q_bpm = float(mm_bpm) * 1.5
-    elif mm_unit == "half":
-        q_bpm = float(mm_bpm) * 2.0
-    elif mm_unit == "beat":
+    if mm_unit == "beat":
         return round(float(mm_bpm), 2)
-    else:
-        q_bpm = float(mm_bpm)
+    q_bpm = float(mm_bpm) * mm_unit_in_quarters(mm_unit)
     return quarter_bpm_to_beat_bpm(q_bpm, ts_label)
 
 
@@ -293,6 +296,107 @@ def _build_tempo_word_template(word: str, font_name: str = "tibo") -> np.ndarray
     return bw[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1].copy()
 
 
+def _read_bpm(crop: np.ndarray, s: float) -> tuple[int | None, float, object]:
+    """Read the BPM number right of '=' (roman, bold or italic digits).
+
+    Fallbacks, in order: digits that touch (one wide blob, e.g. "90") are split at their
+    weakest column; then bold-italic templates are tried as well."""
+    base = dict(
+        staff_space=s,
+        min_digit_h_s=0.45,
+        max_digit_h_s=2.10,
+        min_score=0.54,
+        min_margin=0.02,
+        filter_staff_connected_y=None,
+    )
+    fonts = ("tiro", "tibo", "tiit")
+    res = read_number_from_crop(crop, font_styles=fonts, **base)
+    if res[0] is not None:
+        return res
+    split = _split_touching_digits(crop, s)
+    for img, fs in ((split, fonts), (crop, fonts + ("tibi",)), (split, fonts + ("tibi",))):
+        if img is None:
+            continue
+        r = read_number_from_crop(img, font_styles=fs, **base)
+        if r[0] is not None:
+            return r
+    return res
+
+
+def _split_touching_digits(crop: np.ndarray, s: float) -> np.ndarray | None:
+    """Cut blobs wider than one digit at their weakest columns; None if nothing to cut."""
+    bw = (crop < 160).astype(np.uint8)
+    n, _, st, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+    split = crop.copy()
+    changed = False
+    for lbl in range(1, n):
+        x, y, w, h, _ = [int(v) for v in st[lbl]]
+        # A single digit is at most ~0.8 of its height wide; wider blobs hold several digits.
+        if h < 0.45 * s or w < 1.05 * h:
+            continue
+        n_dig = max(2, int(round(w / (0.62 * h))))
+        prof = bw[y : y + h, x : x + w].sum(axis=0).astype(np.float64)
+        for k in range(1, n_dig):
+            c = int(round(k * w / n_dig))
+            half = int(0.18 * w / n_dig) + 1
+            lo, hi = max(1, c - half), min(w - 1, c + half)
+            if hi <= lo:
+                continue
+            cut = lo + int(np.argmin(prof[lo:hi]))
+            split[y : y + h, x + cut] = 255
+            changed = True
+    return split if changed else None
+
+
+def _note_flag_and_dot(note_patch: np.ndarray, s: float) -> tuple[bool, bool]:
+    """For the note left of '=': (has a flag, has an augmentation dot).
+
+    The dot must be its own small component right of the notehead (a piece of a flag is not
+    a dot); a flag is ink reaching right of the stem in the stem's upper part."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(note_patch, connectivity=8)
+    if n <= 1:
+        return (False, False)
+    main = 1 + int(np.argmax(st[1:, cv2.CC_STAT_HEIGHT]))
+    mx, my, mw, mh, _ = [int(v) for v in st[main]]
+    has_dot = False
+    dmax = max(4, int(round(0.45 * s)))
+    for lbl in range(1, n):
+        if lbl == main:
+            continue
+        x, y, w, h, a = [int(v) for v in st[lbl]]
+        if (
+            2 <= w <= dmax
+            and 2 <= h <= dmax
+            and a >= 3
+            and x >= mx + 0.4 * mw
+            and y + h >= my + 0.5 * mh
+            and abs(w - h) <= max(2, 0.4 * max(w, h))
+        ):
+            has_dot = True
+    comp = (lab[my : my + mh, mx : mx + mw] == main).astype(np.uint8)
+    runs = np.zeros(mw, dtype=np.int32)
+    for c in range(mw):
+        col = comp[:, c]
+        best = cur = 0
+        for v in col:
+            cur = cur + 1 if v else 0
+            best = max(best, cur)
+        runs[c] = best
+    stem_c = int(np.argmax(runs))
+    has_flag = False
+    if runs[stem_c] >= 0.85 * s:
+        ys = np.nonzero(comp[:, stem_c])[0]
+        top = int(ys.min())
+        # Any ink (the flag may be drawn as its own piece) right of the stem's upper part.
+        whole = (note_patch[my : my + mh, mx : min(note_patch.shape[1], mx + mw + int(round(1.2 * s)))] > 0)
+        upper = whole[top : top + max(2, int(round(0.45 * (ys.max() - top)))), :]
+        right = upper[:, min(upper.shape[1], stem_c + 2) :]
+        if right.size and right.any():
+            reach = int(np.nonzero(right.any(axis=0))[0].max()) + 2
+            has_flag = reach >= 0.3 * s
+    return (has_flag, has_dot)
+
+
 def _detect_metronome_mark(
     gray_band: np.ndarray,
     bw_band: np.ndarray,
@@ -346,16 +450,7 @@ def _detect_metronome_mark(
         num_y1 = min(gray_band.shape[0], ey1 + int(round(1.3 * s)))
         if num_x1 - num_x0 < max(8, int(round(0.8 * s))) or num_y1 - num_y0 < 6:
             continue
-        bpm_val, conf, num_bbox = read_number_from_crop(
-            gray_band[num_y0:num_y1, num_x0:num_x1],
-            staff_space=s,
-            min_digit_h_s=0.45,
-            max_digit_h_s=2.10,
-            font_styles=("tiro", "tibo", "tiit"),
-            min_score=0.54,
-            min_margin=0.02,
-            filter_staff_connected_y=None,
-        )
+        bpm_val, conf, num_bbox = _read_bpm(gray_band[num_y0:num_y1, num_x0:num_x1], s)
         if bpm_val is None or num_bbox is None or not (24 <= bpm_val <= 260) or conf < 0.54:
             continue
         if abs((num_y0 + num_bbox.cy) - eq_cy) > 0.65 * s:
@@ -388,25 +483,16 @@ def _detect_metronome_mark(
                     if hw >= max(2, int(round(0.22 * s))) and hh >= max(2, int(round(0.18 * s))):
                         has_hollow = True
                         break
+        has_flag, has_dot = _note_flag_and_dot(note_patch, s)
         if has_hollow:
-            mm_unit = "half"
-        else:
-            # Small circular augmentation dot in the right side of note_patch near the bottom half
-            dot_zone = note_patch[note_patch.shape[0] // 2 :, max(0, note_patch.shape[1] - int(round(1.3 * s))) :]
-            if dot_zone.size > 0:
-                nd, _, dstats, _ = cv2.connectedComponentsWithStats(dot_zone, connectivity=8)
-                for dl in range(1, nd):
-                    _, _, dw, dh, darea = [int(v) for v in dstats[dl]]
-                    if 2 <= dw <= max(4, int(round(0.45 * s))) and 2 <= dh <= max(4, int(round(0.45 * s))) and darea >= 3:
-                        mm_unit = "dotted-quarter"
-                        break
+            mm_unit = "dotted-half" if has_dot else "half"
+        elif has_flag:
+            mm_unit = "eighth"
+        elif has_dot:
+            mm_unit = "dotted-quarter"
 
-        q_bpm = float(bpm_val)
-        if mm_unit == "dotted-quarter":
-            q_bpm = round(float(bpm_val) * 1.5, 1)
-        elif mm_unit == "half":
-            q_bpm = round(float(bpm_val) * 2.0, 1)
-        unit_sym = {"quarter": "q", "dotted-quarter": "q.", "half": "h"}[mm_unit]
+        q_bpm = round(float(bpm_val) * mm_unit_in_quarters(mm_unit), 1)
+        unit_sym = {"eighth": "e", "quarter": "q", "dotted-quarter": "q.", "half": "h", "dotted-half": "h."}[mm_unit]
         return TempoDetection(
             quarter_bpm=q_bpm,
             label=f"MM {unit_sym}={bpm_val}",
@@ -498,12 +584,45 @@ def detect_tempo_in_region(
     current_quarter_bpm: float = 100.0,
     mvt_opening_quarter_bpm: float = 100.0,
 ) -> TempoDetection | None:
-    """Detect metronome mark or tempo heading + modifiers in `[x_start, x_end]` above `system`."""
+    """Detect metronome mark or tempo heading + modifiers in `[x_start, x_end]` above `system`.
+
+    Words are only looked for in the usual band above the staff. A metronome mark (a note,
+    '=' and a number: hard to mistake for anything else) is also looked for higher up, to
+    METRONOME_MAX_UP_S, when the usual band has nothing: marks stacked above fingerings or
+    high notes sit there. The band never reaches into the line above (`prev_system_y_floor`).
+    """
+    max_up_s = 6.2 if is_movement_start else 4.6
+    found = _detect_tempo_in_band(
+        gray, system, x_start, x_end, max_up_s, prev_system_y_floor,
+        current_quarter_bpm, mvt_opening_quarter_bpm, words=True,
+    )
+    if found is None and METRONOME_MAX_UP_S > max_up_s:
+        found = _detect_tempo_in_band(
+            gray, system, x_start, x_end, METRONOME_MAX_UP_S, prev_system_y_floor,
+            current_quarter_bpm, mvt_opening_quarter_bpm, words=False,
+        )
+    return found
+
+
+METRONOME_MAX_UP_S = 8.0
+
+
+def _detect_tempo_in_band(
+    gray: np.ndarray,
+    system: System,
+    x_start: float,
+    x_end: float,
+    max_up_s: float,
+    prev_system_y_floor: float,
+    current_quarter_bpm: float,
+    mvt_opening_quarter_bpm: float,
+    *,
+    words: bool,
+) -> TempoDetection | None:
     h, w = gray.shape
     s = system.staff_space
     y0 = system.line_ys[0]
 
-    max_up_s = 6.2 if is_movement_start else 4.6
     ya = max(int(round(prev_system_y_floor)), max(0, int(round(y0 - max_up_s * s))))
     yb = min(h, int(round(y0 - 0.15 * s)))
     xa = max(0, int(round(x_start)))
@@ -527,6 +646,8 @@ def detect_tempo_in_region(
     mm_det = _detect_metronome_mark(band, bw, s)
     if mm_det is not None:
         return mm_det
+    if not words:
+        return None
 
     # 2. Match word clusters across tight (0.28s) and wide-tracked (0.56s) engraving spacing
     tight_hits = _match_word_clusters(bw, s, dilate_factor_s=0.28, min_score=0.56)

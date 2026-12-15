@@ -356,8 +356,8 @@ def test_auto_mode_scales_down_for_sub4_line_exception(tmp_path: Path) -> None:
     rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_sub4", dpi="auto")
     assert len(rep["pages"]) == 1
     p0 = rep["pages"][0]
-    assert 0.90 <= p0["scale"] < 1.0
-    assert "< 4" in p0["scale_reason"]
+    assert p0["scale"] >= 0.90 and (p0["scale"] < 1.0 or "compression" in p0)  # or closer lines at 100%
+    assert "< 4" in (p0["scale_reason"] or p0["compression"]["note"])
     md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
     assert "## Scaled Pages (< 100%)" in md_text
     assert p0["scale_reason"] in md_text
@@ -412,8 +412,9 @@ def test_manual_mode_impossible_turn_fails_loudly_no_pdf(tmp_path: Path) -> None
     assert list(out_cli.glob("*.pdf")) == []
 
 
-def test_ocr_bar_number_conflict_fails_loudly_no_pdf(tmp_path: Path) -> None:
-    """Round 3 (3): Unexplained printed bar-number conflict fails loudly naming system & bars, no PDF."""
+def test_ocr_bar_number_conflict_is_reported_as_guess(tmp_path: Path) -> None:
+    """Robustness round: one printed bar number that contradicts the count (and is contradicted
+    by the next printed number) is a misread: the run continues and the report names it."""
     pdf_path = tmp_path / "ocr_conflict.pdf"
     # On part1, system 3 (0-based index 2) starts at counted bar 12; print conflicting bar 99 instead.
     engrave_mscx_to_pdf(
@@ -424,10 +425,10 @@ def test_ocr_bar_number_conflict_fails_loudly_no_pdf(tmp_path: Path) -> None:
     )
 
     out_dir = tmp_path / "out_conflict"
-    with pytest.raises(BarCountMismatchError) as exc_info:
-        run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
-    msg = str(exc_info.value)
-    assert "S3" in msg
-    assert "99" in msg
-    assert "12" in msg
-    assert list(out_dir.glob("*.pdf")) == []
+    run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    assert len(list(out_dir.glob("*.pdf"))) == 1
+    report = json.loads(next(out_dir.glob("*_report.json")).read_text())
+    guesses = [g for m in report["reading"]["movements"] for g in m["guesses"]]
+    hit = [g for g in guesses if "S3" in g and "99" in g]
+    assert hit, guesses
+    assert "12" in hit[0]

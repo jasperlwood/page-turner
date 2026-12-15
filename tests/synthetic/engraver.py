@@ -192,8 +192,11 @@ def _draw_measure_contents(
     x1: float,
     y0: float,
     s: float,
+    multibar_numeral: str | None = None,
 ) -> None:
-    """Draw rests, multi-bar rests, notes, beams, and fermatas inside [x0, x1]."""
+    """Draw rests, multi-bar rests, notes, beams, and fermatas inside [x0, x1].
+
+    `multibar_numeral` replaces the count printed over a multi-bar rest ("" prints none)."""
     mw = x1 - x0
     shape = page.new_shape()
 
@@ -208,13 +211,17 @@ def _draw_measure_contents(
         shape.draw_line(pymupdf.Point(bx1, y0 + 1.0 * s), pymupdf.Point(bx1, y0 + 3.0 * s))
         shape.finish(color=(0, 0, 0), fill=(0, 0, 0), width=max(0.8, 0.12 * s))
         shape.commit()
-        page.insert_text(
-            pymupdf.Point(0.5 * (x0 + x1) - 0.45 * s, y0 - 0.75 * s),
-            str(m.multibar_count),
-            fontname="tibo",
-            fontsize=2.45 * s,
-            color=(0, 0, 0),
-        )
+        numeral = str(m.multibar_count) if multibar_numeral is None else multibar_numeral
+        if numeral:
+            # Centre the whole numeral (1 or 2 digits) over the H-bar
+            tw = pymupdf.get_text_length(numeral, fontname="tibo", fontsize=2.45 * s)
+            page.insert_text(
+                pymupdf.Point(0.5 * (x0 + x1) - 0.5 * tw, y0 - 0.75 * s),
+                numeral,
+                fontname="tibo",
+                fontsize=2.45 * s,
+                color=(0, 0, 0),
+            )
         return
 
     if m.is_whole_rest:
@@ -344,12 +351,15 @@ def engrave_mscx_to_pdf(
     add_page_chrome: bool = False,
     skew_deg: float = 0.0,
     override_bar_numbers: dict[int, int] | None = None,
+    multibar_numerals: dict[int, str] | None = None,
 ) -> Path:
     """Engrave an `.mscx` file into a PDF at `out_pdf_path`.
 
     Uses MuseScore CLI if installed; otherwise uses deterministic PyMuPDF vector
     engraving. If `target_dpi` is provided, rasterizes and embeds at that native
     DPI so `--dpi auto` exercises exact resolution independence.
+    `multibar_numerals` maps a multi-bar rest's real count to the numeral drawn over it
+    ("" draws none), to simulate a misread or missing count.
     """
     out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
     mscore = find_musescore_cli()
@@ -361,6 +371,7 @@ def engrave_mscx_to_pdf(
         and skew_deg == 0.0
         and target_dpi is None
         and override_bar_numbers is None
+        and multibar_numerals is None
     ):
         res = subprocess.run(
             [mscore, "-o", str(out_pdf_path), str(mscx_path)],
@@ -526,7 +537,15 @@ def engrave_mscx_to_pdf(
             mx = cx
             for m_i, sm in enumerate(sys_measures):
                 mx_next = staff_x1 if m_i == len(sys_measures) - 1 else (mx + mw)
-                _draw_measure_contents(page, sm, mx, mx_next, y0, s)
+                _draw_measure_contents(
+                    page,
+                    sm,
+                    mx,
+                    mx_next,
+                    y0,
+                    s,
+                    multibar_numeral=(multibar_numerals or {}).get(sm.multibar_count),
+                )
                 if sm.start_repeat:
                     _draw_barline(page, mx, y0, s, "single", start_repeat=True)
                 _draw_barline(

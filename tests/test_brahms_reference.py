@@ -11,16 +11,21 @@ import pytest
 
 from pageturner.cli import run_pipeline
 from pageturner.render import resolve_input_pdf
+from tests.private_pdfs import find_private_pdf
 
 REF_JSON = Path(__file__).parent / "reference" / "brahms_op25_expected_turns.json"
 
 
 def _find_brahms_pdf() -> Path | None:
+    # A private folder may hold several test parts: pick Brahms by name first.
+    by_name = find_private_pdf("brahms")
+    if by_name is not None:
+        return by_name
     try:
         return resolve_input_pdf(
             private_dir=os.environ.get("PAGE_TURNER_PRIVATE_DIR")
         )
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         return None
 
 
