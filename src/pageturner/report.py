@@ -275,6 +275,11 @@ def build_report_data(
                     "combined_rest_beats": t_dict["combined_rest_beats"],
                     "silence_seconds": t_dict["silence_seconds"],
                     "turn_grade": t_dict["turn_grade"],
+                    "mid_line": bool(t.mid_line),
+                    "flags": list(t.flags),
+                    "scale": round(plan.scale, 4),
+                    "scale_reason": plan.scale_reason,
+                    "reason": t.reason,
                     "why_chosen": t.reason,
                     "alternatives": alts_dicts,
                 }
@@ -633,7 +638,7 @@ def format_report_markdown(data: dict) -> str:
     pb_alts = data.get("poor_or_bad_alternatives") or []
     lines.extend(["", "## Poor & Bad Turn Alternatives (±1 Page)"])
     if not pb_alts:
-        lines.append("- None — every non-movement-end turn is graded `good` or `excellent`.")
+        lines.append("- None — every non-movement-end turn is graded `ok`, `good`, or `excellent`.")
     else:
         lines.append(
             "| Turn | Output Page | Cut Bar | Silence / Grade | Best ±1-Page Alternative | Offset | Alt Silence / Grade | Why It Lost |"

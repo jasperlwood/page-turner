@@ -90,6 +90,17 @@
         <span class="muted small">Convention: turning after bar N means the new page starts at bar N+1.</span>
       </div>
 
+      <div id="turnListControls" class="card turn-list-controls">
+        <div class="controls-left">
+          <strong>Turns &amp; Pages</strong>
+          <span id="overridesHint" class="muted small">Auto layout</span>
+        </div>
+        <div class="controls-right">
+          <button id="listUndoBtn" class="btn" type="button" disabled>Undo</button>
+          <button id="resetAutoBtn" class="btn" type="button" disabled>Reset to Auto</button>
+        </div>
+      </div>
+
       <div class="workspace-grid">
         <div id="pagesList" class="pages-list"></div>
 
@@ -101,7 +112,17 @@
             </div>
             <button id="closePanelBtn" class="btn btn-small" type="button">Close</button>
           </div>
+          <form id="panelBarRefForm" class="panel-bar-form hidden">
+            <input
+              id="panelBarRefInput"
+              type="text"
+              placeholder="Or type a bar (e.g. 232, II:18)"
+              autocomplete="off"
+            />
+            <button id="panelBarRefSubmit" class="btn btn-primary btn-small" type="submit">Apply</button>
+          </form>
           <div id="panelActions" class="panel-actions"></div>
+          <div id="topAlternativesBox" class="top-alternatives hidden"></div>
           <div id="candidatesList" class="candidates-list"></div>
         </aside>
       </div>

@@ -180,6 +180,7 @@ def test_midline_fragments_standalone_aligned_with_engraved_clef_key(tmp_path: P
         min_lines_normal_page=4,
         target_lines_per_page=5,
         penalty_mid_line_cut=25.0,
+        penalty_mid_line_short_fragment=0.0,
     )
     plans = plan_pages(pages, systems, movements, cfg=split_cfg)
     out_pdf = tmp_path / "part2_midline_out.pdf"

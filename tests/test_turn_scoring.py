@@ -27,6 +27,7 @@ from pageturner.turns import (
     MinimumLinesPerPageError,
     TurnPlacementError,
     build_turn_candidates,
+    grade_turn,
     plan_pages,
     verify_turns_inside_silence,
 )
@@ -1151,8 +1152,8 @@ def test_tempo_words_modifiers_and_seconds_grading(tmp_path: Path) -> None:
     assert rep_slow["turns"][0]["silence_seconds"] >= 8.0
 
     assert rep_fast["tempo_sections"][0]["tempo_bpm"] == pytest.approx(176.0, abs=1.0)
-    assert rep_fast["turns"][0]["turn_grade"] == "poor"
-    assert rep_fast["turns"][0]["silence_seconds"] < 4.5
+    assert rep_fast["turns"][0]["turn_grade"] == "ok"
+    assert 2.0 <= rep_fast["turns"][0]["silence_seconds"] < 3.0
 
     # Printed metronome mark (`q = 60`) takes precedence
     pdf_mm = tmp_path / "metronome_60.pdf"
@@ -1410,7 +1411,9 @@ def test_dp_diagnostics_and_poor_or_bad_alternatives_reported(tmp_path: Path) ->
     specs[8][3] = {"kind": "short_rest"}
 
     pdf_path = tmp_path / "dp_diag_poor_bad.pdf"
-    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+    _render_vector_score_pdf(
+        pdf_path, specs, systems_per_page=8, time_sig="4/4", system_tempos={0: "Presto"}
+    )
 
     rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_dp_diag", dpi="auto")
     diag = rep["dp_diagnostics"]
@@ -1511,3 +1514,112 @@ def test_avoids_single_bar_orphan_line_when_better_turn_exists_earlier(tmp_path:
     rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_no_orphan", dpi="auto")
     assert rep["turns"][0]["cut_after_bar"] == 28
     assert rep["turns"][0]["mid_line"] is False
+
+
+def test_grade_turn_five_tier_boundaries_and_hazard_override(tmp_path: Path) -> None:
+    """5-tier grade boundaries at 1, 2, 3, and 5 s, plus hazard overrides on multi-second rests."""
+    cfg = Config()
+    cases = [
+        (0.0, "bad", 0),
+        (0.99, "bad", 0),
+        (1.0, "poor", 1),
+        (1.99, "poor", 1),
+        (2.0, "ok", 2),
+        (2.99, "ok", 2),
+        (3.0, "good", 3),
+        (4.99, "good", 3),
+        (5.0, "excellent", 4),
+        (9.5, "excellent", 4),
+    ]
+    for secs, exp_lbl, exp_rank in cases:
+        lbl, rank = grade_turn(
+            secs,
+            is_mvt_end=False,
+            is_piece_end=False,
+            slur_cross=False,
+            pickup_end=False,
+            has_fermata=False,
+            cfg=cfg,
+            combined_beats=2.0,
+            beats_per_bar=4.0,
+        )
+        assert (lbl, rank) == (exp_lbl, exp_rank), secs
+
+    # A 4.0s rest with a slur crossing or pickup is lowered for the hazard, not rest length
+    assert grade_turn(
+        4.0,
+        is_mvt_end=False,
+        is_piece_end=False,
+        slur_cross=True,
+        pickup_end=False,
+        has_fermata=False,
+        cfg=cfg,
+        combined_beats=6.0,
+        beats_per_bar=4.0,
+    ) == ("bad", 0)
+
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(12)]
+    specs[5][2] = {"kind": "low_pickup"}
+    specs[5][3] = {"kind": "whole_rest"}
+    specs[6][0] = {"kind": "whole_rest"}
+    pdf_path = tmp_path / "hazard_multibar.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+    _, systems, movements = _analyze_score(pdf_path)
+    cands = build_turn_candidates(systems, movements, cfg)
+    c_pick = next(c for c in cands if c.cut_after_bar == 23)
+    assert c_pick.silence_seconds >= 4.5
+    assert c_pick.turn_grade == "bad"
+    assert "pickup" in c_pick.reason.lower()
+
+
+def test_avoids_mid_line_short_rest_two_bar_fragment(tmp_path: Path) -> None:
+    """Mid-line cut on a very short rest leaving a 2-bar fragment is avoided when a full-line turn exists."""
+    # Capacity is 9 lines. Line 9 bar 2 (bar 34, 2 bars on line) has a tiny 1-beat short_rest.
+    # Line 8 bar 4 (bar 32, full line) has an equal short_rest without leaving a 2-bar mid-line fragment.
+    specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(15)]
+    specs[7][3] = {"kind": "short_rest"}   # bar 32: full line (line 8)
+    specs[8][1] = {"kind": "short_rest"}   # bar 34: 2-bar mid-line fragment on line 9
+
+    pdf_path = tmp_path / "avoid_2bar_fragment.pdf"
+    _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
+
+    _, systems, movements = _analyze_score(pdf_path)
+    cands = build_turn_candidates(systems, movements, Config())
+    c34 = next(c for c in cands if c.cut_after_bar == 34)
+    assert c34.is_fragment_mid_line is True
+
+    rep = run_pipeline(pdf_path, out_dir=tmp_path / "out_no_2bar_frag", dpi="auto")
+    assert rep["turns"][0]["cut_after_bar"] != 34
+
+
+def test_weak_turn_merges_with_next_page_at_90_pct_and_prefers_fuller_pages(tmp_path: Path) -> None:
+    """Weak-turn pages merge forward at >=90% when turns improve, and equal quality prefers fuller pages."""
+    # 14 systems total: line 5 has a weak short_rest ('bad'), line 10 (fits at ~93% >= 90%) has a 2-bar
+    # rest ('good'), lines 11..14 finish the piece. Rather than accepting the weak turn at bar 20 (3 pages),
+    # planner merges page 1+2 at >= 90% so the turn moves further on to bar 40 (2 fuller pages).
+    specs_merge = [[{"kind": "busy"} for _ in range(4)] for _ in range(14)]
+    specs_merge[4][3] = {"kind": "short_rest"}   # bar 20: very weak 1b rest (bad)
+    specs_merge[9][2] = {"kind": "whole_rest"}   # bars 39-40: 4.8s good rest (line 10, >= 90% merge)
+    specs_merge[9][3] = {"kind": "whole_rest"}
+
+    pdf_merge = tmp_path / "merge_weak_page.pdf"
+    _render_vector_score_pdf(pdf_merge, specs_merge, systems_per_page=8, time_sig="4/4")
+    rep_merge = run_pipeline(pdf_merge, out_dir=tmp_path / "out_merge_weak", dpi="auto")
+    assert rep_merge["output_pages"] == 2
+    assert rep_merge["turns"][0]["cut_after_bar"] == 40
+    assert rep_merge["turns"][0]["turn_grade"] == "good"
+    assert rep_merge["min_observed_scale"] >= 0.90
+
+    # Equal-quality turns at line 5 (short page) vs line 9 (full page): prefers fuller page (9 lines).
+    specs_full = [[{"kind": "busy"} for _ in range(4)] for _ in range(15)]
+    specs_full[4][2] = {"kind": "whole_rest"}
+    specs_full[4][3] = {"kind": "whole_rest"}  # bar 20: 4.8s good on line 5
+    specs_full[8][2] = {"kind": "whole_rest"}
+    specs_full[8][3] = {"kind": "whole_rest"}  # bar 36: 4.8s good on full line 9
+
+    pdf_full = tmp_path / "prefer_fuller_equal.pdf"
+    _render_vector_score_pdf(pdf_full, specs_full, systems_per_page=8, time_sig="4/4")
+    rep_full = run_pipeline(pdf_full, out_dir=tmp_path / "out_prefer_full", dpi="auto")
+    assert rep_full["output_pages"] == 2
+    assert rep_full["pages"][0]["line_count"] == 9
+    assert rep_full["turns"][0]["cut_after_bar"] == 36

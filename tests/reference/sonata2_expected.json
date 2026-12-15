@@ -1,8 +1,8 @@
 {
   "piece": "Sonata 2, violin part",
   "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
-  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score",
-  "output_pages": 13,
+  "generated": "2026-12-15 from web-ui auto mode (dpi auto, min scale 90%); verified against printed score and previous wip-staffline-fix reference",
+  "output_pages": 12,
   "movements": [
     {
       "label": "I",
@@ -99,10 +99,10 @@
     {
       "movement": "I",
       "orig_page": 3,
-      "orig_system": 5,
-      "cut_after_bar": 138,
-      "next_start_bar": 139,
-      "mid_line": true
+      "orig_system": 6,
+      "cut_after_bar": 144,
+      "next_start_bar": 145,
+      "mid_line": false
     },
     {
       "movement": "I",
@@ -156,16 +156,8 @@
       "movement": "II",
       "orig_page": 8,
       "orig_system": 8,
-      "cut_after_bar": 81,
-      "next_start_bar": 82,
-      "mid_line": true
-    },
-    {
-      "movement": "II",
-      "orig_page": 9,
-      "orig_system": 4,
-      "cut_after_bar": 115,
-      "next_start_bar": 116,
+      "cut_after_bar": 87,
+      "next_start_bar": 88,
       "mid_line": false
     },
     {

@@ -149,20 +149,23 @@ def grade_turn(
     """Grade turn quality from approximate silence duration in seconds (and full-bar rest check).
 
     Returns `(grade_label, grade_rank)` where:
-      - `"excellent"` (3): piece/movement end, `>= 8.0s`, or fermata with `>= 1.8s`
-      - `"good"` (2): clean silence `>= 4.5s` (~2 bars of moderate 4/4)
-      - `"poor"` (1): clean silence `>= 1.8s`, at least one full bar of rest (`combined_beats >= beats_per_bar`), or bare fermata
-      - `"bad"` (0): less than a full bar & `< 1.8s` (including sub-beat rests), pickup in last beat, or slur crossing
+      - `"excellent"` (4): piece/movement end, `>= 5.0s`, or fermata with `>= 2.0s`
+      - `"good"` (3): clean silence `>= 3.0s` to `< 5.0s`
+      - `"ok"` (2): clean silence `>= 2.0s` to `< 3.0s`
+      - `"poor"` (1): clean silence `>= 1.0s` to `< 2.0s`, at least one full bar of rest (`combined_beats >= beats_per_bar`), or bare fermata
+      - `"bad"` (0): under `1.0s` (and not full-bar rest), pickup in last beat, or slur crossing
     """
     if is_piece_end or is_mvt_end:
-        return ("excellent", 3)
+        return ("excellent", 4)
     if not slur_cross and not pickup_end:
         if silence_seconds >= cfg.excellent_turn_min_seconds:
-            return ("excellent", 3)
-        if has_fermata and silence_seconds >= cfg.poor_turn_min_seconds:
-            return ("excellent", 3)
+            return ("excellent", 4)
+        if has_fermata and silence_seconds >= cfg.ok_turn_min_seconds:
+            return ("excellent", 4)
         if silence_seconds >= cfg.good_turn_min_seconds:
-            return ("good", 2)
+            return ("good", 3)
+        if silence_seconds >= cfg.ok_turn_min_seconds:
+            return ("ok", 2)
         is_full_bar_or_more = bool(combined_beats >= max(1.5, float(beats_per_bar) - 0.05))
         if silence_seconds >= cfg.poor_turn_min_seconds or is_full_bar_or_more or has_fermata:
             return ("poor", 1)
@@ -183,7 +186,7 @@ def _measure_turn_score(
     silence_secs_override: float | None = None,
     is_single_bar_orphan: bool = False,
 ) -> tuple[float, str, tuple[str, ...], float, float, float, float, str, int, bool]:
-    """Compute shape- and seconds-based turn score and grade (`bad`/`poor`/`good`/`excellent`)."""
+    """Compute shape- and seconds-based turn score and grade (`bad`/`poor`/`ok`/`good`/`excellent`)."""
     reasons: list[str] = []
     flags: list[str] = []
     score = 0.0
@@ -292,10 +295,33 @@ def _measure_turn_score(
                     f"~{silence_secs:.1f}s rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
                 )
                 flags.append("combined_rest")
+        elif silence_secs >= cfg.ok_turn_min_seconds:
+            frac = (silence_secs - cfg.ok_turn_min_seconds) / max(
+                0.1, cfg.good_turn_min_seconds - cfg.ok_turn_min_seconds
+            )
+            score += cfg.score_grade_ok_base + frac * (
+                cfg.score_grade_ok_top - cfg.score_grade_ok_base
+            )
+            if has_adjacent_full_bar:
+                score += cfg.score_full_bar_rest_bonus
+            if m.is_cue_rest and lead_beats < 0.5:
+                reasons.append(f"cue rest bar (~{silence_secs:.1f}s)")
+                flags.append("cue_rest")
+            elif m.has_whole_rest and lead_beats < 0.5:
+                reasons.append(f"whole rest (~{silence_secs:.1f}s, {combined_beats:.1f}b)")
+                flags.append("whole_rest")
+            elif trail_beats < 0.5 and lead_beats >= 2.0:
+                reasons.append(f"next page starts with ~{silence_secs:.1f}s rest ({lead_beats:.1f}b)")
+                flags.append("starts_with_rest")
+            else:
+                reasons.append(
+                    f"~{silence_secs:.1f}s rest ({combined_beats:.1f}b: {trail_beats:.1f} end + {lead_beats:.1f} start)"
+                )
+                flags.append("combined_rest")
         elif silence_secs >= cfg.poor_turn_min_seconds or grade_rank >= 1:
             if silence_secs >= cfg.poor_turn_min_seconds:
                 frac = (silence_secs - cfg.poor_turn_min_seconds) / max(
-                    0.1, cfg.good_turn_min_seconds - cfg.poor_turn_min_seconds
+                    0.1, cfg.ok_turn_min_seconds - cfg.poor_turn_min_seconds
                 )
                 score += cfg.score_grade_poor_base + frac * (
                     cfg.score_grade_poor_top - cfg.score_grade_poor_base
@@ -495,8 +521,16 @@ def build_turn_candidates(
                 or (next_m is not None and next_m.movement_index != sys.movement_index)
             )
         )
+        left_bars = sum(mm.bar_span for mm in sys.measures[: m_idx + 1])
+        right_bars = sum(mm.bar_span for mm in sys.measures[m_idx + 1 :])
         is_single_bar_orphan = bool(
             mid_line and not is_piece_end and not is_mvt_end and m_idx == 0 and m.bar_span == 1
+        )
+        is_fragment_mid_line = bool(
+            mid_line
+            and not is_piece_end
+            and not is_mvt_end
+            and (left_bars <= 2 or right_bars <= 2)
         )
         comb_ov, tr_ov, ld_ov, secs_ov = _contiguous_rest_stats(flat_measures, fm_i)
         (
@@ -526,7 +560,7 @@ def build_turn_candidates(
         )
         if is_piece_end:
             grade_lbl = "excellent"
-            grade_rank = 3
+            grade_rank = 4
         is_multi_bar = bool(m.has_multibar_rest and m.multibar_count >= 2) or (
             (m.is_full_rest_bar or m.has_whole_rest or m.is_cue_rest)
             and prev_m is not None
@@ -550,7 +584,7 @@ def build_turn_candidates(
             is_piece_end
             or is_mvt_end
             or is_req
-            or (grade_rank >= 2 and not next_starts_note_then_rest)
+            or (grade_rank >= 3 and not next_starts_note_then_rest)
         )
         matched_bl = min(
             sys.barlines,
@@ -598,6 +632,7 @@ def build_turn_candidates(
                 tempo_bpm=float(getattr(m, "tempo_bpm", cfg.default_tempo_bpm) or cfg.default_tempo_bpm),
                 next_starts_note_then_rest=next_starts_note_then_rest,
                 is_single_bar_orphan=is_single_bar_orphan,
+                is_fragment_mid_line=is_fragment_mid_line,
             )
         )
 
@@ -989,7 +1024,9 @@ def _run_dp_pass(
     full_lines_100: list[int] = [0] * n_c
     effective_full_100: list[int] = [0] * n_c
     best_full_grade_100_at: list[int] = [-1] * n_c
+    best_full_secs_100_at: list[float] = [0.0] * n_c
     best_grade_by_lines_100: list[dict[int, int]] = [{} for _ in range(n_c)]
+    best_secs_by_lines_100: list[dict[int, float]] = [{} for _ in range(n_c)]
 
     for ii in range(n_c - 1):
         cs = candidates[ii]
@@ -1020,8 +1057,12 @@ def _run_dp_pass(
                 if 0 < rem_after < cfg.min_lines_without_scaling:
                     continue
                 g_map = best_grade_by_lines_100[ii]
+                s_map = best_secs_by_lines_100[ii]
                 if ck.grade_rank > g_map.get(n_l, -1):
                     g_map[n_l] = ck.grade_rank
+                    s_map[n_l] = ck.silence_seconds
+                elif ck.grade_rank == g_map.get(n_l, -1) and ck.silence_seconds > s_map.get(n_l, 0.0):
+                    s_map[n_l] = ck.silence_seconds
 
         raw_full = full_lines_100[ii] if full_lines_100[ii] > 0 else min(rem_ii, cfg.min_lines_without_scaling)
         if rem_ii > raw_full and (rem_ii - raw_full) < cfg.min_lines_without_scaling:
@@ -1031,10 +1072,20 @@ def _run_dp_pass(
         eff_val = max(1, eff)
         effective_full_100[ii] = eff_val
         half_cut = int(cfg.half_empty_max_frac * eff_val)
-        best_full_grade_100_at[ii] = max(
+        best_full_gr = max(
             (gr for l2, gr in best_grade_by_lines_100[ii].items() if l2 > half_cut),
             default=-1,
         )
+        best_full_grade_100_at[ii] = best_full_gr
+        if best_full_gr >= 0:
+            best_full_secs_100_at[ii] = max(
+                (
+                    best_secs_by_lines_100[ii].get(l2, 0.0)
+                    for l2, gr in best_grade_by_lines_100[ii].items()
+                    if l2 > half_cut and gr == best_full_gr
+                ),
+                default=0.0,
+            )
 
     best_any_grade_100_at: list[int] = [
         max(g_map.values(), default=-1) for g_map in best_grade_by_lines_100
@@ -1043,6 +1094,15 @@ def _run_dp_pass(
     def _real_rest(c: TurnCandidate) -> bool:
         return c.is_movement_end or (
             c.grade_rank >= 1 and c.combined_rest_beats >= cfg.min_acceptable_rest_beats
+        )
+
+    def _is_very_short_rest(c: TurnCandidate) -> bool:
+        return bool(
+            c.grade_rank == 0
+            or (
+                c.combined_rest_beats < cfg.min_acceptable_rest_beats
+                and c.silence_seconds < cfg.poor_turn_min_seconds
+            )
         )
 
     def _score_compressed(
@@ -1071,7 +1131,7 @@ def _run_dp_pass(
         start_rest = i > 0 and _real_rest(c_start)
         end_rest = (not is_final) and _real_rest(c_end)
         justified = (end_rest and c_end.grade_rank > best_full_grade_100_at[i]) or (
-            start_rest and best_any_grade_100_at[i] < 2
+            start_rest and best_any_grade_100_at[i] < 3
         )
         if not justified and not bypass_rules:
             return (None, None)
@@ -1094,17 +1154,28 @@ def _run_dp_pass(
             if (not bypass_rules and not is_final and c_end.is_single_bar_orphan)
             else 0.0
         )
+        frag_pen = (
+            cfg.penalty_mid_line_short_fragment
+            if (
+                not bypass_rules
+                and not is_final
+                and c_end.mid_line
+                and c_end.is_fragment_mid_line
+                and _is_very_short_rest(c_end)
+            )
+            else 0.0
+        )
         fill_bonus = cfg.page_fill_bonus_per_line * min(n_lines, cfg.target_lines_per_page)
         turn_reward = 0.0 if c_end.is_piece_end else c_end.score
         return (
-            turn_reward + orphan_pen + stub_pen + comp_pen + fill_bonus + cfg.penalty_page_count,
+            turn_reward + orphan_pen + frag_pen + stub_pen + comp_pen + fill_bonus + cfg.penalty_page_count,
             cf,
         )
 
     def _has_valid_100_split(i: int, j: int) -> bool:
         cs, ce = candidates[i], candidates[j]
         for kk in range(i + 1, j):
-            if kk in forbidden_set or candidates[kk].grade_rank < 1:
+            if kk in forbidden_set or candidates[kk].grade_rank < 3:
                 continue
             f1, s1, _, n1 = _span_fit_fast(cs, candidates[kk])
             if n1 < cfg.min_lines_without_scaling or not f1 or s1 < 1.0 - 1e-6:
@@ -1145,6 +1216,15 @@ def _run_dp_pass(
             return None
 
         page_ok_shrink = next_page_num in ok_shrink_pages
+        eff_full = effective_full_100[i]
+        empty_lines = max(0, eff_full - n_lines)
+        very_short_mid = bool(
+            not bypass_rules
+            and not c_end.is_piece_end
+            and not c_end.is_movement_end
+            and c_end.mid_line
+            and _is_very_short_rest(c_end)
+        )
         short_pen = 0.0
         if (
             not c_end.is_piece_end
@@ -1152,8 +1232,8 @@ def _run_dp_pass(
             and not bypass_rules
             and scale >= 1.0 - 1e-6
         ):
-            eff_full = effective_full_100[i]
-            empty_lines = max(0, eff_full - n_lines)
+            if very_short_mid and empty_lines >= 2 and best_full_grade_100_at[i] >= c_end.grade_rank:
+                return None
             # Short / half-empty pages (including 4-line pages!) are allowed ONLY when
             # no "good" turn is reachable on a fuller page AND the shorter page improves
             # the turn by at least one whole grade over all fuller pages.
@@ -1163,11 +1243,13 @@ def _run_dp_pass(
                     (gr for l2, gr in g_map.items() if l2 > n_lines),
                     default=-1,
                 )
-                if best_fuller_grade >= 2:
+                if best_fuller_grade >= 3:
                     return None
                 if best_fuller_grade >= 0 and c_end.grade_rank < best_fuller_grade + 1:
                     return None
             short_pen = _empty_line_cost(empty_lines)
+            if empty_lines >= 3 and best_full_grade_100_at[i] >= c_end.grade_rank and c_end.grade_rank < 4:
+                short_pen -= 40.0 * (empty_lines - 2)
 
         stub_pen = 0.0 if bypass_rules else _fast_stub_penalty(c_start, c_end, n_lines)
 
@@ -1179,7 +1261,7 @@ def _run_dp_pass(
             else:
                 has_interior_rest = any(
                     k not in forbidden_set
-                    and (candidates[k].grade_rank >= 2 or candidates[k].is_good_rest_turn)
+                    and (candidates[k].grade_rank >= 3 or candidates[k].is_good_rest_turn)
                     and not candidates[k].is_piece_end
                     for k in range(i + 1, j)
                 )
@@ -1192,11 +1274,17 @@ def _run_dp_pass(
                             return None
                 elif not bypass_rules:
                     # Allow shrinking slightly below 100% whenever full 100% pages have only
-                    # poor/bad turns (< "good") AND shrinking improves the turn by >= 1 whole grade.
+                    # ok/poor/bad turns (< "good") AND shrinking improves the turn by >= 1 whole grade,
+                    # or merges past an "ok"/"poor" turn to a meaningfully longer rest (>= +1.0s).
                     full_gr = best_full_grade_100_at[i]
+                    better_ok_or_poor = (
+                        full_gr in (1, 2)
+                        and c_end.grade_rank == full_gr
+                        and c_end.silence_seconds >= best_full_secs_100_at[i] + 1.0
+                    )
                     if (
-                        full_gr >= 2
-                        or c_end.grade_rank < max(1, full_gr + 1)
+                        full_gr >= 3
+                        or (c_end.grade_rank < max(1, full_gr + 1) and not better_ok_or_poor)
                         or n_lines < cfg.min_lines_without_scaling
                     ):
                         return None
@@ -1217,10 +1305,16 @@ def _run_dp_pass(
             )
             else 0.0
         )
+        frag_pen = (
+            cfg.penalty_mid_line_short_fragment
+            if (very_short_mid and c_end.is_fragment_mid_line)
+            else 0.0
+        )
         turn_reward = 0.0 if c_end.is_piece_end else c_end.score
         return (
             turn_reward
             + orphan_pen
+            + frag_pen
             + short_pen
             + stub_pen
             + scale_pen
@@ -1946,12 +2040,20 @@ def _turn_quality(candidates: list[TurnCandidate], path: list[int]) -> tuple[int
 
 
 def _turns_better(candidates: list[TurnCandidate], path_b: list[int], path_a: list[int]) -> bool:
-    """True when plan B has fewer no-rest turns, or as many and a higher summed turn score."""
+    """True when plan B has fewer no-rest turns, or as many with fewer pages at >= mean score (or higher sum on equal pages)."""
     if path_b == path_a:
         return False
     bad_b, sum_b = _turn_quality(candidates, path_b)
     bad_a, sum_a = _turn_quality(candidates, path_a)
-    return bad_b < bad_a or (bad_b == bad_a and sum_b > sum_a + 1e-6)
+    if bad_b != bad_a:
+        return bad_b < bad_a
+    if len(path_b) < len(path_a):
+        mean_b = sum_b / float(max(1, len(path_b) - 2))
+        mean_a = sum_a / float(max(1, len(path_a) - 2))
+        return mean_b >= mean_a - 1e-6
+    if len(path_b) == len(path_a):
+        return sum_b > sum_a + 1e-6
+    return False
 
 
 def _compression_fallbacks(
@@ -2186,7 +2288,7 @@ def _make_movement_end_candidate(
         flags=("movement_end",),
         silence_seconds=float(end_m.trailing_rest_beats) * 60.0 / max(20.0, float(getattr(end_m, "tempo_bpm", 100.0))),
         turn_grade="excellent",
-        grade_rank=3,
+        grade_rank=4,
         tempo_bpm=float(getattr(end_m, "tempo_bpm", 100.0)),
     )
 

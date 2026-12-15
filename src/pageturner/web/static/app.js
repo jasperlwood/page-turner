@@ -5,6 +5,7 @@
     selectedFile: null,
     session: null,
     activePage: null,
+    panelMode: "fix",
     renderRev: 0,
   };
 
@@ -12,6 +13,9 @@
     fileBadge: document.getElementById("fileBadge"),
     toolbar: document.getElementById("toolbar"),
     undoBtn: document.getElementById("undoBtn"),
+    listUndoBtn: document.getElementById("listUndoBtn"),
+    resetAutoBtn: document.getElementById("resetAutoBtn"),
+    overridesHint: document.getElementById("overridesHint"),
     saveSidecarBtn: document.getElementById("saveSidecarBtn"),
     loadSidecarInput: document.getElementById("loadSidecarInput"),
     downloadPdfBtn: document.getElementById("downloadPdfBtn"),
@@ -40,7 +44,10 @@
     candidatesPanel: document.getElementById("candidatesPanel"),
     panelTitle: document.getElementById("panelTitle"),
     panelSubtitle: document.getElementById("panelSubtitle"),
+    panelBarRefForm: document.getElementById("panelBarRefForm"),
+    panelBarRefInput: document.getElementById("panelBarRefInput"),
     panelActions: document.getElementById("panelActions"),
+    topAlternativesBox: document.getElementById("topAlternativesBox"),
     candidatesList: document.getElementById("candidatesList"),
     closePanelBtn: document.getElementById("closePanelBtn"),
     loadingOverlay: document.getElementById("loadingOverlay"),
@@ -73,11 +80,19 @@
           btn.textContent = `Movement ${item.movement_label}, bar ${item.bar} (${item.bar_ref})`;
         }
         btn.addEventListener("click", () => {
-          applyFix({
-            movement_index: item.movement_index,
-            bar: item.bar,
-            replace_page: state.activePage,
-          });
+          if (state.panelMode === "replan" && state.activePage !== null) {
+            replanFromPage({
+              page: state.activePage,
+              movement_index: item.movement_index,
+              bar: item.bar,
+            });
+          } else {
+            applyFix({
+              movement_index: item.movement_index,
+              bar: item.bar,
+              replace_page: state.activePage,
+            });
+          }
         });
         els.feedbackActions.appendChild(btn);
       });
@@ -125,8 +140,27 @@
     els.fileBadge.textContent = sess.filename;
     els.fileBadge.classList.remove("hidden");
 
-    els.undoBtn.disabled = !sess.can_undo;
-    els.undoBtn.textContent = sess.undo_steps > 0 ? `Undo (${sess.undo_steps})` : "Undo";
+    const undoLabel = sess.undo_steps > 0 ? `Undo (${sess.undo_steps})` : "Undo";
+    [els.undoBtn, els.listUndoBtn].forEach((b) => {
+      if (!b) return;
+      b.disabled = !sess.can_undo;
+      b.textContent = undoLabel;
+    });
+    const fixedCnt = (sess.fixed_turns || []).length;
+    const noTurnCnt = (sess.forbidden_turns || []).length;
+    if (els.resetAutoBtn) {
+      els.resetAutoBtn.disabled = !sess.has_overrides;
+    }
+    if (els.overridesHint) {
+      if (!sess.has_overrides) {
+        els.overridesHint.textContent = "Auto layout";
+      } else {
+        const parts = [];
+        if (fixedCnt) parts.push(`${fixedCnt} locked`);
+        if (noTurnCnt) parts.push(`${noTurnCnt} removed`);
+        els.overridesHint.textContent = parts.join(" · ") || "Modified layout";
+      }
+    }
 
     if (sess.bar_count_ok) {
       els.downloadPdfBtn.classList.remove("disabled");
@@ -168,7 +202,21 @@
 
       const head = document.createElement("div");
       head.className = "page-card-head";
-      head.innerHTML = `<span>Page ${p.output_page} · ${p.line_count} lines · ${p.scale_pct}%</span><span class="muted">${p.bar_span}</span>`;
+      const headLeft = document.createElement("div");
+      headLeft.className = "page-card-head-left";
+      headLeft.innerHTML = `<span>Page ${p.output_page} · ${p.line_count} lines · ${p.scale_pct}%</span><span class="muted small">${p.bar_span}</span>`;
+
+      const headRight = document.createElement("div");
+      headRight.className = "page-card-head-right";
+      const replanBtn = document.createElement("button");
+      replanBtn.type = "button";
+      replanBtn.className = "btn btn-small replan-btn";
+      replanBtn.textContent = "Re-plan from here";
+      replanBtn.addEventListener("click", () => openCandidates(p.output_page, "replan"));
+      headRight.appendChild(replanBtn);
+
+      head.appendChild(headLeft);
+      head.appendChild(headRight);
       card.appendChild(head);
 
       const img = document.createElement("img");
@@ -179,6 +227,9 @@
 
       if (p.turn_after) {
         const t = p.turn_after;
+        const turnRow = document.createElement("div");
+        turnRow.className = "turn-row";
+
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "turn-btn" + (state.activePage === p.output_page ? " active" : "");
@@ -209,15 +260,25 @@
 
         btn.appendChild(left);
         btn.appendChild(right);
-        btn.addEventListener("click", () => openCandidates(p.output_page));
-        card.appendChild(btn);
+        btn.addEventListener("click", () => openCandidates(p.output_page, "fix"));
+
+        const noTurnBtn = document.createElement("button");
+        noTurnBtn.type = "button";
+        noTurnBtn.className = "btn no-turn-btn";
+        noTurnBtn.textContent = "No turn here";
+        noTurnBtn.title = `Remove turn after ${t.movement_label}:${t.cut_after_bar} and re-lay from here`;
+        noTurnBtn.addEventListener("click", () => removeTurn(t.movement_index, t.cut_after_bar));
+
+        turnRow.appendChild(btn);
+        turnRow.appendChild(noTurnBtn);
+        card.appendChild(turnRow);
       }
 
       els.pagesList.appendChild(card);
     });
 
-    if (state.activePage !== null && state.activePage < sess.output_pages) {
-      openCandidates(state.activePage);
+    if (state.activePage !== null && state.activePage <= sess.output_pages) {
+      openCandidates(state.activePage, state.panelMode || "fix");
     } else {
       closeCandidates();
     }
@@ -229,14 +290,61 @@
     els.workspaceGrid.classList.remove("with-panel");
   }
 
-  async function openCandidates(pageNum) {
+  function buildCandidateItem(c, pageNum, isReplanMode) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cand-item" + (c.is_current ? " current" : "") + (!c.feasible ? " infeasible" : "");
+    btn.disabled = !c.feasible;
+
+    const top = document.createElement("div");
+    top.className = "cand-top";
+    top.innerHTML = `<span>Bar ${c.bar_ref}${c.mid_line ? " (mid-line)" : ""}${c.is_current ? " · CURRENT" : ""}</span><span class="grade-pill grade-${c.grade}">${c.grade}</span>`;
+
+    const meta = document.createElement("div");
+    meta.className = "muted small";
+    meta.textContent = `${c.rest_seconds}s rest · scale ${c.scale_pct}% · spacing ${c.line_spacing_pct}% · ${c.line_count} lines` +
+      (c.feasible ? "" : " · NOT FEASIBLE (<90% or <4 lines)");
+
+    btn.appendChild(top);
+    btn.appendChild(meta);
+    if (c.feasible) {
+      btn.addEventListener("click", () => {
+        if (isReplanMode) {
+          replanFromPage({
+            page: pageNum,
+            movement_index: c.movement_index,
+            bar: c.bar,
+          });
+        } else {
+          applyFix({
+            movement_index: c.movement_index,
+            bar: c.bar,
+            replace_page: pageNum,
+          });
+        }
+      });
+    }
+    return btn;
+  }
+
+  async function openCandidates(pageNum, mode) {
     if (!state.session) return;
+    const isReplan = mode === "replan";
     state.activePage = pageNum;
+    state.panelMode = isReplan ? "replan" : "fix";
     els.candidatesPanel.classList.remove("hidden");
     els.workspaceGrid.classList.add("with-panel");
-    els.panelTitle.textContent = `Page ${pageNum} turn options`;
-    els.panelSubtitle.textContent = "Ranked alternatives for the end of this page.";
+    els.panelTitle.textContent = isReplan
+      ? `Re-plan from Page ${pageNum}`
+      : `Page ${pageNum} turn options`;
+    els.panelSubtitle.textContent = isReplan
+      ? "Turns before this page stay locked. Pick one of the next best turns or type a bar; everything after re-lays automatically."
+      : "Ranked alternatives for the end of this page.";
+    els.panelBarRefForm.classList.remove("hidden");
+    els.panelBarRefInput.value = "";
     els.panelActions.innerHTML = "";
+    els.topAlternativesBox.innerHTML = "";
+    els.topAlternativesBox.classList.add("hidden");
     els.candidatesList.innerHTML = "<p class='muted'>Loading candidates...</p>";
 
     document.querySelectorAll(".turn-btn").forEach((b) => {
@@ -251,45 +359,45 @@
     }
 
     const pageObj = (state.session.pages || []).find((x) => x.output_page === pageNum);
-    if (pageObj && pageObj.turn_after && pageObj.turn_after.locked) {
-      const unlockBtn = document.createElement("button");
-      unlockBtn.type = "button";
-      unlockBtn.className = "btn btn-small";
-      unlockBtn.textContent = `Unlock ${pageObj.turn_after.movement_label}:${pageObj.turn_after.cut_after_bar}`;
-      unlockBtn.addEventListener("click", () =>
-        unlockTurn(pageObj.turn_after.movement_index, pageObj.turn_after.cut_after_bar)
+    if (pageObj && pageObj.turn_after) {
+      const noTurnBtn = document.createElement("button");
+      noTurnBtn.type = "button";
+      noTurnBtn.className = "btn btn-small btn-danger-outline";
+      noTurnBtn.textContent = `No turn here (${pageObj.turn_after.movement_label}:${pageObj.turn_after.cut_after_bar})`;
+      noTurnBtn.addEventListener("click", () =>
+        removeTurn(pageObj.turn_after.movement_index, pageObj.turn_after.cut_after_bar)
       );
-      els.panelActions.appendChild(unlockBtn);
+      els.panelActions.appendChild(noTurnBtn);
+
+      if (pageObj.turn_after.locked) {
+        const unlockBtn = document.createElement("button");
+        unlockBtn.type = "button";
+        unlockBtn.className = "btn btn-small";
+        unlockBtn.textContent = `Unlock ${pageObj.turn_after.movement_label}:${pageObj.turn_after.cut_after_bar}`;
+        unlockBtn.addEventListener("click", () =>
+          unlockTurn(pageObj.turn_after.movement_index, pageObj.turn_after.cut_after_bar)
+        );
+        els.panelActions.appendChild(unlockBtn);
+      }
+    }
+
+    const topAlts = data.top_alternatives || [];
+    if (topAlts.length > 0) {
+      els.topAlternativesBox.classList.remove("hidden");
+      const title = document.createElement("div");
+      title.className = "top-alt-title";
+      title.textContent = isReplan ? "Next best turns (ranked):" : "Top ranked alternatives:";
+      els.topAlternativesBox.appendChild(title);
+      topAlts.forEach((c) => els.topAlternativesBox.appendChild(buildCandidateItem(c, pageNum, isReplan)));
     }
 
     els.candidatesList.innerHTML = "";
+    const heading = document.createElement("div");
+    heading.className = "all-cands-heading";
+    heading.textContent = "All barline options on this page";
+    els.candidatesList.appendChild(heading);
     (data.candidates || []).forEach((c) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "cand-item" + (c.is_current ? " current" : "") + (!c.feasible ? " infeasible" : "");
-      btn.disabled = !c.feasible;
-
-      const top = document.createElement("div");
-      top.className = "cand-top";
-      top.innerHTML = `<span>Bar ${c.bar_ref}${c.mid_line ? " (mid-line)" : ""}${c.is_current ? " · CURRENT" : ""}</span><span class="grade-pill grade-${c.grade}">${c.grade}</span>`;
-
-      const meta = document.createElement("div");
-      meta.className = "muted small";
-      meta.textContent = `${c.rest_seconds}s rest · scale ${c.scale_pct}% · spacing ${c.line_spacing_pct}% · ${c.line_count} lines` +
-        (c.feasible ? "" : " · NOT FEASIBLE (<90% or <4 lines)");
-
-      btn.appendChild(top);
-      btn.appendChild(meta);
-      if (c.feasible) {
-        btn.addEventListener("click", () =>
-          applyFix({
-            movement_index: c.movement_index,
-            bar: c.bar,
-            replace_page: pageNum,
-          })
-        );
-      }
-      els.candidatesList.appendChild(btn);
+      els.candidatesList.appendChild(buildCandidateItem(c, pageNum, isReplan));
     });
   }
 
@@ -315,6 +423,81 @@
       state.session = data;
       renderSession();
       showFeedback("ok", data.confirmation || "Turn updated.");
+    } catch (err) {
+      showFeedback("error", String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function removeTurn(movementIndex, bar) {
+    if (!state.session) return;
+    setLoading(true, "Removing turn and re-laying out from this point...");
+    try {
+      const res = await fetch(`/api/sessions/${state.session.session_id}/no_turn`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ movement_index: movementIndex, bar }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showFeedback("error", data.error || "Could not remove turn.");
+        return;
+      }
+      state.renderRev += 1;
+      state.session = data;
+      renderSession();
+      showFeedback("ok", data.confirmation || "Turn removed.");
+    } catch (err) {
+      showFeedback("error", String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function replanFromPage(payloadBody) {
+    if (!state.session) return;
+    setLoading(true, `Re-planning from page ${payloadBody.page}...`);
+    try {
+      const res = await fetch(`/api/sessions/${state.session.session_id}/replan`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payloadBody),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data.ambiguous) {
+          showFeedback("error", data.error, data.choices, "ambiguous");
+        } else {
+          showFeedback("error", data.error || "Could not re-plan from this page.", data.nearest_candidates, "nearest");
+        }
+        return;
+      }
+      state.renderRev += 1;
+      state.session = data;
+      renderSession();
+      showFeedback("ok", data.confirmation || "Page re-planned.");
+    } catch (err) {
+      showFeedback("error", String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function resetToAuto() {
+    if (!state.session) return;
+    setLoading(true, "Resetting layout to Auto...");
+    try {
+      const res = await fetch(`/api/sessions/${state.session.session_id}/reset`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        showFeedback("error", data.error || "Could not reset layout.");
+        return;
+      }
+      state.renderRev += 1;
+      state.session = data;
+      renderSession();
+      showFeedback("ok", data.confirmation || "Reset to Auto.");
     } catch (err) {
       showFeedback("error", String(err));
     } finally {
@@ -412,6 +595,24 @@
 
   els.closePanelBtn.addEventListener("click", closeCandidates);
   els.undoBtn.addEventListener("click", undoLast);
+  if (els.listUndoBtn) {
+    els.listUndoBtn.addEventListener("click", undoLast);
+  }
+  if (els.resetAutoBtn) {
+    els.resetAutoBtn.addEventListener("click", resetToAuto);
+  }
+  if (els.panelBarRefForm) {
+    els.panelBarRefForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const val = els.panelBarRefInput.value.trim();
+      if (!val || state.activePage === null) return;
+      if (state.panelMode === "replan") {
+        replanFromPage({ page: state.activePage, bar_ref: val });
+      } else {
+        applyFix({ bar_ref: val, replace_page: state.activePage });
+      }
+    });
+  }
   els.toggleWarningsBtn.addEventListener("click", () => {
     const hidden = els.warningsList.classList.toggle("hidden");
     els.toggleWarningsBtn.textContent = hidden ? "Show" : "Hide";

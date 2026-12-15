@@ -17,6 +17,7 @@ from pageturner.models import Movement
 from pageturner.web import create_app
 from pageturner.web.__main__ import build_arg_parser
 from pageturner.web.bar_refs import parse_bar_reference
+from pageturner.web.service import _collect_warnings
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
 SYNTH_DIR = Path(__file__).parent / "synthetic"
@@ -417,3 +418,215 @@ def test_web_13_privacy_no_music_or_sidecar_files_untracked() -> None:
         assert not path_str.endswith(".png"), line
         assert not path_str.endswith(".pageturner.json"), line
         assert not path_str.endswith(".fixes.txt"), line
+
+
+def test_web_warning_reasons_never_blank_and_multi_second_names_factor() -> None:
+    """Turn warnings always include text after '—', and >=2s rests name the lowering factor."""
+    report = {
+        "tempo_sections": [],
+        "flagged_crossings": [],
+        "pages": [{"output_page": 2, "scale": 0.93}],
+        "turns": [
+            {
+                "movement_label": "I",
+                "cut_after_bar": 90,
+                "mid_line": True,
+                "flags": ["slur_crossing", "mid_line"],
+                "turn_grade": "bad",
+                "reason": "slur/tie crosses turn",
+            }
+        ],
+        "needs_decision": [
+            {
+                "output_page": 1,
+                "movement_label": "I",
+                "cut_after_bar": 10,
+                "silence_seconds": 0.0,
+                "turn_grade": "bad",
+                "why_chosen": "pickup in last beat",
+            },
+            {
+                "output_page": 2,
+                "movement_label": "I",
+                "cut_after_bar": 90,
+                "silence_seconds": 4.2,
+                "turn_grade": "bad",
+                "why_chosen": "slur/tie crosses turn",
+            },
+            {
+                "output_page": 3,
+                "movement_label": "I",
+                "cut_after_bar": 110,
+                "silence_seconds": 0.4,
+                "turn_grade": "bad",
+                "why_chosen": "",
+            },
+        ],
+    }
+    warnings = _collect_warnings(report, [])
+    assert len(warnings) == 3
+    for w in warnings:
+        assert " — " in w
+        assert w.split(" — ", 1)[1].strip() != ""
+
+    assert "pickup in last beat" in warnings[0]
+    assert "Poor/tight" not in warnings[1]
+    assert "Turn warning" in warnings[1]
+    assert "slur/tie crosses turn" in warnings[1]
+    assert "mid-line cut" in warnings[1]
+    assert "scaled to 93%" in warnings[1]
+    assert "short rest" in warnings[2]
+
+
+def test_web_no_turn_here_re_lays_from_auto_turn_and_sidecar_roundtrips(tmp_path: Path) -> None:
+    """Clicking 'No turn here' on any auto turn removes it cleanly and re-lays from that point."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    s0 = _upload_pdf(client, pdf_path).get_json()
+    sid = s0["session_id"]
+    first_auto = s0["turns"][0]
+    assert first_auto["locked"] is False
+
+    res = client.post(
+        f"/api/sessions/{sid}/no_turn",
+        json={"movement_index": first_auto["movement_index"], "bar": first_auto["cut_after_bar"]},
+    )
+    assert res.status_code == 200
+    s1 = res.get_json()
+    assert not any(
+        t["movement_index"] == first_auto["movement_index"]
+        and t["cut_after_bar"] == first_auto["cut_after_bar"]
+        for t in s1["turns"]
+    )
+    assert {
+        "movement_index": first_auto["movement_index"],
+        "bar": first_auto["cut_after_bar"],
+    } in s1["forbidden_turns"]
+    assert s1["bar_count_ok"] is True
+    assert s1["min_observed_scale"] >= 0.90
+
+    sidecar_txt = client.get(f"/api/sessions/{sid}/sidecar").data.decode("utf-8")
+    assert f"no turn after {first_auto['movement_label']}:{first_auto['cut_after_bar']}" in sidecar_txt
+
+    s_new = _upload_pdf(client, pdf_path).get_json()
+    reloaded = client.post(
+        f"/api/sessions/{s_new['session_id']}/sidecar",
+        json={"content": sidecar_txt},
+    ).get_json()
+    assert [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in reloaded["turns"]
+    ] == [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in s1["turns"]
+    ]
+    assert reloaded["forbidden_turns"] == s1["forbidden_turns"]
+
+
+def test_web_replan_from_here_locks_prior_offers_top_alts_and_chains(tmp_path: Path) -> None:
+    """Re-plan from page P locks prior pages, offers <=3 ranked alts, accepts bar ref, and re-lays after."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    s0 = _upload_pdf(client, pdf_path).get_json()
+    sid = s0["session_id"]
+
+    cands_p1 = client.get(f"/api/sessions/{sid}/candidates/1").get_json()
+    top_alts = cands_p1["top_alternatives"]
+    assert 1 <= len(top_alts) <= 3
+    for alt in top_alts:
+        assert alt["feasible"] and not alt["is_current"]
+        assert "rest_seconds" in alt and "scale_pct" in alt
+        assert alt["grade"] in ("bad", "poor", "ok", "good", "excellent")
+
+    alt1 = top_alts[0]
+    r1 = client.post(
+        f"/api/sessions/{sid}/replan",
+        json={"page": 1, "movement_index": alt1["movement_index"], "bar": alt1["bar"]},
+    )
+    assert r1.status_code == 200
+    s1 = r1.get_json()
+    assert s1["turns"][0]["cut_after_bar"] == alt1["bar"]
+    assert s1["turns"][0]["locked"] is True
+
+    # Page-by-page chaining: if page 2 exists, re-plan page 2 by typing a bar_ref and verify p1 stays locked
+    if s1["output_pages"] >= 3:
+        cands_p2 = client.get(f"/api/sessions/{sid}/candidates/2").get_json()["top_alternatives"]
+        if cands_p2:
+            alt2 = cands_p2[0]
+            r2 = client.post(
+                f"/api/sessions/{sid}/replan",
+                json={"page": 2, "bar_ref": f"m.{alt2['bar']}"},
+            )
+            assert r2.status_code == 200
+            s2 = r2.get_json()
+            assert s2["turns"][0]["cut_after_bar"] == alt1["bar"]
+            assert s2["turns"][0]["locked"] is True
+            assert s2["turns"][1]["cut_after_bar"] == alt2["bar"]
+            assert s2["turns"][1]["locked"] is True
+
+            # Now re-plan from page 1 again with a different turn -> page 2's lock is released automatically
+            alt1_b = next(
+                (c for c in top_alts if c["bar"] != alt1["bar"]),
+                None,
+            )
+            if alt1_b is not None:
+                r3 = client.post(
+                    f"/api/sessions/{sid}/replan",
+                    json={"page": 1, "bar_ref": str(alt1_b["bar"])},
+                )
+                assert r3.status_code == 200
+                s3 = r3.get_json()
+                assert s3["fixed_turns"] == [{"movement_index": alt1_b["movement_index"], "bar": alt1_b["bar"]}]
+
+
+def test_web_reset_to_auto_and_undo_steps_back_through_all_changes(tmp_path: Path) -> None:
+    """Reset to Auto restores auto layout, and Undo steps back through every change including Reset."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+
+    html = client.get("/").data.decode("utf-8")
+    assert 'id="listUndoBtn"' in html
+    assert 'id="resetAutoBtn"' in html
+    assert 'id="panelBarRefForm"' in html
+
+    pdf_path = _make_part1_pdf(tmp_path)
+    s0 = _upload_pdf(client, pdf_path).get_json()
+    sid = s0["session_id"]
+
+    # Step 1: Remove first auto turn
+    t0 = s0["turns"][0]
+    s1 = client.post(
+        f"/api/sessions/{sid}/no_turn",
+        json={"movement_index": t0["movement_index"], "bar": t0["cut_after_bar"]},
+    ).get_json()
+    assert s1["undo_steps"] == 1
+    assert s1["has_overrides"] is True
+
+    # Step 2: Re-plan page 1 to a top alternative
+    alt1 = client.get(f"/api/sessions/{sid}/candidates/1").get_json()["top_alternatives"][0]
+    s2 = client.post(
+        f"/api/sessions/{sid}/replan",
+        json={"page": 1, "movement_index": alt1["movement_index"], "bar": alt1["bar"]},
+    ).get_json()
+    assert s2["undo_steps"] == 2
+
+    # Step 3: Reset to Auto
+    s3 = client.post(f"/api/sessions/{sid}/reset").get_json()
+    assert s3["turns"] == s0["turns"]
+    assert s3["has_overrides"] is False
+    assert s3["undo_steps"] == 3
+
+    # Step 4..6: Undo all 3 changes one by one
+    u3 = client.post(f"/api/sessions/{sid}/undo").get_json()
+    assert u3["turns"] == s2["turns"]
+    assert u3["undo_steps"] == 2
+
+    u2 = client.post(f"/api/sessions/{sid}/undo").get_json()
+    assert u2["turns"] == s1["turns"]
+    assert u2["undo_steps"] == 1
+
+    u1 = client.post(f"/api/sessions/{sid}/undo").get_json()
+    assert u1["turns"] == s0["turns"]
+    assert u1["can_undo"] is False

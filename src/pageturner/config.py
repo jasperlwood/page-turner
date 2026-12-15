@@ -88,13 +88,16 @@ class Config:
     # Category              | Parameter                           | Default
     # ----------------------|-------------------------------------|----------
     # Seconds-based grading | default_tempo_bpm (quarter)         |   100.0
-    #   (moderate 4/4 ~2b   | poor_turn_min_seconds               |     1.8
-    #    = ~4.8s; >=4.5s    | good_turn_min_seconds               |     4.5
-    #    counts as "good")  | excellent_turn_min_seconds          |     8.0
+    #   (5-tier thresholds: | poor_turn_min_seconds               |     1.0
+    #    <1 bad, 1-<2 poor, | ok_turn_min_seconds                 |     2.0
+    #    2-<3 ok, 3-<5 good,| good_turn_min_seconds               |     3.0
+    #    >=5 excellent)     | excellent_turn_min_seconds          |     5.0
     #                       | score_grade_bad_partial_max         |   +25.0
-    #                       | score_grade_poor_fast_bar_base      |  +160.0
-    #                       | score_grade_poor_base               |  +240.0
-    #                       | score_grade_poor_top                |  +360.0
+    #                       | score_grade_poor_fast_bar_base      |  +150.0
+    #                       | score_grade_poor_base               |  +200.0
+    #                       | score_grade_poor_top                |  +300.0
+    #                       | score_grade_ok_base                 |  +340.0
+    #                       | score_grade_ok_top                  |  +440.0
     #                       | score_grade_good_base               |  +480.0
     #                       | score_grade_good_top                |  +620.0
     #                       | score_grade_excellent_base          |  +740.0
@@ -129,13 +132,16 @@ class Config:
     #    turn; floor=90%)   | penalty_scale_below_one             |  -600.0
     # =========================================================================
     default_tempo_bpm: float = 100.0
-    poor_turn_min_seconds: float = 1.8
-    good_turn_min_seconds: float = 4.5
-    excellent_turn_min_seconds: float = 8.0
+    poor_turn_min_seconds: float = 1.0
+    ok_turn_min_seconds: float = 2.0
+    good_turn_min_seconds: float = 3.0
+    excellent_turn_min_seconds: float = 5.0
     score_grade_bad_partial_max: float = 25.0
-    score_grade_poor_fast_bar_base: float = 160.0
-    score_grade_poor_base: float = 240.0
-    score_grade_poor_top: float = 360.0
+    score_grade_poor_fast_bar_base: float = 150.0
+    score_grade_poor_base: float = 200.0
+    score_grade_poor_top: float = 300.0
+    score_grade_ok_base: float = 340.0
+    score_grade_ok_top: float = 440.0
     score_grade_good_base: float = 480.0
     score_grade_good_top: float = 620.0
     score_grade_excellent_base: float = 740.0
@@ -174,6 +180,7 @@ class Config:
     penalty_running_passage: float = -180.0
     penalty_inside_repeat: float = -85.0
     penalty_single_bar_orphan_line: float = -120.0
+    penalty_mid_line_short_fragment: float = -260.0
     penalty_mid_line_cut: float = -16.0
 
     penalty_page_count: float = -960.0

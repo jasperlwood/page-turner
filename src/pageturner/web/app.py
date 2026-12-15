@@ -77,6 +77,33 @@ def create_app(work_dir: str | Path | None = None, cfg: Config | None = None) ->
         payload = manager.unlock_turn(session_id, int(body["movement_index"]), int(body["bar"]))
         return (jsonify(payload), 200)
 
+    @app.post("/api/sessions/<session_id>/no_turn")
+    def api_no_turn(session_id: str) -> tuple[Response, int]:
+        body = request.get_json(silent=True) or {}
+        if body.get("movement_index") is None or body.get("bar") is None:
+            return (jsonify({"error": "Provide movement_index and bar."}), 400)
+        status, payload = manager.remove_turn(session_id, int(body["movement_index"]), int(body["bar"]))
+        return (jsonify(payload), status)
+
+    @app.post("/api/sessions/<session_id>/replan")
+    def api_replan_from_page(session_id: str) -> tuple[Response, int]:
+        body = request.get_json(silent=True) or {}
+        if body.get("page") is None:
+            return (jsonify({"error": "Provide page number to re-plan from."}), 400)
+        status, payload = manager.replan_from_page(
+            session_id,
+            int(body["page"]),
+            bar_ref=body.get("bar_ref"),
+            movement_index=body.get("movement_index"),
+            bar=body.get("bar"),
+        )
+        return (jsonify(payload), status)
+
+    @app.post("/api/sessions/<session_id>/reset")
+    def api_reset_to_auto(session_id: str) -> tuple[Response, int]:
+        status, payload = manager.reset_to_auto(session_id)
+        return (jsonify(payload), status)
+
     @app.post("/api/sessions/<session_id>/undo")
     def api_undo(session_id: str) -> tuple[Response, int]:
         status, payload = manager.undo(session_id)

@@ -113,7 +113,7 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
     assert sum(1 for t in rep1["turns"] if t["combined_rest_beats"] >= 2.0) >= max(
         14, rep1["turn_count"] - 7
     )
-    assert all("silence_seconds" in t and t.get("turn_grade") in ("bad", "poor", "good", "excellent") for t in rep1["turns"])
+    assert all("silence_seconds" in t and t.get("turn_grade") in ("bad", "poor", "ok", "good", "excellent") for t in rep1["turns"])
 
     # AT 8: staff_x0 alignment within 0.01 inch (~0.72 px at 72 dpi)
     assert rep1["max_staff_x0_deviation_px"] <= rep1["alignment_tolerance_px"]
