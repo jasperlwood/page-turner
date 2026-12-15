@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
@@ -786,6 +786,36 @@ def _gray_to_png_bytes(gray: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def _page_plan_signature(plan: PagePlan, *, include_footer: bool) -> tuple:
+    """Stable signature of a rendered PagePlan's geometry and content for incremental reuse."""
+    return (
+        plan.output_page if include_footer else 0,
+        bool(plan.include_title),
+        round(float(plan.scale), 4),
+        round(float(plan.system_gap_px), 2),
+        bool(plan.compressed),
+        round(float(plan.compress_gap_frac), 4),
+        tuple(
+            (
+                ln.orig_page,
+                ln.orig_system,
+                ln.global_system_index,
+                ln.movement_index,
+                ln.bar_start,
+                ln.bar_end,
+                bool(ln.is_half_left),
+                bool(ln.is_continuation),
+                bool(ln.needs_bar_number),
+                round(float(ln.x_start), 2),
+                round(float(ln.x_end), 2),
+                ln.continuation_clef,
+                int(ln.continuation_key),
+            )
+            for ln in plan.lines
+        ),
+    )
+
+
 def compose_output_pdf(
     pages: list[PageImage],
     systems: list[System],
@@ -796,9 +826,16 @@ def compose_output_pdf(
     integrity_out: dict | None = None,
     ownership_by_page: dict[int, PageOwnership] | None = None,
     include_footer: bool = True,
+    *,
+    prev_pdf_path: Path | None = None,
+    prev_page_plans: list[PagePlan] | None = None,
+    prev_rendered_metrics: list[RenderedLineMetrics] | None = None,
+    prev_flagged_crossings: list[FlaggedCrossing] | None = None,
 ) -> tuple[list[RenderedLineMetrics], list[FlaggedCrossing], float]:
     """Compose, verify pixel-by-pixel, and atomically write the repaginated iPad portrait PDF.
 
+    When `prev_pdf_path` and `prev_page_plans` match any unchanged output pages, copies those
+    pages directly instead of re-cropping and re-verifying them.
     Returns (rendered_line_metrics, flagged_crossings, max_staff_x0_dev_px).
     """
     page_map = {p.page_number: p for p in pages}
@@ -829,235 +866,286 @@ def compose_output_pdf(
     target_staff_x0_px = float(np.median(all_sx0)) if all_sx0 else cfg.left_margin_frac * ref_page.width
     bar_num_style: BarNumberStyle = measure_bar_number_style(systems, pages=pages)
 
+    prev_sig_index: dict[tuple, int] = {}
+    prev_metrics_by_page: dict[int, list[RenderedLineMetrics]] = {}
+    prev_fc_by_page: dict[int, list[FlaggedCrossing]] = {}
+    prev_doc: pymupdf.Document | None = None
+    if (
+        prev_pdf_path is not None
+        and prev_pdf_path.is_file()
+        and prev_page_plans is not None
+        and prev_rendered_metrics is not None
+    ):
+        for rm_item in prev_rendered_metrics:
+            prev_metrics_by_page.setdefault(rm_item.output_page, []).append(rm_item)
+        for fc_item in prev_flagged_crossings or ():
+            prev_fc_by_page.setdefault(fc_item.output_page, []).append(fc_item)
+        for idx_p, prev_pl in enumerate(prev_page_plans):
+            sig = _page_plan_signature(prev_pl, include_footer=include_footer)
+            if sig not in prev_sig_index:
+                prev_sig_index[sig] = idx_p
+        prev_doc = pymupdf.open(str(prev_pdf_path))
+
     out_doc = pymupdf.open()
     rendered_metrics: list[RenderedLineMetrics] = []
     flagged_crossings: list[FlaggedCrossing] = []
     pasted_records: list[PastedLineRecord] = []
     footer_rects_by_page: dict[int, tuple[float, float, float, float]] = {}
     max_x_dev_px = 0.0
+    reused_pages: set[int] = set()
+    reused_line_count = 0
 
-    for plan in page_plans:
-        out_page = out_doc.new_page(width=page_w_pt, height=page_h_pt)
-        scale = plan.scale
-        cur_y_px = cfg.top_margin_frac * ref_page.height
+    try:
+        for plan in page_plans:
+            cur_sig = _page_plan_signature(plan, include_footer=include_footer)
+            prev_idx = prev_sig_index.get(cur_sig)
+            if prev_doc is not None and prev_idx is not None and 0 <= prev_idx < len(prev_doc):
+                prev_page_no = prev_page_plans[prev_idx].output_page  # type: ignore[index]
+                cached_ms = prev_metrics_by_page.get(prev_page_no, [])
+                if len(cached_ms) == len(plan.lines):
+                    out_doc.insert_pdf(prev_doc, from_page=prev_idx, to_page=prev_idx)
+                    pg_x0s = [m.rendered_staff_x0 for m in cached_ms]
+                    if pg_x0s:
+                        dev = max(pg_x0s) - min(pg_x0s)
+                        if dev > max_x_dev_px:
+                            max_x_dev_px = dev
+                    for rm_item in cached_ms:
+                        rendered_metrics.append(replace(rm_item, output_page=plan.output_page))
+                        reused_line_count += 1
+                    for fc_item in prev_fc_by_page.get(prev_page_no, []):
+                        flagged_crossings.append(replace(fc_item, output_page=plan.output_page))
+                    reused_pages.add(plan.output_page)
+                    continue
 
-        prepared: list[_PreparedCrop] = []
-        for ln in plan.lines:
-            flagged_crossings.extend(_detect_cut_crossings(page_map[ln.orig_page], ln, plan.output_page))
-            prep = _compose_line_crop(
-                ln=ln,
-                systems=systems,
-                sys_by_idx=sys_by_idx,
-                local_idx_map=local_idx_map,
-                ownership_by_page=ownership_by_page,
-                page_map=page_map,
-                cfg=cfg,
-            )
-            prep = _trim_prepared_whitespace(prep, ln.staff_space)
-            prepared.append(prep)
+            out_page = out_doc.new_page(width=page_w_pt, height=page_h_pt)
+            scale = plan.scale
+            cur_y_px = cfg.top_margin_frac * ref_page.height
 
-        # Enforce strictly non-overlapping spacing above bottom margin
-        usable_bot_px = ref_page.height * (1.0 - cfg.bottom_margin_frac)
-        avail_h_px = max(1.0, usable_bot_px - cur_y_px)
-        sum_raw_h = float(sum(item.crop.shape[0] for item in prepared))
-        min_gap_px = 1.5 if len(prepared) > 1 else 0.0
-        min_gaps_total = max(0, len(prepared) - 1) * min_gap_px
-        total_scaled_h = sum_raw_h * scale
-        ink_tops: list[float] | None = None
-        page_top_px = cur_y_px
-        if plan.compressed and prepared:
-            # Compressed page: stack by ink outline, least compression measured on the real crops
-            ink_tops, fit = _ink_stack_layout(prepared, cfg, bar_num_style, avail_h_px)
-            if not fit.fits:
-                raise ImageIntegrityError(
-                    f"Output p{plan.output_page}: compressed lines exceed usable height even at the "
-                    f"limits ({fit.scale * 100:.1f}% < {cfg.min_scale * 100:.0f}% with gaps at "
-                    f"{cfg.compress_min_gap_frac * 100:.0f}%)."
+            prepared: list[_PreparedCrop] = []
+            for ln in plan.lines:
+                flagged_crossings.extend(_detect_cut_crossings(page_map[ln.orig_page], ln, plan.output_page))
+                prep = _compose_line_crop(
+                    ln=ln,
+                    systems=systems,
+                    sys_by_idx=sys_by_idx,
+                    local_idx_map=local_idx_map,
+                    ownership_by_page=ownership_by_page,
+                    page_map=page_map,
+                    cfg=cfg,
                 )
-            scale = fit.scale
-            plan.scale = round(scale, 4)
-            plan.system_gap_px = round(fit.clearance_px, 2)
-            plan.compress_gap_frac = round(fit.gap_frac, 4)
-            plan.scale_reason = (
-                f"{plan.compression_note}; scaled {len(prepared)} lines to {int(round(scale * 100))}%"
-                if scale < 1.0 - 1e-6
-                else ""
-            )
-            total_scaled_h = (ink_tops[-1] + prepared[-1].crop.shape[0]) * scale
-        elif total_scaled_h + min_gaps_total > avail_h_px:
-            needed_scale = (avail_h_px - min_gaps_total) / max(1.0, sum_raw_h)
-            if needed_scale < cfg.min_scale - 1e-6:
-                raise ImageIntegrityError(
-                    f"Output p{plan.output_page} lines exceed usable height even at min_scale "
-                    f"({needed_scale * 100:.1f}% < {cfg.min_scale * 100:.0f}%)."
-                )
-            scale = min(scale, needed_scale)
-            plan.scale = scale
-            if not plan.scale_reason:
-                plan.scale_reason = "scaled to fit trimmed crops without overlap"
+                prep = _trim_prepared_whitespace(prep, ln.staff_space)
+                prepared.append(prep)
+
+            # Enforce strictly non-overlapping spacing above bottom margin
+            usable_bot_px = ref_page.height * (1.0 - cfg.bottom_margin_frac)
+            avail_h_px = max(1.0, usable_bot_px - cur_y_px)
+            sum_raw_h = float(sum(item.crop.shape[0] for item in prepared))
+            min_gap_px = 1.5 if len(prepared) > 1 else 0.0
+            min_gaps_total = max(0, len(prepared) - 1) * min_gap_px
             total_scaled_h = sum_raw_h * scale
+            ink_tops: list[float] | None = None
+            page_top_px = cur_y_px
+            if plan.compressed and prepared:
+                # Compressed page: stack by ink outline, least compression measured on the real crops
+                ink_tops, fit = _ink_stack_layout(prepared, cfg, bar_num_style, avail_h_px)
+                if not fit.fits:
+                    raise ImageIntegrityError(
+                        f"Output p{plan.output_page}: compressed lines exceed usable height even at the "
+                        f"limits ({fit.scale * 100:.1f}% < {cfg.min_scale * 100:.0f}% with gaps at "
+                        f"{cfg.compress_min_gap_frac * 100:.0f}%)."
+                    )
+                scale = fit.scale
+                plan.scale = round(scale, 4)
+                plan.system_gap_px = round(fit.clearance_px, 2)
+                plan.compress_gap_frac = round(fit.gap_frac, 4)
+                plan.scale_reason = (
+                    f"{plan.compression_note}; scaled {len(prepared)} lines to {int(round(scale * 100))}%"
+                    if scale < 1.0 - 1e-6
+                    else ""
+                )
+                total_scaled_h = (ink_tops[-1] + prepared[-1].crop.shape[0]) * scale
+            elif total_scaled_h + min_gaps_total > avail_h_px:
+                needed_scale = (avail_h_px - min_gaps_total) / max(1.0, sum_raw_h)
+                floor_scale = (
+                    min(cfg.manual_min_scale, scale) - 0.05
+                    if plan.allow_below_min_scale
+                    else cfg.min_scale
+                )
+                if needed_scale < floor_scale - 1e-6:
+                    raise ImageIntegrityError(
+                        f"Output p{plan.output_page} lines exceed usable height even at min_scale "
+                        f"({needed_scale * 100:.1f}% < {floor_scale * 100:.0f}%)."
+                    )
+                scale = min(scale, needed_scale)
+                plan.scale = round(scale, 4)
+                if not plan.scale_reason:
+                    plan.scale_reason = "scaled to fit trimmed crops without overlap"
+                total_scaled_h = sum_raw_h * scale
 
-        if ink_tops is not None:
-            gap_px = plan.system_gap_px * scale
-        elif len(prepared) > 1:
-            avail_gap_total = max(min_gaps_total, avail_h_px - total_scaled_h)
-            gap_px = max(
-                min_gap_px,
-                min(plan.system_gap_px * scale, avail_gap_total / (len(prepared) - 1)),
-            )
-        else:
-            gap_px = 0.0
-
-        page_x0s: list[float] = []
-        line_positions_for_bn: list[tuple[LineSlice, float, float]] = []
-        pending_records: list[PastedLineRecord] = []
-        for idx_l, prep in enumerate(prepared):
-            ln = prep.ln
             if ink_tops is not None:
-                cur_y_px = page_top_px + ink_tops[idx_l] * scale
-            disp_w = prep.crop.shape[1] * scale
-            disp_h = prep.crop.shape[0] * scale
-            x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
-            realized_sx0_px = x_left_px + prep.sx0_in_crop * scale
-            page_x0s.append(realized_sx0_px)
-
-            rect_tuple = (
-                x_left_px / px_per_pt_x,
-                cur_y_px / px_per_pt_y,
-                (x_left_px + disp_w) / px_per_pt_x,
-                (cur_y_px + disp_h) / px_per_pt_y,
-            )
-            rect = pymupdf.Rect(*rect_tuple)
-            if ink_tops is not None:
-                out_page.insert_image(
-                    rect,
-                    stream=_gray_to_png_bytes(prep.crop),
-                    mask=_ink_mask_png(prep.crop, cfg.compress_ink_threshold),
-                    keep_proportion=True,
+                gap_px = plan.system_gap_px * scale
+            elif len(prepared) > 1:
+                avail_gap_total = max(min_gaps_total, avail_h_px - total_scaled_h)
+                gap_px = max(
+                    min_gap_px,
+                    min(plan.system_gap_px * scale, avail_gap_total / (len(prepared) - 1)),
                 )
             else:
-                out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
-            rendered_y0_px = cur_y_px + prep.rel_y0 * scale
-            line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
+                gap_px = 0.0
 
-            pending_records.append(
-                PastedLineRecord(
-                    output_page=plan.output_page,
-                    line_index=idx_l + 1,
-                    orig_page=ln.orig_page,
-                    orig_system=ln.orig_system,
-                    local_system_index=prep.local_system_index,
-                    global_system_index=ln.global_system_index,
-                    bar_start=ln.bar_start,
-                    bar_end=ln.bar_end,
-                    scale=scale,
-                    is_continuation=ln.is_continuation,
-                    dest_rect_pt=rect_tuple,
-                    src_ya=prep.src_ya,
-                    src_yb=prep.src_yb,
-                    src_xa=prep.src_xa,
-                    src_xb=prep.src_xb,
-                    crop_shape=(int(prep.crop.shape[0]), int(prep.crop.shape[1])),
-                    music_x_offset=prep.music_x_offset,
-                    music_y_offset=prep.music_y_offset,
-                    foreign_mask=prep.foreign_mask,
-                    needs_bar_number=ln.needs_bar_number,
-                    printed_bn_bbox_orig=prep.printed_bn_bbox_orig,
-                    hdr_orig_page=prep.hdr_orig_page,
-                    hdr_orig_system=prep.hdr_orig_system,
-                    hdr_local_system_index=prep.hdr_local_system_index,
-                    hdr_src_ya=prep.hdr_src_ya,
-                    hdr_src_yb=prep.hdr_src_yb,
-                    hdr_src_xa=prep.hdr_src_xa,
-                    hdr_src_xb=prep.hdr_src_xb,
-                    hdr_dst_y0=prep.hdr_dst_y0,
-                    hdr_dst_y1=prep.hdr_dst_y1,
-                    hdr_w=prep.hdr_w,
-                    bridge_w=prep.bridge_w,
-                    hdr_clear_top_y=prep.hdr_clear_top_y,
-                    hdr_foreign_mask=prep.hdr_foreign_mask,
-                    hdr_clear_mask=prep.hdr_clear_mask,
-                    bridge_line_ys_rel=prep.bridge_line_ys_rel,
-                    bridge_line_ys_start_rel=prep.bridge_line_ys_start_rel,
-                    bridge_line_ys_end_rel=prep.bridge_line_ys_end_rel,
-                    ink_stacked=ink_tops is not None,
+            page_x0s: list[float] = []
+            line_positions_for_bn: list[tuple[LineSlice, float, float]] = []
+            pending_records: list[PastedLineRecord] = []
+            for idx_l, prep in enumerate(prepared):
+                ln = prep.ln
+                if ink_tops is not None:
+                    cur_y_px = page_top_px + ink_tops[idx_l] * scale
+                disp_w = prep.crop.shape[1] * scale
+                disp_h = prep.crop.shape[0] * scale
+                x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
+                realized_sx0_px = x_left_px + prep.sx0_in_crop * scale
+                page_x0s.append(realized_sx0_px)
+
+                rect_tuple = (
+                    x_left_px / px_per_pt_x,
+                    cur_y_px / px_per_pt_y,
+                    (x_left_px + disp_w) / px_per_pt_x,
+                    (cur_y_px + disp_h) / px_per_pt_y,
                 )
-            )
+                rect = pymupdf.Rect(*rect_tuple)
+                if ink_tops is not None:
+                    out_page.insert_image(
+                        rect,
+                        stream=_gray_to_png_bytes(prep.crop),
+                        mask=_ink_mask_png(prep.crop, cfg.compress_ink_threshold),
+                        keep_proportion=True,
+                    )
+                else:
+                    out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
+                rendered_y0_px = cur_y_px + prep.rel_y0 * scale
+                line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
 
-            rendered_metrics.append(
-                RenderedLineMetrics(
-                    output_page=plan.output_page,
-                    line_index=idx_l + 1,
-                    orig_page=ln.orig_page,
-                    orig_system=ln.orig_system,
-                    bar_start=ln.bar_start,
-                    bar_end=ln.bar_end,
-                    rendered_staff_x0=round(realized_sx0_px, 3),
-                    rendered_width=round(disp_w, 2),
-                    is_half_left=ln.is_half_left,
-                    is_continuation=ln.is_continuation,
-                    added_bar_number=ln.bar_start if ln.needs_bar_number else None,
+                pending_records.append(
+                    PastedLineRecord(
+                        output_page=plan.output_page,
+                        line_index=idx_l + 1,
+                        orig_page=ln.orig_page,
+                        orig_system=ln.orig_system,
+                        local_system_index=prep.local_system_index,
+                        global_system_index=ln.global_system_index,
+                        bar_start=ln.bar_start,
+                        bar_end=ln.bar_end,
+                        scale=scale,
+                        is_continuation=ln.is_continuation,
+                        dest_rect_pt=rect_tuple,
+                        src_ya=prep.src_ya,
+                        src_yb=prep.src_yb,
+                        src_xa=prep.src_xa,
+                        src_xb=prep.src_xb,
+                        crop_shape=(int(prep.crop.shape[0]), int(prep.crop.shape[1])),
+                        music_x_offset=prep.music_x_offset,
+                        music_y_offset=prep.music_y_offset,
+                        foreign_mask=prep.foreign_mask,
+                        needs_bar_number=ln.needs_bar_number,
+                        printed_bn_bbox_orig=prep.printed_bn_bbox_orig,
+                        hdr_orig_page=prep.hdr_orig_page,
+                        hdr_orig_system=prep.hdr_orig_system,
+                        hdr_local_system_index=prep.hdr_local_system_index,
+                        hdr_src_ya=prep.hdr_src_ya,
+                        hdr_src_yb=prep.hdr_src_yb,
+                        hdr_src_xa=prep.hdr_src_xa,
+                        hdr_src_xb=prep.hdr_src_xb,
+                        hdr_dst_y0=prep.hdr_dst_y0,
+                        hdr_dst_y1=prep.hdr_dst_y1,
+                        hdr_w=prep.hdr_w,
+                        bridge_w=prep.bridge_w,
+                        hdr_clear_top_y=prep.hdr_clear_top_y,
+                        hdr_foreign_mask=prep.hdr_foreign_mask,
+                        hdr_clear_mask=prep.hdr_clear_mask,
+                        bridge_line_ys_rel=prep.bridge_line_ys_rel,
+                        bridge_line_ys_start_rel=prep.bridge_line_ys_start_rel,
+                        bridge_line_ys_end_rel=prep.bridge_line_ys_end_rel,
+                        ink_stacked=ink_tops is not None,
+                    )
                 )
+
+                rendered_metrics.append(
+                    RenderedLineMetrics(
+                        output_page=plan.output_page,
+                        line_index=idx_l + 1,
+                        orig_page=ln.orig_page,
+                        orig_system=ln.orig_system,
+                        bar_start=ln.bar_start,
+                        bar_end=ln.bar_end,
+                        rendered_staff_x0=round(realized_sx0_px, 3),
+                        rendered_width=round(disp_w, 2),
+                        is_half_left=ln.is_half_left,
+                        is_continuation=ln.is_continuation,
+                        added_bar_number=ln.bar_start if ln.needs_bar_number else None,
+                    )
+                )
+                cur_y_px += disp_h + gap_px
+
+            if page_x0s:
+                dev = max(page_x0s) - min(page_x0s)
+                if dev > max_x_dev_px:
+                    max_x_dev_px = dev
+
+            placed_bn_pts = draw_missing_bar_numbers(
+                out_page=out_page,
+                line_positions=line_positions_for_bn,
+                scale=scale,
+                px_per_pt_x=px_per_pt_x,
+                px_per_pt_y=px_per_pt_y,
+                style=bar_num_style,
             )
-            cur_y_px += disp_h + gap_px
+            for idx_l, rec in enumerate(pending_records):
+                rec.bn_point_pt = placed_bn_pts.get(idx_l)
+                pasted_records.append(rec)
 
-        if page_x0s:
-            dev = max(page_x0s) - min(page_x0s)
-            if dev > max_x_dev_px:
-                max_x_dev_px = dev
+            if include_footer:
+                # Small light-grey per-page footer strictly inside the bottom margin below music
+                scale_pct_int = int(round(scale * 100.0))
+                footer_text = f"p. {plan.output_page} \u00b7 {scale_pct_int}%"
+                footer_font_pt = max(6.5, 0.0115 * page_h_pt)
+                text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
+                footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
+                last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
+                last_music_bot_pt = last_music_bot_px / px_per_pt_y
+                footer_baseline_pt = min(
+                    page_h_pt * 0.985,
+                    max(
+                        last_music_bot_pt + footer_font_pt + 4.0,
+                        (ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac)) / px_per_pt_y,
+                    ),
+                )
+                out_page.insert_text(
+                    pymupdf.Point(footer_x_pt, footer_baseline_pt),
+                    footer_text,
+                    fontname="helv",
+                    fontsize=footer_font_pt,
+                    color=(0.58, 0.58, 0.58),
+                )
+                footer_rects_by_page[plan.output_page] = (
+                    footer_x_pt,
+                    footer_baseline_pt - footer_font_pt * 1.05,
+                    footer_x_pt + text_w_pt,
+                    footer_baseline_pt + footer_font_pt * 0.25,
+                )
 
-        placed_bn_pts = draw_missing_bar_numbers(
-            out_page=out_page,
-            line_positions=line_positions_for_bn,
-            scale=scale,
-            px_per_pt_x=px_per_pt_x,
-            px_per_pt_y=px_per_pt_y,
-            style=bar_num_style,
+        out_doc.set_metadata(
+            {
+                "producer": "Page Turner",
+                "creator": "Page Turner",
+                "creationDate": "",
+                "modDate": "",
+            }
         )
-        for idx_l, rec in enumerate(pending_records):
-            rec.bn_point_pt = placed_bn_pts.get(idx_l)
-            pasted_records.append(rec)
-
-        if include_footer:
-            # Small light-grey per-page footer strictly inside the bottom margin below music
-            scale_pct_int = int(round(scale * 100.0))
-            footer_text = f"p. {plan.output_page} \u00b7 {scale_pct_int}%"
-            footer_font_pt = max(6.5, 0.0115 * page_h_pt)
-            text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
-            footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
-            last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
-            last_music_bot_pt = last_music_bot_px / px_per_pt_y
-            footer_baseline_pt = min(
-                page_h_pt * 0.985,
-                max(
-                    last_music_bot_pt + footer_font_pt + 4.0,
-                    (ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac)) / px_per_pt_y,
-                ),
-            )
-            out_page.insert_text(
-                pymupdf.Point(footer_x_pt, footer_baseline_pt),
-                footer_text,
-                fontname="helv",
-                fontsize=footer_font_pt,
-                color=(0.58, 0.58, 0.58),
-            )
-            footer_rects_by_page[plan.output_page] = (
-                footer_x_pt,
-                footer_baseline_pt - footer_font_pt * 1.05,
-                footer_x_pt + text_w_pt,
-                footer_baseline_pt + footer_font_pt * 0.25,
-            )
-
-    out_doc.set_metadata(
-        {
-            "producer": "Page Turner",
-            "creator": "Page Turner",
-            "creationDate": "",
-            "modDate": "",
-        }
-    )
-    pdf_bytes = out_doc.tobytes(deflate=True, garbage=3, no_new_id=True)
-    out_doc.close()
+        pdf_bytes = out_doc.tobytes(deflate=True, garbage=3, no_new_id=True)
+    finally:
+        out_doc.close()
+        if prev_doc is not None:
+            prev_doc.close()
 
     integrity_summary = verify_image_integrity(
         pdf_bytes=pdf_bytes,
@@ -1068,7 +1156,11 @@ def compose_output_pdf(
         footer_rects_by_page=footer_rects_by_page,
         px_per_pt_x=px_per_pt_x,
         px_per_pt_y=px_per_pt_y,
+        reused_pages=reused_pages,
     )
+    if reused_line_count:
+        integrity_summary["verified_lines"] = int(integrity_summary.get("verified_lines", 0)) + reused_line_count
+        integrity_summary["reused_lines"] = reused_line_count
     if integrity_out is not None:
         integrity_out.update(integrity_summary)
 

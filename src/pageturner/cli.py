@@ -60,6 +60,7 @@ def run_pipeline(
     fixes: str | Path | None = None,
     cfg: Config | None = None,
     include_footer: bool = True,
+    details_out: dict | None = None,
 ) -> dict:
     """Execute pipeline Steps 1-6 end-to-end (reusing analysis cache when source PDF is unchanged)."""
     base_cfg = cfg or Config()
@@ -180,6 +181,8 @@ def run_pipeline(
             pp_kwargs["dp_diagnostics_out"] = dp_diagnostics
         if "compression_fallbacks_out" in inspect.signature(plan_pages).parameters:
             pp_kwargs["compression_fallbacks_out"] = compression_fallbacks
+        if ownership_map is not None and "ownership_by_page" in inspect.signature(plan_pages).parameters:
+            pp_kwargs["ownership_by_page"] = ownership_map
         page_plans = plan_pages(pages, planning_systems, movements, **pp_kwargs)
 
     # Least compression: pages the planner shrank with box spacing are re-laid by ink outline
@@ -296,6 +299,21 @@ def run_pipeline(
     report_data["report_json"] = str(json_path)
     report_data["report_md"] = str(md_path)
     report_data["cache_path"] = str(c_path)
+    if details_out is not None:
+        details_out.update(
+            {
+                "pages": pages,
+                "systems": planning_systems,
+                "movements": movements,
+                "ownership_by_page": ownership_map,
+                "page_plans": page_plans,
+                "rendered_metrics": rendered_metrics,
+                "flagged_crossings": flagged_crossings,
+                "bn_style": bn_style,
+                "reading_warnings": list(reading_warnings),
+                "page_h": float(music_pg[0].height),
+            }
+        )
     return report_data
 
 

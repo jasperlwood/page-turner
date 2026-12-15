@@ -224,6 +224,7 @@ def restack_shrunk_pages(
     page_h: float,
     cfg: Config,
     bar_number_box: tuple[float, float, float] | None = None,
+    compress_model: CompressModel | None = None,
 ) -> list[int]:
     """Least compression for pages already planned below 100%: re-lay them by ink outline
     when that needs less scaling (often none, only closer lines). Turns and line content are
@@ -231,7 +232,7 @@ def restack_shrunk_pages(
     shrunk = [pl for pl in plans if pl.scale < 1.0 - 1e-6 and not pl.compressed and pl.lines]
     if not shrunk:
         return []
-    model = CompressModel(pages, systems, page_h, cfg, bar_number_box=bar_number_box)
+    model = compress_model or CompressModel(pages, systems, page_h, cfg, bar_number_box=bar_number_box)
     switched: list[int] = []
     for pl in shrunk:
         fit = model.lines_fit(pl.lines)

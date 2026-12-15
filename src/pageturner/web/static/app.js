@@ -272,6 +272,13 @@
         turnRow.appendChild(btn);
         turnRow.appendChild(noTurnBtn);
         card.appendChild(turnRow);
+
+        if (Array.isArray(t.warnings) && t.warnings.length > 0) {
+          const warnBox = document.createElement("div");
+          warnBox.className = "turn-warnings";
+          warnBox.textContent = t.warnings.join(" · ");
+          card.appendChild(warnBox);
+        }
       }
 
       els.pagesList.appendChild(card);
@@ -293,8 +300,7 @@
   function buildCandidateItem(c, pageNum, isReplanMode) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "cand-item" + (c.is_current ? " current" : "") + (!c.feasible ? " infeasible" : "");
-    btn.disabled = !c.feasible;
+    btn.className = "cand-item" + (c.is_current ? " current" : "") + (!c.feasible ? " has-warn" : "");
 
     const top = document.createElement("div");
     top.className = "cand-top";
@@ -303,27 +309,25 @@
     const meta = document.createElement("div");
     meta.className = "muted small";
     meta.textContent = `${c.rest_seconds}s rest · scale ${c.scale_pct}% · spacing ${c.line_spacing_pct}% · ${c.line_count} lines` +
-      (c.feasible ? "" : " · NOT FEASIBLE (<90% or <4 lines)");
+      (c.warning_preview ? ` · Note: ${c.warning_preview}` : "");
 
     btn.appendChild(top);
     btn.appendChild(meta);
-    if (c.feasible) {
-      btn.addEventListener("click", () => {
-        if (isReplanMode) {
-          replanFromPage({
-            page: pageNum,
-            movement_index: c.movement_index,
-            bar: c.bar,
-          });
-        } else {
-          applyFix({
-            movement_index: c.movement_index,
-            bar: c.bar,
-            replace_page: pageNum,
-          });
-        }
-      });
-    }
+    btn.addEventListener("click", () => {
+      if (isReplanMode) {
+        replanFromPage({
+          page: pageNum,
+          movement_index: c.movement_index,
+          bar: c.bar,
+        });
+      } else {
+        applyFix({
+          movement_index: c.movement_index,
+          bar: c.bar,
+          replace_page: pageNum,
+        });
+      }
+    });
     return btn;
   }
 

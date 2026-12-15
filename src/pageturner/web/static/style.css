@@ -391,6 +391,20 @@ body {
   background: #fde0e0;
 }
 
+.turn-warnings {
+  padding: 0.45rem 0.9rem;
+  border-top: 1px solid #eed27c;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.cand-item.has-warn {
+  border-color: #e6c677;
+  background: #fffdf5;
+}
+
 .btn-danger-outline {
   border-color: #f0b3b7;
   color: var(--bad-text);

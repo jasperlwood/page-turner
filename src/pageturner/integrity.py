@@ -698,6 +698,7 @@ def verify_image_integrity(
     footer_rects_by_page: dict[int, tuple[float, float, float, float]],
     px_per_pt_x: float,
     px_per_pt_y: float,
+    reused_pages: set[int] | None = None,
 ) -> dict:
     """Independently verify pixel-exact source fidelity, zero overlaps, zero foreign bleed, and numbering."""
     page_map = {p.page_number: p for p in pages}
@@ -714,10 +715,11 @@ def verify_image_integrity(
     min_clearance_s = float("inf")
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if len(doc) != len(recs_by_page):
+        expected_pages = len(recs_by_page) + len(reused_pages or ())
+        if len(doc) != expected_pages:
             raise ImageIntegrityError(
                 f"Output page count mismatch during integrity check: PDF has {len(doc)} pages, "
-                f"expected {len(recs_by_page)}."
+                f"expected {expected_pages}."
             )
         for out_pg in sorted(recs_by_page):
             page = doc[out_pg - 1]

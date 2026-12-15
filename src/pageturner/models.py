@@ -295,6 +295,8 @@ class PagePlan:
     compressed: bool = False
     compress_gap_frac: float = 1.0  # clearance as a fraction of the normal gap
     compression_note: str = ""
+    allow_below_min_scale: bool = False
+    overflow_split: bool = False
 
 
 @dataclass

@@ -198,6 +198,7 @@ class Config:
     min_lines_without_scaling: int = 4
     min_lines_normal_page: int = 8
     target_lines_per_page: int = 11
+    manual_min_scale: float = 0.50
     min_half_line_width_frac: float = 0.14
     min_remainder_width_frac: float = 0.14
 

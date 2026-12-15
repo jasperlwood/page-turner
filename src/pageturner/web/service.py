@@ -10,24 +10,35 @@ from typing import Any
 
 import pymupdf
 
+from pageturner.barnumbers import measure_bar_number_style
 from pageturner.cache import (
     cache_path_for,
     compute_file_sha256,
     load_analysis_cache,
 )
-from pageturner.check import BarCountMismatchError
+from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.cli import run_pipeline
+from pageturner.compress import CompressModel, restack_shrunk_pages
 from pageturner.config import Config
-from pageturner.fixes import FixesError, parse_fixes_file
+from pageturner.fixes import FixesError, parse_fixes_file, resolve_fixes
 from pageturner.integrity import ImageIntegrityError
+from pageturner.layout import compose_output_pdf
 from pageturner.models import Movement, System, TurnCandidate
+from pageturner.ownership import compute_page_staff_ownership
+from pageturner.preprocess import preprocess_pages
+from pageturner.render import render_pdf
+from pageturner.report import build_report_data, write_reports
 from pageturner.turns import (
     ManualTurnError,
     MinimumLinesPerPageError,
     TurnPlacementError,
+    _filter_uncuttable_midline_candidates,
     _slice_system_span,
     build_turn_candidates,
     compute_page_fit,
+    plan_pages,
+    verify_min_lines_per_page,
+    verify_turns_inside_silence,
 )
 from pageturner.web.bar_refs import _format_confirmation, parse_bar_reference
 
@@ -171,6 +182,56 @@ def _collect_warnings(report: dict[str, Any], bar_checks: list[dict[str, Any]]) 
     return warnings
 
 
+def _build_turn_warnings(
+    turn: dict[str, Any],
+    page_obj: dict[str, Any] | None,
+    *,
+    cfg: Config,
+    auto_output_pages: int | None,
+    output_pages: int,
+    is_locked: bool,
+    snap_note: str | None = None,
+) -> list[str]:
+    """Return plain-word advisory warnings next to a turn (informational only; never blocks)."""
+    out: list[str] = []
+    if snap_note:
+        out.append(snap_note)
+
+    secs = float(turn.get("silence_seconds", 0.0) or 0.0)
+    if secs < 0.05:
+        out.append("No rest here (0 s)")
+    elif secs < cfg.poor_turn_min_seconds:
+        out.append(f"Very short rest ({secs:.1f} s)")
+    elif secs < cfg.ok_turn_min_seconds:
+        out.append(f"Short rest ({secs:.1f} s)")
+
+    flags = set(turn.get("flags") or ())
+    if bool(turn.get("has_slur_crossing")) or "slur_crossing" in flags:
+        out.append("Slur or tie crosses this barline")
+    if bool(turn.get("has_pickup")) or "pickup_last_beat" in flags:
+        out.append("Pickup in last beat")
+
+    if page_obj is not None:
+        scale = float(page_obj.get("scale", 1.0) or 1.0)
+        if scale < cfg.min_scale - 1e-6:
+            out.append(f"This page must shrink to {int(round(scale * 100))}% to fit")
+        n_lines = int(page_obj.get("line_count", 0) or 0)
+        if 0 < n_lines < cfg.min_lines_without_scaling:
+            out.append(f"Short page ({n_lines} lines)")
+        if bool(page_obj.get("overflow_split")):
+            out.append("Overflow started on a new page before this turn")
+
+    if "single_bar_orphan_line" in flags:
+        out.append("Leaves a 1-bar line")
+    elif bool(turn.get("is_fragment_mid_line")):
+        out.append("Leaves a short fragment line")
+
+    if is_locked and auto_output_pages and output_pages > auto_output_pages:
+        out.append("Adds a page")
+
+    return out
+
+
 class SessionManager:
     """Manages local gitignored session directories, engine cache reuse, and turn history."""
 
@@ -178,6 +239,7 @@ class SessionManager:
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or Config()
+        self._mem_cache: dict[str, dict[str, Any]] = {}
 
     def _session_dir(self, session_id: str) -> Path:
         if not _RE_SESSION_ID.match(session_id or ""):
@@ -223,14 +285,30 @@ class SessionManager:
         confirmation: str | None = None,
     ) -> dict[str, Any]:
         fixed_set = {(int(m), int(b)) for m, b in state.get("fixed_turns", [])}
+        snap_notes = dict(state.get("snap_notes", {}))
+        auto_pages = state.get("auto_output_pages")
+        total_out_pages = int(report["output_pages"])
+        pages_by_no = {int(p["output_page"]): p for p in report.get("pages", [])}
         turns_by_page = {int(t["output_page"]): t for t in report.get("turns", [])}
         turns_out: list[dict[str, Any]] = []
         for t in report.get("turns", []):
             key = (int(t["movement_index"]), int(t["cut_after_bar"]))
+            p_no = int(t["output_page"])
+            is_locked = key in fixed_set
+            snap_msg = snap_notes.get(f"{key[0]}:{key[1]}")
+            turn_warns = _build_turn_warnings(
+                t,
+                pages_by_no.get(p_no),
+                cfg=self.cfg,
+                auto_output_pages=int(auto_pages) if auto_pages is not None else None,
+                output_pages=total_out_pages,
+                is_locked=is_locked,
+                snap_note=snap_msg,
+            )
             turns_out.append(
                 {
                     "turn": int(t["turn"]),
-                    "output_page": int(t["output_page"]),
+                    "output_page": p_no,
                     "movement_index": int(t["movement_index"]),
                     "movement_label": str(t["movement_label"]),
                     "orig_page": int(t["orig_page"]),
@@ -244,7 +322,8 @@ class SessionManager:
                     "turn_grade": str(t.get("turn_grade", "bad")),
                     "score": round(float(t.get("score", 0.0)), 2),
                     "reason": str(t.get("reason", "")),
-                    "locked": key in fixed_set,
+                    "locked": is_locked,
+                    "warnings": turn_warns,
                 }
             )
         turns_out_by_page = {t["output_page"]: t for t in turns_out}
@@ -314,15 +393,17 @@ class SessionManager:
         pdf_path = sdir / f"{safe_stem}.pdf"
         pdf_path.write_bytes(pdf_bytes)
 
+        details: dict[str, Any] = {}
         rep = run_pipeline(
             input_pdf=pdf_path,
             out_dir=sdir,
             dpi=self.cfg.dpi,
             min_scale=self.cfg.min_scale,
             include_footer=False,
+            details_out=details,
         )
         _systems, _movements, title_pages = self._load_cached_analysis(sdir, safe_stem, pdf_path)
-        page_h_px = _compute_ref_page_height_px(pdf_path, rep["dpi_used"], title_pages)
+        page_h_px = float(details.get("page_h") or _compute_ref_page_height_px(pdf_path, rep["dpi_used"], title_pages))
 
         state: dict[str, Any] = {
             "session_id": session_id,
@@ -330,12 +411,15 @@ class SessionManager:
             "filename": orig_name,
             "mode": "auto",
             "page_h_px": page_h_px,
+            "auto_output_pages": int(rep["output_pages"]),
             "fixed_turns": [],
             "forbidden_turns": [],
             "extra_directives": [],
+            "snap_notes": {},
             "history": [],
         }
         self._save_state(sdir, state)
+        self._populate_mem_cache(session_id, sdir, state, details=details, title_pages=title_pages)
         return self._build_payload(session_id, rep, state)
 
     def get_session(self, session_id: str) -> dict[str, Any]:
@@ -399,11 +483,26 @@ class SessionManager:
         is_current: bool,
     ) -> dict[str, Any]:
         fits, scale, gap_px = fit
-        feasible = bool(
+        best_fits = bool(
             fits
             and scale >= self.cfg.min_scale - 1e-6
             and (n_lines >= self.cfg.min_lines_without_scaling or c.is_piece_end)
         )
+        warnings_preview: list[str] = []
+        secs = float(c.silence_seconds)
+        if secs < 0.05:
+            warnings_preview.append("No rest (0 s)")
+        elif secs < self.cfg.poor_turn_min_seconds:
+            warnings_preview.append(f"Very short rest ({secs:.1f} s)")
+        elif secs < self.cfg.ok_turn_min_seconds:
+            warnings_preview.append(f"Short rest ({secs:.1f} s)")
+        if scale < self.cfg.min_scale - 1e-6:
+            warnings_preview.append(f"Needs {int(round(scale * 100))}% scale")
+        if n_lines < self.cfg.min_lines_without_scaling and not c.is_piece_end:
+            warnings_preview.append(f"Short page ({n_lines} lines)")
+        if bool(getattr(c, "is_fragment_mid_line", False)):
+            warnings_preview.append("Leaves a fragment line")
+
         default_gap = max(1.0, 2.4 * s_med)
         next_bar = c.cut_after_bar + 1 if c.cut_after_bar < mvt.bar_count else 1
         return {
@@ -425,24 +524,117 @@ class SessionManager:
             "line_spacing_px": round(float(gap_px), 1),
             "line_spacing_pct": round(min(100.0, max(0.0, 100.0 * gap_px / default_gap)), 1),
             "line_count": int(n_lines),
-            "feasible": feasible,
+            "feasible": best_fits,
+            "selectable": True,
+            "warning_preview": "; ".join(warnings_preview),
             "is_current": is_current,
             "is_piece_end": bool(c.is_piece_end),
             "reason": str(c.reason),
         }
 
+    def _populate_mem_cache(
+        self,
+        session_id: str,
+        sdir: Path,
+        state: dict[str, Any],
+        *,
+        details: dict[str, Any] | None = None,
+        title_pages: set[int] | None = None,
+    ) -> dict[str, Any]:
+        stem = state["stem"]
+        pdf_path = sdir / f"{stem}.pdf"
+        if details is not None and details.get("pages") is not None:
+            pages = details["pages"]
+            systems = details["systems"]
+            movements = details["movements"]
+            ownership_by_page = details.get("ownership_by_page")
+            page_h = float(details.get("page_h") or state["page_h_px"])
+            bn_style = details.get("bn_style") or measure_bar_number_style(systems, pages=pages)
+            reading_warnings = list(details.get("reading_warnings") or ())
+            prev_plans = details.get("page_plans")
+            prev_metrics = details.get("rendered_metrics")
+            prev_fc = details.get("flagged_crossings")
+        else:
+            systems, movements, cached_tp = self._load_cached_analysis(sdir, stem, pdf_path)
+            t_set = title_pages if title_pages is not None else cached_tp
+            pages = render_pdf(pdf_path, dpi=self.cfg.dpi, cfg=self.cfg)
+            preprocess_pages(pages, cfg=self.cfg)
+            for pg in pages:
+                pg.is_title_page = pg.page_number in t_set
+            ownership_by_page = None
+            music_pg = [p for p in pages if not p.is_title_page] or pages
+            page_h = float(music_pg[0].height)
+            bn_style = measure_bar_number_style(systems, pages=pages)
+            rep = self._load_report(sdir, stem)
+            reading_warnings = list(rep.get("reading", {}).get("barline_warnings", []))
+            prev_plans = None
+            prev_metrics = None
+            prev_fc = None
+
+        if ownership_by_page is None:
+            sys_by_pg: dict[int, list[System]] = {}
+            for s in sorted(systems, key=lambda it: (it.orig_page, it.orig_system)):
+                sys_by_pg.setdefault(s.orig_page, []).append(s)
+            ownership_by_page = {
+                pg.page_number: compute_page_staff_ownership(pg, sys_by_pg.get(pg.page_number, []))
+                for pg in pages
+                if pg.page_number in sys_by_pg
+            }
+
+        raw_cands = build_turn_candidates(systems, movements, self.cfg)
+        kept_cands = _filter_uncuttable_midline_candidates(
+            raw_cands, systems, pages, None, ownership_by_page=ownership_by_page
+        )
+        kept_keys = {(c.movement_index, c.cut_after_bar) for c in kept_cands}
+        uncuttable_keys = {
+            (c.movement_index, c.cut_after_bar)
+            for c in raw_cands
+            if c.mid_line and not c.is_piece_end and not c.is_movement_end and (c.movement_index, c.cut_after_bar) not in kept_keys
+        }
+        bn_box = (bn_style.dx_s, bn_style.dy_above_y0_s, bn_style.font_height_s)
+        compress_model = CompressModel(pages, systems, page_h, self.cfg, bar_number_box=bn_box)
+
+        entry: dict[str, Any] = {
+            "pages": pages,
+            "systems": systems,
+            "movements": movements,
+            "ownership_by_page": ownership_by_page,
+            "uncuttable_keys": uncuttable_keys,
+            "page_h": page_h,
+            "bn_style": bn_style,
+            "bn_box": bn_box,
+            "compress_model": compress_model,
+            "reading_warnings": reading_warnings,
+            "prev_plans": prev_plans,
+            "prev_metrics": prev_metrics,
+            "prev_fc": prev_fc,
+        }
+        self._mem_cache[session_id] = entry
+        return entry
+
+    def _ensure_mem_cache(
+        self,
+        session_id: str,
+        sdir: Path,
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+        cached = self._mem_cache.get(session_id)
+        if cached is not None:
+            return cached
+        return self._populate_mem_cache(session_id, sdir, state)
+
     def get_candidates_for_page(self, session_id: str, output_page: int) -> dict[str, Any]:
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
         if output_page < 1 or output_page > int(rep["output_pages"]):
             raise SessionNotFoundError(f"Output page {output_page} not found.")
 
-        systems, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        systems, movements = mc["systems"], mc["movements"]
         mvt_map = {m.index: m for m in movements}
-        page_h = float(state["page_h_px"])
+        page_h = float(mc["page_h"])
         fixed_set = {(int(m), int(b)) for m, b in state.get("fixed_turns", [])}
         forbidden_set = {(int(m), int(b)) for m, b in state.get("forbidden_turns", [])}
         candidates = build_turn_candidates(systems, movements, self.cfg, required_cuts=fixed_set)
@@ -455,10 +647,10 @@ class SessionManager:
             lines = _slice_system_span(systems, c_start, c_end)
             if not lines:
                 continue
-            if len(lines) > 18:
+            if len(lines) > 22:
                 break
             fits, scale, gap_px = compute_page_fit(lines, page_h, self.cfg)
-            if scale < 0.70:
+            if scale < self.cfg.manual_min_scale - 0.05:
                 break
             s_med = sum(ln.staff_space for ln in lines) / float(len(lines))
             mvt = mvt_map[c_end.movement_index]
@@ -486,6 +678,14 @@ class SessionManager:
             and not it["is_piece_end"]
             and (int(it["movement_index"]), int(it["bar"])) not in forbidden_set
         ][:3]
+        if not top_alts:
+            top_alts = [
+                it
+                for it in items
+                if not it["is_current"]
+                and not it["is_piece_end"]
+                and (int(it["movement_index"]), int(it["bar"])) not in forbidden_set
+            ][:3]
         return {
             "session_id": session_id,
             "output_page": output_page,
@@ -572,13 +772,16 @@ class SessionManager:
         forbidden_turns: list[tuple[int, int]] | None = None,
     ) -> dict[str, Any]:
         stem = state["stem"]
+        session_id = str(state["session_id"])
         pdf_path = sdir / f"{stem}.pdf"
+        out_pdf_path = sdir / f"{stem}_ipad.pdf"
+        prev_pdf_backup = sdir / f"_prev_{stem}_ipad.pdf"
         fixes_path = sdir / f"{stem}.fixes.txt"
         cand_fixes_path = sdir / "_candidate.fixes.txt"
         forbidden_list = list(forbidden_turns or ())
 
         artifacts = [
-            sdir / f"{stem}_ipad.pdf",
+            out_pdf_path,
             sdir / f"{stem}_report.json",
             sdir / f"{stem}_report.md",
         ]
@@ -600,20 +803,130 @@ class SessionManager:
             # Remove existing <stem>.fixes.txt so run_pipeline(..., fixes=None) does not auto-load it.
             fixes_path.unlink()
 
+        needs_full_pipeline = any(
+            d.startswith(("time ", "tempo ")) for d in extra_directives
+        )
+
         try:
-            rep = run_pipeline(
-                input_pdf=pdf_path,
-                out_dir=sdir,
-                dpi=self.cfg.dpi,
-                min_scale=self.cfg.min_scale,
-                fixes=fixes_arg,
-                include_footer=False,
-            )
-            if float(rep.get("min_observed_scale", 1.0)) < self.cfg.min_scale - 1e-6:
-                raise FixesError(
-                    f"Page would need scale {rep['min_observed_scale'] * 100:.1f}%, below 90%."
+            if needs_full_pipeline:
+                rep = run_pipeline(
+                    input_pdf=pdf_path,
+                    out_dir=sdir,
+                    dpi=self.cfg.dpi,
+                    min_scale=self.cfg.min_scale,
+                    fixes=fixes_arg,
+                    include_footer=False,
                 )
+            else:
+                mc = self._ensure_mem_cache(session_id, sdir, state)
+                systems = mc["systems"]
+                movements = mc["movements"]
+                pages = mc["pages"]
+                c_path = cache_path_for(sdir, stem)
+                previous_run = None
+                if (sdir / f"{stem}_report.json").is_file():
+                    previous_run = json.loads((sdir / f"{stem}_report.json").read_text(encoding="utf-8"))
+                parsed_fixes = parse_fixes_file(fixes_arg) if fixes_arg is not None else None
+                resolved_fixes = (
+                    resolve_fixes(parsed_fixes, systems, movements, previous_run, c_path.name)
+                    if parsed_fixes is not None
+                    else None
+                )
+                dp_diagnostics: dict[str, int] = {}
+                page_plans = plan_pages(
+                    pages,
+                    systems,
+                    movements,
+                    cfg=self.cfg,
+                    fixes=resolved_fixes,
+                    dp_diagnostics_out=dp_diagnostics,
+                    ownership_by_page=mc["ownership_by_page"],
+                    uncuttable_cache=mc["uncuttable_keys"],
+                    compress_model=mc["compress_model"],
+                    skip_compression_fallbacks=True,
+                )
+                restack_shrunk_pages(
+                    page_plans,
+                    pages,
+                    systems,
+                    float(mc["page_h"]),
+                    self.cfg,
+                    bar_number_box=mc["bn_box"],
+                    compress_model=mc["compress_model"],
+                )
+                allow_short_explicit = bool(resolved_fixes is not None and resolved_fixes.forced_cuts)
+                verify_min_lines_per_page(
+                    page_plans,
+                    systems,
+                    cfg=self.cfg,
+                    allow_explicit_short_pages=allow_short_explicit,
+                )
+                explicit_cuts = set(resolved_fixes.forced_cuts) if resolved_fixes is not None else None
+                verify_turns_inside_silence(
+                    page_plans,
+                    systems,
+                    movements,
+                    allow_explicit_cuts=explicit_cuts,
+                )
+                verify_bar_counts(systems, page_plans, movements, pages=None)
+
+                has_prev = (
+                    out_pdf_path.is_file()
+                    and mc.get("prev_plans") is not None
+                    and mc.get("prev_metrics") is not None
+                )
+                if has_prev:
+                    prev_pdf_backup.write_bytes(backups[out_pdf_path])
+                integrity_summary: dict[str, Any] = {}
+                rendered_metrics, flagged_crossings, max_x_dev_px = compose_output_pdf(
+                    pages=pages,
+                    systems=systems,
+                    page_plans=page_plans,
+                    header_library={},
+                    out_pdf_path=out_pdf_path,
+                    cfg=self.cfg,
+                    integrity_out=integrity_summary,
+                    ownership_by_page=mc["ownership_by_page"],
+                    include_footer=False,
+                    prev_pdf_path=(prev_pdf_backup if has_prev else None),
+                    prev_page_plans=mc.get("prev_plans") if has_prev else None,
+                    prev_rendered_metrics=mc.get("prev_metrics") if has_prev else None,
+                    prev_flagged_crossings=mc.get("prev_fc") if has_prev else None,
+                )
+                prev_pdf_backup.unlink(missing_ok=True)
+                bar_checks = verify_bar_counts(
+                    systems, page_plans, movements, rendered_metrics=rendered_metrics, pages=None
+                )
+                rep = build_report_data(
+                    source_name=pdf_path.name,
+                    pages=pages,
+                    systems=systems,
+                    movements=movements,
+                    page_plans=page_plans,
+                    rendered_metrics=rendered_metrics,
+                    bar_checks=bar_checks,
+                    flagged_crossings=flagged_crossings,
+                    max_x_dev_px=max_x_dev_px,
+                    cfg=self.cfg,
+                    mode="auto",
+                    cache_used=True,
+                    cache_file=c_path.name,
+                    fixes_file=f"{stem}.fixes.txt" if fixes_arg is not None else None,
+                    applied_fixes=resolved_fixes.applied_lines if resolved_fixes is not None else None,
+                    previous_run=previous_run,
+                    integrity_summary=integrity_summary,
+                    dp_diagnostics=dp_diagnostics,
+                    compression_fallbacks=[],
+                )
+                if mc["reading_warnings"]:
+                    rep["reading"]["barline_warnings"] = list(mc["reading_warnings"])
+                    rep["reading"]["guess_count"] += len(mc["reading_warnings"])
+                write_reports(sdir, stem, rep)
+                mc["prev_plans"] = page_plans
+                mc["prev_metrics"] = rendered_metrics
+                mc["prev_fc"] = flagged_crossings
         except Exception:
+            prev_pdf_backup.unlink(missing_ok=True)
             for p, data in backups.items():
                 p.write_bytes(data)
             if fixes_backup is not None:
@@ -637,7 +950,50 @@ class SessionManager:
             "fixed_turns": [(int(m), int(b)) for m, b in state.get("fixed_turns", [])],
             "forbidden_turns": [(int(m), int(b)) for m, b in state.get("forbidden_turns", [])],
             "extra_directives": list(state.get("extra_directives", [])),
+            "snap_notes": dict(state.get("snap_notes", {})),
         }
+
+    @staticmethod
+    def _snap_to_nearest_barline(
+        systems: list[System],
+        movements: list[Movement],
+        candidates: list[TurnCandidate],
+        target_mvt: int,
+        target_bar: int,
+    ) -> tuple[tuple[int, int] | None, str | None]:
+        """Snap a requested cut point to `(target_mvt, target_bar)` if a barline, else nearest barline."""
+        mvt_labels = {m.index: m.label for m in movements}
+        lbl = mvt_labels.get(target_mvt, str(target_mvt))
+        interior = [
+            c
+            for c in candidates[1:]
+            if c.movement_index == target_mvt and not c.is_piece_end
+        ]
+        if not interior:
+            return (None, None)
+        cand_keys = {(c.movement_index, c.cut_after_bar) for c in interior}
+        if (target_mvt, target_bar) in cand_keys:
+            return ((target_mvt, target_bar), None)
+
+        # If target_bar lies inside a multi-bar rest, snap to that rest's bar_end if valid
+        for sys_obj in systems:
+            if sys_obj.movement_index != target_mvt:
+                continue
+            for m in sys_obj.measures:
+                if m.bar_start <= target_bar <= m.bar_end and (target_mvt, m.bar_end) in cand_keys:
+                    return (
+                        (target_mvt, m.bar_end),
+                        f"Bar {lbl}:{target_bar} is inside a {m.bar_span}-bar rest (not a barline); snapped to barline {lbl}:{m.bar_end}.",
+                    )
+
+        nearest = min(
+            interior,
+            key=lambda c: (abs(c.cut_after_bar - target_bar), -c.grade_rank, -c.score),
+        )
+        return (
+            (nearest.movement_index, nearest.cut_after_bar),
+            f"Bar {lbl}:{target_bar} is not a barline; snapped to nearest barline {lbl}:{nearest.cut_after_bar}.",
+        )
 
     def _resolve_target_cut(
         self,
@@ -693,7 +1049,9 @@ class SessionManager:
         stem = state["stem"]
         pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
-        systems, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        systems, movements = mc["systems"], mc["movements"]
+        mvt_map = {m.index: m for m in movements}
         mvt_labels = {m.index: m.label for m in movements}
 
         resolved, err_resp = self._resolve_target_cut(
@@ -702,68 +1060,28 @@ class SessionManager:
         if err_resp is not None:
             return err_resp
         assert resolved is not None
-        target_mvt, target_bar, conf_msg = resolved
+        req_mvt, req_bar, conf_msg = resolved
 
-        page_h = float(state["page_h_px"])
         snap = self._snapshot_state(state)
         old_fixed = snap["fixed_turns"]
         old_forbidden = snap["forbidden_turns"]
         extra_directives = snap["extra_directives"]
 
-        candidates = build_turn_candidates(systems, movements, self.cfg, required_cuts=set(old_fixed) | {(target_mvt, target_bar)})
-        cand_keys = {(c.movement_index, c.cut_after_bar): c for c in candidates[1:] if not c.is_piece_end}
-
-        if (target_mvt, target_bar) not in cand_keys:
-            nearest = self._nearest_feasible_for_target(
-                systems, movements, candidates, rep, target_mvt, target_bar, page_h, replace_page
-            )
+        candidates = build_turn_candidates(systems, movements, self.cfg, required_cuts=set(old_fixed) | {(req_mvt, req_bar)})
+        snapped_key, snap_note = self._snap_to_nearest_barline(
+            systems, movements, candidates, req_mvt, req_bar
+        )
+        if snapped_key is None:
             payload = self._build_payload(session_id, rep, state)
-            payload.update(
-                {
-                    "error": (
-                        f"Bar {mvt_labels[target_mvt]}:{target_bar} is not an available turn barline "
-                        "(it may lie inside a multi-bar rest, narrow mid-line edge, or end of the piece)."
-                    ),
-                    "feasible": False,
-                    "nearest_candidates": nearest,
-                }
-            )
-            return (422, payload)
+            payload["error"] = f"No barlines available in Movement {mvt_labels[req_mvt]}."
+            return (400, payload)
 
-        if replace_page is not None:
-            try:
-                start_idx, _ = self._page_start_candidate(int(replace_page), rep, candidates)
-            except KeyError:
-                payload = self._build_payload(session_id, rep, state)
-                payload["error"] = f"Output page {replace_page} does not exist."
-                return (400, payload)
-            target_cand = cand_keys[(target_mvt, target_bar)]
-            span_lines = _slice_system_span(systems, candidates[start_idx], target_cand)
-            fits, req_scale, _ = compute_page_fit(span_lines, page_h, self.cfg)
-            if not span_lines or not fits or req_scale < self.cfg.min_scale - 1e-6:
-                nearest = self._nearest_feasible_for_target(
-                    systems, movements, candidates, rep, target_mvt, target_bar, page_h, replace_page
-                )
-                payload = self._build_payload(session_id, rep, state)
-                if not span_lines:
-                    reason = (
-                        f"Bar {mvt_labels[target_mvt]}:{target_bar} comes before the start of page {replace_page}."
-                    )
-                else:
-                    reason = (
-                        f"Turning after {mvt_labels[target_mvt]}:{target_bar} on page {replace_page} "
-                        f"would require {req_scale * 100:.1f}% scale (minimum allowed is 90%)."
-                    )
-                payload.update(
-                    {
-                        "error": reason,
-                        "feasible": False,
-                        "nearest_candidates": nearest,
-                    }
-                )
-                return (422, payload)
+        target_mvt, target_bar = snapped_key
+        if snap_note is not None:
+            _, _, conf_msg = _format_confirmation(mvt_map[target_mvt], target_bar, movements)
+            conf_msg = f"{snap_note} {conf_msg}"
 
-        # Preserve earlier/other fixed turns; replace old locked turn on replace_page if applicable
+        # Preserve all user-locked turns; replace previous turn on replace_page only if page-scoped.
         new_fixed_set = set(old_fixed)
         if replace_page is not None:
             cur_t = next((t for t in rep.get("turns", []) if int(t["output_page"]) == int(replace_page)), None)
@@ -774,35 +1092,26 @@ class SessionManager:
         new_fixed = sorted(new_fixed_set)
         new_forbidden = sorted(k for k in old_forbidden if k != (target_mvt, target_bar))
 
+        new_snap_notes = {
+            k: v for k, v in snap["snap_notes"].items()
+            if k in {f"{m}:{b}" for m, b in new_fixed}
+        }
+        if snap_note is not None:
+            new_snap_notes[f"{target_mvt}:{target_bar}"] = snap_note
+
         try:
             new_rep = self._run_transactional_fixes(
                 sdir, state, new_fixed, mvt_labels, extra_directives, forbidden_turns=new_forbidden
             )
         except (FixesError, ManualTurnError, MinimumLinesPerPageError, TurnPlacementError, BarCountMismatchError, ImageIntegrityError) as exc:
-            nearest = self._nearest_feasible_for_target(
-                systems, movements, candidates, rep, target_mvt, target_bar, page_h, replace_page
-            )
             payload = self._build_payload(session_id, rep, state)
-            msg = str(exc)
-            if "min_scale" in msg or "0.90" in msg or "90%" in msg:
-                plain = (
-                    f"Turning after {mvt_labels[target_mvt]}:{target_bar} would force a page below "
-                    f"90% scale (or under {self.cfg.min_lines_without_scaling} lines)."
-                )
-            else:
-                plain = msg
-            payload.update(
-                {
-                    "error": plain,
-                    "feasible": False,
-                    "nearest_candidates": nearest,
-                }
-            )
+            payload["error"] = str(exc)
             return (422, payload)
 
         state.setdefault("history", []).append(snap)
         state["fixed_turns"] = [[m, b] for m, b in new_fixed]
         state["forbidden_turns"] = [[m, b] for m, b in new_forbidden]
+        state["snap_notes"] = new_snap_notes
         self._save_state(sdir, state)
         return (200, self._build_payload(session_id, new_rep, state, confirmation=conf_msg))
 
@@ -816,9 +1125,9 @@ class SessionManager:
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
-        _, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        movements = mc["movements"]
         mvt_map = {m.index: m for m in movements}
         mvt_labels = {m.index: m.label for m in movements}
 
@@ -833,6 +1142,10 @@ class SessionManager:
         new_fixed = sorted(k for k in snap["fixed_turns"] if k != target)
         new_forbidden = sorted(set(snap["forbidden_turns"]) | {target})
         extra_directives = snap["extra_directives"]
+        new_snap_notes = {
+            k: v for k, v in snap["snap_notes"].items()
+            if k != f"{target[0]}:{target[1]}"
+        }
 
         try:
             new_rep = self._run_transactional_fixes(
@@ -846,6 +1159,7 @@ class SessionManager:
         state.setdefault("history", []).append(snap)
         state["fixed_turns"] = [[m, b] for m, b in new_fixed]
         state["forbidden_turns"] = [[m, b] for m, b in new_forbidden]
+        state["snap_notes"] = new_snap_notes
         self._save_state(sdir, state)
         return (
             200,
@@ -866,11 +1180,10 @@ class SessionManager:
         movement_index: int | None = None,
         bar: int | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Lock all turns before `page`, set page's turn, and re-lay everything after automatically."""
+        """Lock all turns before `page`, preserve all existing user locks, set page's turn, and re-lay around them."""
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
         total_pages = int(rep["output_pages"])
         if page < 1 or page > total_pages:
@@ -878,7 +1191,9 @@ class SessionManager:
             payload["error"] = f"Output page {page} does not exist."
             return (400, payload)
 
-        systems, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        systems, movements = mc["systems"], mc["movements"]
+        mvt_map = {m.index: m for m in movements}
         mvt_labels = {m.index: m.label for m in movements}
 
         resolved, err_resp = self._resolve_target_cut(
@@ -887,100 +1202,61 @@ class SessionManager:
         if err_resp is not None:
             return err_resp
         assert resolved is not None
-        target_mvt, target_bar, conf_msg = resolved
+        req_mvt, req_bar, conf_msg = resolved
 
         prior_locked = [
             (int(t["movement_index"]), int(t["cut_after_bar"]))
             for t in rep.get("turns", [])
             if int(t["output_page"]) < page
         ]
-        page_h = float(state["page_h_px"])
         snap = self._snapshot_state(state)
+        old_fixed = set(snap["fixed_turns"])
+        cur_t = next((t for t in rep.get("turns", []) if int(t["output_page"]) == page), None)
+        if cur_t is not None:
+            old_fixed.discard((int(cur_t["movement_index"]), int(cur_t["cut_after_bar"])))
+
         candidates = build_turn_candidates(
             systems,
             movements,
             self.cfg,
-            required_cuts=set(prior_locked) | {(target_mvt, target_bar)},
+            required_cuts=set(prior_locked) | old_fixed | {(req_mvt, req_bar)},
         )
-        cand_keys = {(c.movement_index, c.cut_after_bar): c for c in candidates[1:] if not c.is_piece_end}
-
-        if (target_mvt, target_bar) not in cand_keys:
-            nearest = self._nearest_feasible_for_target(
-                systems, movements, candidates, rep, target_mvt, target_bar, page_h, page
-            )
+        snapped_key, snap_note = self._snap_to_nearest_barline(
+            systems, movements, candidates, req_mvt, req_bar
+        )
+        if snapped_key is None:
             payload = self._build_payload(session_id, rep, state)
-            payload.update(
-                {
-                    "error": (
-                        f"Bar {mvt_labels[target_mvt]}:{target_bar} is not an available turn barline "
-                        "(it may lie inside a multi-bar rest, narrow mid-line edge, or end of the piece)."
-                    ),
-                    "feasible": False,
-                    "nearest_candidates": nearest,
-                }
-            )
-            return (422, payload)
+            payload["error"] = f"No barlines available in Movement {mvt_labels[req_mvt]}."
+            return (400, payload)
 
-        start_idx, _ = self._page_start_candidate(page, rep, candidates)
-        target_cand = cand_keys[(target_mvt, target_bar)]
-        span_lines = _slice_system_span(systems, candidates[start_idx], target_cand)
-        fits, req_scale, _ = compute_page_fit(span_lines, page_h, self.cfg)
-        if not span_lines or not fits or req_scale < self.cfg.min_scale - 1e-6:
-            nearest = self._nearest_feasible_for_target(
-                systems, movements, candidates, rep, target_mvt, target_bar, page_h, page
-            )
-            payload = self._build_payload(session_id, rep, state)
-            if not span_lines:
-                reason = (
-                    f"Bar {mvt_labels[target_mvt]}:{target_bar} comes before the start of page {page}."
-                )
-            else:
-                reason = (
-                    f"Turning after {mvt_labels[target_mvt]}:{target_bar} on page {page} "
-                    f"would require {req_scale * 100:.1f}% scale (minimum allowed is 90%)."
-                )
-            payload.update(
-                {
-                    "error": reason,
-                    "feasible": False,
-                    "nearest_candidates": nearest,
-                }
-            )
-            return (422, payload)
+        target_mvt, target_bar = snapped_key
+        if snap_note is not None:
+            _, _, conf_msg = _format_confirmation(mvt_map[target_mvt], target_bar, movements)
+            conf_msg = f"{snap_note} {conf_msg}"
 
-        new_fixed = sorted(set(prior_locked) | {(target_mvt, target_bar)})
-        start_key = (
-            (candidates[start_idx].movement_index, candidates[start_idx].cut_after_bar)
-            if start_idx > 0
-            else None
-        )
-        new_forbidden = sorted(
-            k for k in snap["forbidden_turns"]
-            if start_key is not None and k < start_key
-        )
+        new_fixed = sorted(set(prior_locked) | old_fixed | {(target_mvt, target_bar)})
+        new_forbidden = sorted(k for k in snap["forbidden_turns"] if k != (target_mvt, target_bar))
         extra_directives = snap["extra_directives"]
+        new_snap_notes = {
+            k: v for k, v in snap["snap_notes"].items()
+            if k in {f"{m}:{b}" for m, b in new_fixed}
+        }
+        if snap_note is not None:
+            new_snap_notes[f"{target_mvt}:{target_bar}"] = snap_note
 
         try:
             new_rep = self._run_transactional_fixes(
                 sdir, state, new_fixed, mvt_labels, extra_directives, forbidden_turns=new_forbidden
             )
         except (FixesError, ManualTurnError, MinimumLinesPerPageError, TurnPlacementError, BarCountMismatchError, ImageIntegrityError) as exc:
-            nearest = self._nearest_feasible_for_target(
-                systems, movements, candidates, rep, target_mvt, target_bar, page_h, page
-            )
             payload = self._build_payload(session_id, rep, state)
-            payload.update(
-                {
-                    "error": str(exc),
-                    "feasible": False,
-                    "nearest_candidates": nearest,
-                }
-            )
+            payload["error"] = str(exc)
             return (422, payload)
 
         state.setdefault("history", []).append(snap)
         state["fixed_turns"] = [[m, b] for m, b in new_fixed]
         state["forbidden_turns"] = [[m, b] for m, b in new_forbidden]
+        state["snap_notes"] = new_snap_notes
         self._save_state(sdir, state)
         return (
             200,
@@ -1002,8 +1278,8 @@ class SessionManager:
             rep = self._load_report(sdir, stem)
             return (200, self._build_payload(session_id, rep, state, confirmation="Already in auto layout."))
 
-        pdf_path = sdir / f"{stem}.pdf"
-        _, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        movements = mc["movements"]
         mvt_labels = {m.index: m.label for m in movements}
         new_rep = self._run_transactional_fixes(sdir, state, [], mvt_labels, [], forbidden_turns=[])
 
@@ -1011,6 +1287,7 @@ class SessionManager:
         state["fixed_turns"] = []
         state["forbidden_turns"] = []
         state["extra_directives"] = []
+        state["snap_notes"] = {}
         self._save_state(sdir, state)
         return (200, self._build_payload(session_id, new_rep, state, confirmation="Reset all turns to Auto."))
 
@@ -1018,8 +1295,8 @@ class SessionManager:
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
-        _, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        movements = mc["movements"]
         mvt_labels = {m.index: m.label for m in movements}
 
         snap = self._snapshot_state(state)
@@ -1030,6 +1307,10 @@ class SessionManager:
             return self._build_payload(session_id, rep, state)
 
         new_fixed = [k for k in old_fixed if k != target]
+        new_snap_notes = {
+            k: v for k, v in snap["snap_notes"].items()
+            if k != f"{target[0]}:{target[1]}"
+        }
         new_rep = self._run_transactional_fixes(
             sdir,
             state,
@@ -1040,6 +1321,7 @@ class SessionManager:
         )
         state.setdefault("history", []).append(snap)
         state["fixed_turns"] = [[m, b] for m, b in new_fixed]
+        state["snap_notes"] = new_snap_notes
         self._save_state(sdir, state)
         lbl = mvt_labels.get(target[0], str(target[0]))
         return self._build_payload(
@@ -1050,7 +1332,6 @@ class SessionManager:
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
         history = state.get("history", [])
         if not history:
@@ -1058,12 +1339,14 @@ class SessionManager:
             payload["error"] = "Nothing to undo."
             return (400, payload)
 
-        _, movements, _ = self._load_cached_analysis(sdir, stem, pdf_path)
+        mc = self._ensure_mem_cache(session_id, sdir, state)
+        movements = mc["movements"]
         mvt_labels = {m.index: m.label for m in movements}
         prev = history.pop()
         prev_fixed = [(int(m), int(b)) for m, b in prev.get("fixed_turns", [])]
         prev_forbidden = [(int(m), int(b)) for m, b in prev.get("forbidden_turns", [])]
         prev_extra = list(prev.get("extra_directives", []))
+        prev_snaps = dict(prev.get("snap_notes", {}))
 
         new_rep = self._run_transactional_fixes(
             sdir, state, prev_fixed, mvt_labels, prev_extra, forbidden_turns=prev_forbidden
@@ -1071,6 +1354,7 @@ class SessionManager:
         state["fixed_turns"] = [[m, b] for m, b in prev_fixed]
         state["forbidden_turns"] = [[m, b] for m, b in prev_forbidden]
         state["extra_directives"] = prev_extra
+        state["snap_notes"] = prev_snaps
         state["history"] = history
         self._save_state(sdir, state)
         return (200, self._build_payload(session_id, new_rep, state, confirmation="Undid the last change."))

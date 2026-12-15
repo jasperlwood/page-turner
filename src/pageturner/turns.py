@@ -936,7 +936,11 @@ def _run_dp_pass(
             nxt_ne = idx_s
         next_non_empty[idx_s] = nxt_ne
 
-    def _span_fit_fast(c_start: TurnCandidate, c_end: TurnCandidate) -> tuple[bool, float, float, int]:
+    def _span_fit_fast(
+        c_start: TurnCandidate,
+        c_end: TurnCandidate,
+        min_scale_override: float | None = None,
+    ) -> tuple[bool, float, float, int]:
         s_first = c_start.global_system_index + (1 if c_start.index > 0 and not c_start.mid_line else 0)
         s_last = c_end.global_system_index
         if s_last < s_first or s_first >= n_sys:
@@ -948,6 +952,7 @@ def _run_dp_pass(
         n_lines = prefix_cnt[s_last + 1] - prefix_cnt[s_first]
         if n_lines <= 0 or usable_h <= 0.0:
             return (False, 0.0, 0.0, 0)
+        eff_min_scale = min_scale if min_scale_override is None else float(min_scale_override)
         sum_h = prefix_h[s_last + 1] - prefix_h[s_first]
         s_med = (prefix_s[s_last + 1] - prefix_s[s_first]) / float(n_lines)
         default_gap = 2.4 * s_med
@@ -956,13 +961,13 @@ def _run_dp_pass(
             if sum_h <= usable_h:
                 return (True, 1.0, 0.0, 1)
             sc = usable_h / sum_h
-            return (sc >= min_scale, float(sc), 0.0, 1)
+            return (sc >= eff_min_scale - 1e-6, float(sc), 0.0, 1)
         avail = usable_h - sum_h
         req_gap = (n_lines - 1) * min_gap
         if avail >= req_gap:
             return (True, 1.0, float(min(default_gap, avail / (n_lines - 1))), n_lines)
         sc = usable_h / (sum_h + req_gap)
-        return (bool(sc >= min_scale - 1e-6), float(max(0.0, sc)), float(min_gap), n_lines)
+        return (bool(sc >= eff_min_scale - 1e-6), float(max(0.0, sc)), float(min_gap), n_lines)
 
     def _sys_range_ends_section(sys_idx: int, b_start: int, b_end: int, next_sys_idx: int) -> bool:
         if next_sys_idx >= 0 and sys_mvts[next_sys_idx] != sys_mvts[sys_idx]:
@@ -1195,7 +1200,11 @@ def _run_dp_pass(
         c_start = candidates[i]
         c_end = candidates[j]
         is_single_span = (i == 0) and c_end.is_piece_end
-        is_forced = (i in req_set) or (j in req_set) or (i in locked_jump)
+        is_forced = (
+            (i in locked_jump)
+            or (j in req_set)
+            or ((i in req_set) and (c_end.is_piece_end or c_end.is_movement_end))
+        )
         bypass_rules = bool(is_forced and bypass_penalties_for_forced)
 
         if no_shrink and scale < 1.0 - 1e-6:
@@ -1288,9 +1297,15 @@ def _run_dp_pass(
                         or n_lines < cfg.min_lines_without_scaling
                     ):
                         return None
-                scale_pen = cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * (
-                    1.0 - scale
-                )
+                if bypass_rules:
+                    if scale < cfg.min_scale - 1e-6:
+                        scale_pen = -1150.0 - 800.0 * (cfg.min_scale - scale)
+                    else:
+                        scale_pen = -120.0 * (1.0 - scale)
+                else:
+                    scale_pen = cfg.penalty_scaled_page_base + cfg.penalty_scale_below_one * (
+                        1.0 - scale
+                    )
         else:
             scale_pen = 0.0
 
@@ -1369,16 +1384,25 @@ def _run_dp_pass(
                 c_end = candidates[j]
                 if j != n_c - 1 and j in forbidden_set and j != locked_jump.get(i, -1):
                     continue
-                if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
+                is_forced_target = (i in locked_jump) or (j in req_set) or (
+                    (i in req_set) and (c_end.is_piece_end or c_end.is_movement_end)
+                )
+                sys_span = c_end.global_system_index - c_start.global_system_index
+                if not is_forced_target and sys_span > 17:
+                    if next_req_after[i] in req_set:
+                        continue
                     break
-                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
+                eff_min_s = cfg.manual_min_scale if (is_forced_target and bypass_penalties_for_forced) else None
+                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end, min_scale_override=eff_min_s)
                 dp_stats["transitions_evaluated"] += 1
                 trans = _score_transition(i, j, 0, n_l, scale) if fits else None
                 cfit: CompressFit | None = None
                 if trans is None and compress is not None:
                     trans, cfit = _score_compressed(i, j, n_l)
                 if trans is None:
-                    if not fits and i not in locked_jump and n_l > 15:
+                    if not fits and not is_forced_target and n_l > 15:
+                        if next_req_after[i] in req_set:
+                            continue
                         break
                     continue
                 if cfit is not None:
@@ -1436,16 +1460,25 @@ def _run_dp_pass(
                 c_end = candidates[j]
                 if j != n_c - 1 and j in forbidden_set and j != locked_jump.get(i, -1):
                     continue
-                if i not in locked_jump and (c_end.global_system_index - c_start.global_system_index > 17):
+                is_forced_target = (i in locked_jump) or (j in req_set) or (
+                    (i in req_set) and (c_end.is_piece_end or c_end.is_movement_end)
+                )
+                sys_span = c_end.global_system_index - c_start.global_system_index
+                if not is_forced_target and sys_span > 17:
+                    if next_req_after[i] in req_set:
+                        continue
                     break
-                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end)
+                eff_min_s = cfg.manual_min_scale if (is_forced_target and bypass_penalties_for_forced) else None
+                fits, scale, gap_px, n_l = _span_fit_fast(c_start, c_end, min_scale_override=eff_min_s)
                 dp_stats["transitions_evaluated"] += 1
                 trans = _score_transition(i, j, next_page_num, n_l, scale) if fits else None
                 cfit2: CompressFit | None = None
                 if trans is None and compress is not None:
                     trans, cfit2 = _score_compressed(i, j, n_l)
                 if trans is None:
-                    if not fits and i not in locked_jump and n_l > 15:
+                    if not fits and not is_forced_target and n_l > 15:
+                        if next_req_after[i] in req_set:
+                            continue
                         break
                     continue
                 if cfit2 is not None:
@@ -1745,10 +1778,29 @@ def _filter_uncuttable_midline_candidates(
     all_systems: list[System],
     pages: list[PageImage],
     required_cuts: set[tuple[int, int]] | None,
+    *,
+    ownership_by_page: dict[int, object] | None = None,
+    uncuttable_cache: set[tuple[int, int]] | None = None,
 ) -> list[TurnCandidate]:
     """Drop non-required mid-line cuts where owned ink crosses the barline past `1.6 s`
     so `layout.compose_output_pdf` will never slice a symbol on the right crop edge."""
     req = required_cuts or set()
+    if uncuttable_cache is not None:
+        kept = [
+            c
+            for c in candidates
+            if (
+                not c.mid_line
+                or c.is_piece_end
+                or c.is_movement_end
+                or (c.movement_index, c.cut_after_bar) in req
+                or (c.movement_index, c.cut_after_bar) not in uncuttable_cache
+            )
+        ]
+        for new_idx, c in enumerate(kept):
+            c.index = new_idx
+        return kept
+
     page_map = {p.page_number: p for p in pages}
     sys_by_idx = {s.global_index: s for s in all_systems}
     sys_by_page: dict[int, list[System]] = {}
@@ -1758,6 +1810,11 @@ def _filter_uncuttable_midline_candidates(
     from pageturner.ownership import compute_page_staff_ownership
 
     own_cache: dict[int, tuple] = {}
+    if ownership_by_page:
+        for pg_no, own_obj in ownership_by_page.items():
+            psys = sorted(sys_by_page.get(pg_no, []), key=lambda x: x.orig_system)
+            idx_map = {ss.global_index: k for k, ss in enumerate(psys)}
+            own_cache[pg_no] = (own_obj.owner_map, idx_map)
     kept: list[TurnCandidate] = []
     for c in candidates:
         if (
@@ -1856,6 +1913,11 @@ def _plan_auto_segment(
     dp_diagnostics_out: dict[str, int] | None = None,
     pages: list[PageImage] | None = None,
     compression_fallbacks_out: list[dict] | None = None,
+    *,
+    ownership_by_page: dict[int, object] | None = None,
+    uncuttable_cache: set[tuple[int, int]] | None = None,
+    compress_model_cache: CompressModel | None = None,
+    skip_compression_fallbacks: bool = False,
 ) -> list[PagePlan]:
     """Plan pages for `sub_systems`, strongly preferring 100%-scale solutions."""
     if not sub_systems:
@@ -1863,7 +1925,14 @@ def _plan_auto_segment(
     req_cuts = fixes.forced_cuts if fixes is not None else None
     candidates = build_turn_candidates(sub_systems, movements, cfg, required_cuts=req_cuts)
     if pages is not None:
-        candidates = _filter_uncuttable_midline_candidates(candidates, all_systems, pages, req_cuts)
+        candidates = _filter_uncuttable_midline_candidates(
+            candidates,
+            all_systems,
+            pages,
+            req_cuts,
+            ownership_by_page=ownership_by_page,
+            uncuttable_cache=uncuttable_cache,
+        )
     if len(candidates) < 2:
         return []
 
@@ -1891,10 +1960,13 @@ def _plan_auto_segment(
     compress_model: CompressModel | None = None
     full_model: CompressModel | None = None
     if pages is not None and not (fixes is not None and fixes.no_shrink):
-        bn = measure_bar_number_style(all_systems, pages=pages)
-        compress_model = CompressModel(
-            pages, all_systems, page_h, cfg, bar_number_box=(bn.dx_s, bn.dy_above_y0_s, bn.font_height_s)
-        )
+        if compress_model_cache is not None:
+            compress_model = compress_model_cache
+        else:
+            bn = measure_bar_number_style(all_systems, pages=pages)
+            compress_model = CompressModel(
+                pages, all_systems, page_h, cfg, bar_number_box=(bn.dx_s, bn.dy_above_y0_s, bn.font_height_s)
+            )
         full_model = compress_model
         comp_out: dict[int, CompressFit] = {}
         dp_b = _run_dp_pass(
@@ -1914,7 +1986,11 @@ def _plan_auto_segment(
             compress_model = None
 
     path, best_scale_at, best_gap_at, chosen_total_score, dp_stats = dp_res
-    if compression_fallbacks_out is not None and full_model is not None:
+    if (
+        not skip_compression_fallbacks
+        and compression_fallbacks_out is not None
+        and full_model is not None
+    ):
         # What did the limits cost? Plan again with the scale limit lowered a little: a rest turn
         # that plan would use, next to a page needing more than the limits, is a reported fallback.
         relaxed_out: dict[int, CompressFit] = {}
@@ -1944,6 +2020,7 @@ def _plan_auto_segment(
         if candidates[k_idx].grade_rank == 0 and not candidates[k_idx].is_movement_end
     )
 
+    forced_cuts_set = fixes.forced_cuts if fixes is not None else set()
     plans: list[PagePlan] = []
     for p_idx in range(len(path) - 1):
         i_start = path[p_idx]
@@ -1954,6 +2031,26 @@ def _plan_auto_segment(
         scale_val = round(best_scale_at[i_end], 4)
         out_p_no = p_idx + 1
         cf_page = compressed_at.get(i_end)
+        end_is_forced = (not cj.is_piece_end) and ((cj.movement_index, cj.cut_after_bar) in forced_cuts_set)
+        start_is_auto_interior = (
+            i_start > 0
+            and ((ci.movement_index, ci.cut_after_bar) not in forced_cuts_set)
+        )
+        is_overflow_split = False
+        if end_is_forced and start_is_auto_interior and p_idx > 0:
+            # Find previous forced anchor (or piece start 0) and see if direct span exceeded manual_min_scale
+            anchor_idx = 0
+            for prev_k in range(p_idx - 1, -1, -1):
+                c_anc = candidates[path[prev_k]]
+                if path[prev_k] == 0 or (c_anc.movement_index, c_anc.cut_after_bar) in forced_cuts_set:
+                    anchor_idx = path[prev_k]
+                    break
+            direct_slices = _slice_system_span(all_systems, candidates[anchor_idx], cj)
+            if direct_slices:
+                fit_d, sc_d, _ = compute_page_fit(direct_slices, page_h, cfg, title_height_px=0.0)
+                if not fit_d and sc_d < cfg.manual_min_scale - 1e-6:
+                    is_overflow_split = True
+        allow_below = bool(scale_val < cfg.min_scale - 1e-6 and (end_is_forced or is_overflow_split))
         if cf_page is not None:
             reason_str = ""
         elif scale_val < 1.0 - 1e-6 and fixes is not None and out_p_no in fixes.ok_to_shrink_pages:
@@ -2027,6 +2124,8 @@ def _plan_auto_segment(
                 compressed=cf_page is not None,
                 compress_gap_frac=round(cf_page.gap_frac, 4) if cf_page is not None else 1.0,
                 compression_note=comp_note,
+                allow_below_min_scale=allow_below,
+                overflow_split=is_overflow_split,
             )
         )
     return plans
@@ -2142,6 +2241,11 @@ def plan_pages(
     fixes: ResolvedFixes | None = None,
     dp_diagnostics_out: dict[str, int] | None = None,
     compression_fallbacks_out: list[dict] | None = None,
+    *,
+    ownership_by_page: dict[int, object] | None = None,
+    uncuttable_cache: set[tuple[int, int]] | None = None,
+    compress_model: CompressModel | None = None,
+    skip_compression_fallbacks: bool = False,
 ) -> list[PagePlan]:
     """Run deterministic DP over turn candidates to produce optimal output pages."""
     if not systems:
@@ -2160,6 +2264,10 @@ def plan_pages(
         dp_diagnostics_out=dp_diagnostics_out,
         pages=pages,
         compression_fallbacks_out=compression_fallbacks_out,
+        ownership_by_page=ownership_by_page,
+        uncuttable_cache=uncuttable_cache,
+        compress_model_cache=compress_model,
+        skip_compression_fallbacks=skip_compression_fallbacks,
     )
 
 

@@ -240,6 +240,8 @@ def build_report_data(
             "has_pickup": bool(t.has_pickup),
             "has_slur_crossing": bool(t.has_slur_crossing),
             "is_hard_turn": bool(t.is_hard_turn),
+            "flags": list(t.flags),
+            "is_fragment_mid_line": bool(getattr(t, "is_fragment_mid_line", False)),
             "reason": t.reason,
             "clef_in_force": t.clef_in_force,
             "key_in_force": t.key_in_force,
@@ -307,6 +309,8 @@ def build_report_data(
                 "scale": round(plan.scale, 4),
                 "scale_pct": round(plan.scale * 100.0, 2),
                 "scale_reason": plan.scale_reason,
+                "overflow_split": bool(getattr(plan, "overflow_split", False)),
+                "allow_below_min_scale": bool(getattr(plan, "allow_below_min_scale", False)),
                 "system_gap_px": round(plan.system_gap_px, 2),
                 "bar_span": bar_span_str,
                 "range": (
