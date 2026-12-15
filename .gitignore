@@ -32,6 +32,8 @@ env/
 # Output
 output/
 out/
+web_sessions/
+uploads/
 *.pageturner.json
 *.fixes.txt
 

@@ -692,6 +692,7 @@ def compose_output_pdf(
     cfg: Config = Config(),
     integrity_out: dict | None = None,
     ownership_by_page: dict[int, PageOwnership] | None = None,
+    include_footer: bool = True,
 ) -> tuple[list[RenderedLineMetrics], list[FlaggedCrossing], float]:
     """Compose, verify pixel-by-pixel, and atomically write the repaginated iPad portrait PDF.
 
@@ -878,34 +879,35 @@ def compose_output_pdf(
             rec.bn_point_pt = placed_bn_pts.get(idx_l)
             pasted_records.append(rec)
 
-        # Small light-grey per-page footer strictly inside the bottom margin below music
-        scale_pct_int = int(round(scale * 100.0))
-        footer_text = f"p. {plan.output_page} \u00b7 {scale_pct_int}%"
-        footer_font_pt = max(6.5, 0.0115 * page_h_pt)
-        text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
-        footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
-        last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
-        last_music_bot_pt = last_music_bot_px / px_per_pt_y
-        footer_baseline_pt = min(
-            page_h_pt * 0.985,
-            max(
-                last_music_bot_pt + footer_font_pt + 4.0,
-                (ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac)) / px_per_pt_y,
-            ),
-        )
-        out_page.insert_text(
-            pymupdf.Point(footer_x_pt, footer_baseline_pt),
-            footer_text,
-            fontname="helv",
-            fontsize=footer_font_pt,
-            color=(0.58, 0.58, 0.58),
-        )
-        footer_rects_by_page[plan.output_page] = (
-            footer_x_pt,
-            footer_baseline_pt - footer_font_pt * 1.05,
-            footer_x_pt + text_w_pt,
-            footer_baseline_pt + footer_font_pt * 0.25,
-        )
+        if include_footer:
+            # Small light-grey per-page footer strictly inside the bottom margin below music
+            scale_pct_int = int(round(scale * 100.0))
+            footer_text = f"p. {plan.output_page} \u00b7 {scale_pct_int}%"
+            footer_font_pt = max(6.5, 0.0115 * page_h_pt)
+            text_w_pt = pymupdf.get_text_length(footer_text, fontname="helv", fontsize=footer_font_pt)
+            footer_x_pt = 0.5 * (page_w_pt - text_w_pt)
+            last_music_bot_px = (cur_y_px - gap_px) if prepared else (cfg.top_margin_frac * ref_page.height)
+            last_music_bot_pt = last_music_bot_px / px_per_pt_y
+            footer_baseline_pt = min(
+                page_h_pt * 0.985,
+                max(
+                    last_music_bot_pt + footer_font_pt + 4.0,
+                    (ref_page.height * (1.0 - 0.35 * cfg.bottom_margin_frac)) / px_per_pt_y,
+                ),
+            )
+            out_page.insert_text(
+                pymupdf.Point(footer_x_pt, footer_baseline_pt),
+                footer_text,
+                fontname="helv",
+                fontsize=footer_font_pt,
+                color=(0.58, 0.58, 0.58),
+            )
+            footer_rects_by_page[plan.output_page] = (
+                footer_x_pt,
+                footer_baseline_pt - footer_font_pt * 1.05,
+                footer_x_pt + text_w_pt,
+                footer_baseline_pt + footer_font_pt * 0.25,
+            )
 
     out_doc.set_metadata(
         {

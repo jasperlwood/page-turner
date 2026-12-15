@@ -55,6 +55,7 @@ def run_pipeline(
     turns: str | None = None,
     fixes: str | Path | None = None,
     cfg: Config | None = None,
+    include_footer: bool = True,
 ) -> dict:
     """Execute pipeline Steps 1-6 end-to-end (reusing analysis cache when source PDF is unchanged)."""
     base_cfg = cfg or Config()
@@ -198,6 +199,7 @@ def run_pipeline(
         cfg=active_cfg,
         integrity_out=integrity_summary,
         ownership_by_page=ownership_map,
+        include_footer=include_footer,
     )
 
     # Step 6b: Independent post-render bar-count verification
