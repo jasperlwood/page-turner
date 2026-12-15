@@ -1,0 +1,419 @@
+"""Phase 1 acceptance tests (Tests 1-6, 8-13 + clean exported PDF) for the local web UI."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import threading
+import urllib.request
+from pathlib import Path
+
+import pymupdf
+from werkzeug.serving import make_server
+
+from pageturner.cli import run_pipeline
+from pageturner.models import Movement
+from pageturner.web import create_app
+from pageturner.web.__main__ import build_arg_parser
+from pageturner.web.bar_refs import parse_bar_reference
+from tests.synthetic.engraver import engrave_mscx_to_pdf
+
+SYNTH_DIR = Path(__file__).parent / "synthetic"
+
+
+def _make_part1_pdf(tmp_path: Path, name: str = "part1.pdf") -> Path:
+    pdf_path = tmp_path / name
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+    return pdf_path
+
+
+def _upload_pdf(client, pdf_path: Path):
+    with pdf_path.open("rb") as fh:
+        return client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name)},
+            content_type="multipart/form-data",
+        )
+
+
+def test_web_1_upload_creates_session_and_returns_turns_and_png(tmp_path: Path) -> None:
+    """Acceptance 1: Uploading a synthetic PDF creates a session with pages, turns, grades, and PNGs."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    resp = _upload_pdf(client, pdf_path)
+    assert resp.status_code == 201
+    data = resp.get_json()
+    assert data["session_id"]
+    assert data["output_pages"] >= 2
+    assert len(data["pages"]) == data["output_pages"]
+    assert len(data["turns"]) == data["output_pages"] - 1
+    assert all("silence_seconds" in t and "turn_grade" in t for t in data["turns"])
+
+    png_resp = client.get(data["pages"][0]["image_url"])
+    assert png_resp.status_code == 200
+    assert png_resp.data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_web_2_candidates_api_returns_ranked_feasible_and_infeasible(tmp_path: Path) -> None:
+    """Acceptance 2: Candidates API returns ranked candidates with rest, grade, scale, spacing, feasible."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    sess = _upload_pdf(client, pdf_path).get_json()
+    cand_resp = client.get(f"/api/sessions/{sess['session_id']}/candidates/1")
+    assert cand_resp.status_code == 200
+    body = cand_resp.get_json()
+    cands = body["candidates"]
+    assert len(cands) >= 3
+
+    for c in cands:
+        assert {"bar", "rest_seconds", "grade", "required_scale", "line_spacing_pct", "feasible"} <= set(c)
+        assert isinstance(c["feasible"], bool)
+
+    # Feasible items precede infeasible ones, sorted by score desc among feasible
+    seen_infeasible = False
+    feasible_scores: list[float] = []
+    for c in cands:
+        if c["feasible"]:
+            assert not seen_infeasible
+            feasible_scores.append(c["score"])
+        else:
+            seen_infeasible = True
+    assert feasible_scores == sorted(feasible_scores, reverse=True)
+    assert any(c["feasible"] is True for c in cands)
+    assert any(c["feasible"] is False for c in cands)
+
+
+def test_web_3_bar_reference_parser() -> None:
+    """Acceptance 3: Bar-reference parser handles bare, prefixed, and movement-qualified refs & ambiguity."""
+    mvts_large = [
+        Movement(index=1, label="I", name="I", start_page=1, start_system=1, end_page=4, end_system=6, bar_count=250),
+        Movement(index=2, label="II", name="II", start_page=5, start_system=1, end_page=7, end_system=6, bar_count=80),
+    ]
+
+    for raw in ("232", "m.232", "m232", "bar 232", "BAR  232"):
+        res = parse_bar_reference(raw, mvts_large)
+        assert res.ok is True, raw
+        assert (res.movement_index, res.movement_label, res.bar) == (1, "I", 232)
+
+    for raw in ("II:18", "II 18", "2:18", "2 18", "ii:m.18", "m.II 18"):
+        res = parse_bar_reference(raw, mvts_large)
+        assert res.ok is True, raw
+        assert (res.movement_index, res.movement_label, res.bar) == (2, "II", 18)
+        assert "18" in (res.confirmation or "")
+        assert "19" in (res.confirmation or "")
+
+    # Ambiguous bare bar existing in both I and II (18 <= 80 and 18 <= 250)
+    amb = parse_bar_reference("18", mvts_large)
+    assert amb.ok is False
+    assert amb.ambiguous is True
+    assert [c["bar_ref"] for c in amb.choices] == ["I:18", "II:18"]
+
+    # Reject garbage, empty, incomplete, out-of-range
+    for bad in ("abc", "", "   ", "m.", "bar", "0", "999", "III:5", "II:120"):
+        res = parse_bar_reference(bad, mvts_large)
+        assert res.ok is False, bad
+        assert res.error
+
+
+def test_web_4_non_barline_or_below_90_fix_rejected_without_changing_layout(tmp_path: Path) -> None:
+    """Acceptance 4: Non-barline and <90% scale requests return plain reason + nearest candidates, keeping layout."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    sess = _upload_pdf(client, pdf_path).get_json()
+    sid = sess["session_id"]
+    before_turns = sess["turns"]
+
+    # Bar 4 lies inside the 3-6 multibar rest on System 1 (not a barline)
+    r_nonbl = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "4"})
+    assert r_nonbl.status_code == 422
+    b1 = r_nonbl.get_json()
+    assert b1["feasible"] is False
+    assert "not an available turn barline" in b1["error"].lower()
+    assert len(b1["nearest_candidates"]) >= 1
+
+    # Pick a non-piece-end candidate on page 1 that requires < 90% scale
+    cands = client.get(f"/api/sessions/{sid}/candidates/1").get_json()["candidates"]
+    infeasible_cand = next(
+        c for c in cands if not c["feasible"] and c["required_scale"] < 0.90 and not c["is_piece_end"]
+    )
+    r_inf = client.post(
+        f"/api/sessions/{sid}/fix",
+        json={
+            "movement_index": infeasible_cand["movement_index"],
+            "bar": infeasible_cand["bar"],
+            "replace_page": 1,
+        },
+    )
+    assert r_inf.status_code == 422
+    b2 = r_inf.get_json()
+    assert b2["feasible"] is False
+    assert "90%" in b2["error"]
+    assert len(b2["nearest_candidates"]) >= 1
+
+    after = client.get(f"/api/sessions/{sid}").get_json()
+    assert after["turns"] == before_turns
+
+
+def test_web_5_fixing_turns_preserves_locks_scale_and_bar_counts(tmp_path: Path) -> None:
+    """Acceptance 5: Fixing a turn re-lays out, keeps earlier locks, >=90% scale, and valid bar counts."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    sess = _upload_pdf(client, pdf_path).get_json()
+    sid = sess["session_id"]
+    cur_t1 = sess["turns"][0]
+
+    # Pick an alternative feasible turn on page 1
+    cands1 = client.get(f"/api/sessions/{sid}/candidates/1").get_json()["candidates"]
+    alt1 = next(
+        c
+        for c in cands1
+        if c["feasible"] and (c["movement_index"], c["bar"]) != (cur_t1["movement_index"], cur_t1["cut_after_bar"])
+    )
+    res1 = client.post(
+        f"/api/sessions/{sid}/fix",
+        json={"bar_ref": f"m.{alt1['bar']}", "replace_page": 1},
+    )
+    assert res1.status_code == 200
+    d1 = res1.get_json()
+    assert any(t["cut_after_bar"] == alt1["bar"] and t["locked"] for t in d1["turns"])
+    assert d1["min_observed_scale"] >= 0.90
+    assert d1["bar_count_ok"] is True
+    assert f"new page starts at bar {alt1['bar'] + 1}" in d1["confirmation"].lower()
+
+    # If multiple turns exist, fix a second turn and verify the first lock remains
+    if d1["output_pages"] >= 3:
+        cands2 = client.get(f"/api/sessions/{sid}/candidates/2").get_json()["candidates"]
+        alt2 = next(c for c in cands2 if c["feasible"] and not c["is_current"])
+        res2 = client.post(
+            f"/api/sessions/{sid}/fix",
+            json={"movement_index": alt2["movement_index"], "bar": alt2["bar"], "replace_page": 2},
+        )
+        if res2.status_code == 200:
+            d2 = res2.get_json()
+            assert any(t["cut_after_bar"] == alt1["bar"] and t["locked"] for t in d2["turns"])
+            assert any(t["cut_after_bar"] == alt2["bar"] and t["locked"] for t in d2["turns"])
+            assert d2["min_observed_scale"] >= 0.90
+            assert d2["bar_count_ok"] is True
+
+
+def test_web_6_auto_matches_cli_on_synthetic_part(tmp_path: Path) -> None:
+    """Acceptance 6 (web vs CLI): Auto mode via web API matches CLI turns and bar counts identically."""
+    pdf_path = _make_part1_pdf(tmp_path)
+    cli_rep = run_pipeline(pdf_path, out_dir=tmp_path / "cli_out", dpi="auto", min_scale=0.90)
+
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    web_rep = _upload_pdf(client, pdf_path).get_json()
+
+    assert web_rep["output_pages"] == cli_rep["output_pages"]
+    assert web_rep["bar_count_checks"] == cli_rep["bar_count_checks"]
+    cli_cuts = [
+        (t["movement_index"], t["orig_page"], t["orig_system"], t["cut_after_bar"], t["mid_line"])
+        for t in cli_rep["turns"]
+    ]
+    web_cuts = [
+        (t["movement_index"], t["orig_page"], t["orig_system"], t["cut_after_bar"], t["mid_line"])
+        for t in web_rep["turns"]
+    ]
+    assert web_cuts == cli_cuts
+
+
+def test_web_8_sidecar_save_and_load_roundtrip(tmp_path: Path) -> None:
+    """Acceptance 8: Exporting .fixes.txt and loading it into a new session produces identical turns/pages."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    s1 = _upload_pdf(client, pdf_path).get_json()
+    cands1 = client.get(f"/api/sessions/{s1['session_id']}/candidates/1").get_json()["candidates"]
+    alt1 = next(c for c in cands1 if c["feasible"] and not c["is_current"])
+    fixed = client.post(
+        f"/api/sessions/{s1['session_id']}/fix",
+        json={"movement_index": alt1["movement_index"], "bar": alt1["bar"], "replace_page": 1},
+    ).get_json()
+
+    sidecar_resp = client.get(f"/api/sessions/{s1['session_id']}/sidecar")
+    assert sidecar_resp.status_code == 200
+    sidecar_text = sidecar_resp.data.decode("utf-8")
+    assert f"turn after I:{alt1['bar']}" in sidecar_text
+
+    # Load into a brand-new session
+    s2 = _upload_pdf(client, pdf_path).get_json()
+    load_resp = client.post(
+        f"/api/sessions/{s2['session_id']}/sidecar",
+        json={"content": sidecar_text},
+    )
+    assert load_resp.status_code == 200
+    reloaded = load_resp.get_json()
+    assert reloaded["output_pages"] == fixed["output_pages"]
+    assert [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in reloaded["turns"]
+    ] == [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in fixed["turns"]
+    ]
+    assert reloaded["bar_count_checks"] == fixed["bar_count_checks"]
+
+
+def test_web_9_multi_step_undo_restores_previous_state(tmp_path: Path) -> None:
+    """Acceptance 9: Multi-step Undo restores prior turn sets cleanly."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    s0 = _upload_pdf(client, pdf_path).get_json()
+    sid = s0["session_id"]
+    assert s0["can_undo"] is False
+
+    cands = client.get(f"/api/sessions/{sid}/candidates/1").get_json()["candidates"]
+    alt1 = next(c for c in cands if c["feasible"] and not c["is_current"])
+    s1 = client.post(
+        f"/api/sessions/{sid}/fix",
+        json={"movement_index": alt1["movement_index"], "bar": alt1["bar"], "replace_page": 1},
+    ).get_json()
+    assert s1["undo_steps"] == 1
+
+    # Second change: unlock the fixed turn
+    s2 = client.post(
+        f"/api/sessions/{sid}/unlock",
+        json={"movement_index": alt1["movement_index"], "bar": alt1["bar"]},
+    ).get_json()
+    assert s2["undo_steps"] == 2
+    assert s2["turns"] == s0["turns"]
+
+    # Undo step 2 -> back to s1
+    u1 = client.post(f"/api/sessions/{sid}/undo")
+    assert u1.status_code == 200
+    d_u1 = u1.get_json()
+    assert d_u1["turns"] == s1["turns"]
+    assert d_u1["undo_steps"] == 1
+
+    # Undo step 1 -> back to s0
+    u2 = client.post(f"/api/sessions/{sid}/undo")
+    assert u2.status_code == 200
+    d_u2 = u2.get_json()
+    assert d_u2["turns"] == s0["turns"]
+    assert d_u2["can_undo"] is False
+
+
+def test_web_10_checks_and_warnings_present_and_mismatch_blocks_download(tmp_path: Path) -> None:
+    """Acceptance 10: Every layout response includes checks & warnings; mismatch blocks PDF download."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    sess = _upload_pdf(client, pdf_path).get_json()
+    sid = sess["session_id"]
+    assert isinstance(sess["bar_count_checks"], list) and len(sess["bar_count_checks"]) == 1
+    assert isinstance(sess["warnings"], list)
+    assert sess["bar_count_ok"] is True
+
+    # Simulate a bar-count mismatch in the session report and verify /download is blocked (409)
+    rep_path = tmp_path / "sessions" / sid / f"{pdf_path.stem}_report.json"
+    rep_data = json.loads(rep_path.read_text(encoding="utf-8"))
+    rep_data["bar_count_checks"][0]["matched"] = False
+    rep_data["bar_count_checks"][0]["output_bars"] -= 1
+    rep_path.write_text(json.dumps(rep_data), encoding="utf-8")
+
+    bad_sess = client.get(f"/api/sessions/{sid}").get_json()
+    assert bad_sess["bar_count_ok"] is False
+    assert any("mismatch" in w.lower() for w in bad_sess["warnings"])
+
+    dl_bad = client.get(f"/api/sessions/{sid}/download")
+    assert dl_bad.status_code == 409
+
+
+def test_web_clean_exported_pdf_has_no_footers_or_percentages(tmp_path: Path) -> None:
+    """Dec 14 requirement: Web-exported PDF has no added page numbers or percentages; bar numbers stay."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    pdf_path = _make_part1_pdf(tmp_path)
+
+    sess = _upload_pdf(client, pdf_path).get_json()
+    dl = client.get(f"/api/sessions/{sess['session_id']}/download")
+    assert dl.status_code == 200
+    assert dl.data.startswith(b"%PDF")
+
+    with pymupdf.open(stream=dl.data, filetype="pdf") as doc:
+        assert len(doc) == sess["output_pages"]
+        for pg_idx, page in enumerate(doc, start=1):
+            txt = page.get_text("text")
+            assert f"p. {pg_idx}" not in txt
+            assert "%" not in txt
+            # Added/kept bar numbers remain on the page
+            words = [w[4] for w in page.get_text("words")]
+            assert any(w.isdigit() for w in words)
+
+
+def test_web_11_default_bind_0000_and_non_localhost_request(tmp_path: Path) -> None:
+    """Acceptance 11: Default host is 0.0.0.0; non-localhost Host requests receive page & static assets."""
+    parser = build_arg_parser()
+    assert parser.parse_args([]).host == "0.0.0.0"
+
+    app = create_app(work_dir=tmp_path / "sessions")
+    srv = make_server("127.0.0.1", 0, app)
+    port = srv.server_port
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in ("/", "/static/style.css", "/static/app.js"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"Host": f"192.168.1.42:{port}"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+                assert len(resp.read()) > 50
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_web_12_no_outbound_network_references_or_calls() -> None:
+    """Acceptance 12: Static assets reference no external hosts; web Python modules make no outbound calls."""
+    web_dir = Path(__file__).resolve().parent.parent / "src" / "pageturner" / "web"
+    static_dir = web_dir / "static"
+
+    for asset in static_dir.iterdir():
+        if asset.is_file():
+            txt = asset.read_text(encoding="utf-8")
+            assert "http://" not in txt.lower(), asset.name
+            assert "https://" not in txt.lower(), asset.name
+            assert "//cdn" not in txt.lower(), asset.name
+
+    forbidden_modules = {"urllib", "requests", "httpx", "aiohttp", "http.client", "ftplib"}
+    for py_file in web_dir.glob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_modules
+                    assert alias.name not in forbidden_modules
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_modules
+                assert node.module not in forbidden_modules
+            elif isinstance(node, ast.Attribute) and node.attr in ("connect", "create_connection"):
+                raise AssertionError(f"Unexpected outbound socket call {node.attr} in {py_file.name}")
+
+
+def test_web_13_privacy_no_music_or_sidecar_files_untracked() -> None:
+    """Acceptance 13: Repo working tree has no music PDFs, PNGs, or sidecars outside gitignored dirs."""
+    repo_root = Path(__file__).resolve().parent.parent
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_root), "status", "--porcelain"],
+        text=True,
+    )
+    for line in out.splitlines():
+        path_str = line[3:].strip().lower()
+        assert not path_str.endswith(".pdf"), line
+        assert not path_str.endswith(".png"), line
+        assert not path_str.endswith(".pageturner.json"), line
+        assert not path_str.endswith(".fixes.txt"), line
