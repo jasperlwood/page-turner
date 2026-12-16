@@ -20,6 +20,7 @@
     loadSidecarInput: document.getElementById("loadSidecarInput"),
     downloadPdfBtn: document.getElementById("downloadPdfBtn"),
     newPdfBtn: document.getElementById("newPdfBtn"),
+    uploadForm: document.getElementById("uploadForm"),
     uploadView: document.getElementById("uploadView"),
     dropZone: document.getElementById("dropZone"),
     pdfInput: document.getElementById("pdfInput"),
@@ -114,9 +115,14 @@
       const fd = new FormData();
       fd.append("file", state.selectedFile);
       const res = await fetch("/api/sessions", { method: "POST", body: fd });
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (parseErr) {
+        data = { error: "Failed to process PDF." };
+      }
       if (!res.ok) {
-        showFeedback("error", data.error || "Failed to process PDF.");
+        showFeedback("error", (data && data.error) || "Failed to process PDF.");
         return;
       }
       state.renderRev += 1;
@@ -586,7 +592,12 @@
     }
   });
 
-  els.startAutoBtn.addEventListener("click", uploadAndStartAuto);
+  if (els.uploadForm) {
+    els.uploadForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      uploadAndStartAuto();
+    });
+  }
   els.barRefForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = els.barRefInput.value.trim();

@@ -25,7 +25,13 @@
   </header>
 
   <main class="container">
+    <div id="feedbackBanner" class="card banner hidden">
+      <div id="feedbackMessage"></div>
+      <div id="feedbackActions" class="feedback-actions"></div>
+    </div>
+
     <!-- Step 1: Choose PDF & Mode -->
+    <form id="uploadForm" method="post" action="#upload">
     <section id="uploadView" class="card upload-card">
       <h1>Choose your PDF</h1>
       <p class="subtitle">
@@ -45,7 +51,7 @@
       <div class="mode-row">
         <h2>Auto mode or page by page?</h2>
         <div class="mode-buttons">
-          <button id="startAutoBtn" class="btn btn-primary btn-large" type="button" disabled>
+          <button id="startAutoBtn" class="btn btn-primary btn-large" type="submit" disabled>
             Auto mode (pick all turns, then fix any spot)
           </button>
           <button id="pageByPageBtn" class="btn btn-large" type="button" disabled title="Coming in Phase 2">
@@ -55,6 +61,7 @@
         <p id="modeHint" class="muted">Auto mode analyses the part once and lets you tap any turn or type a bar reference to adjust it.</p>
       </div>
     </section>
+    </form>
 
     <!-- Workspace View (Auto + Fix) -->
     <section id="workspaceView" class="hidden">
@@ -69,11 +76,6 @@
           <button id="toggleWarningsBtn" class="btn btn-small" type="button">Show</button>
         </div>
         <ul id="warningsList" class="hidden"></ul>
-      </div>
-
-      <div id="feedbackBanner" class="card banner hidden">
-        <div id="feedbackMessage"></div>
-        <div id="feedbackActions" class="feedback-actions"></div>
       </div>
 
       <div class="card fix-bar-card">

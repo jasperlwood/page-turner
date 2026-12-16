@@ -150,6 +150,21 @@ def _setup_pipeline_objects(pdf_path: Path, cfg: Config = Config()):
     return pages, systems, movements, ownership_map
 
 
+def _line_images(img_infos: list[dict]) -> list[dict]:
+    """Ignore the full-page darken composite and keep the line crops, top to bottom."""
+    if len(img_infos) < 2:
+        return img_infos
+
+    def _area(info: dict) -> float:
+        bbox = info["bbox"]
+        return max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+
+    cover = max(range(len(img_infos)), key=lambda i: _area(img_infos[i]))
+    lines = [info for i, info in enumerate(img_infos) if i != cover]
+    lines.sort(key=lambda info: (info["bbox"][1], info["bbox"][0]))
+    return lines
+
+
 def test_tight_crops_preserve_high_notes_and_zero_ghost_halos(tmp_path: Path) -> None:
     """Requirement 1 & 2: Neighbor bleed & ghost halos eliminated while high notes/dynamics stay pixel-exact."""
     pdf_path = tmp_path / "tight_scan.pdf"
@@ -167,7 +182,7 @@ def test_tight_crops_preserve_high_notes_and_zero_ghost_halos(tmp_path: Path) ->
     # and high ledger note on S2 + "ff"/"sempre dim." text remain completely intact!
     with pymupdf.open(rep["output_pdf"]) as doc:
         p0 = doc[0]
-        img_infos = p0.get_image_info(xrefs=True)
+        img_infos = _line_images(p0.get_image_info(xrefs=True))
         assert len(img_infos) == 4
         imgs = [
             cv2.imdecode(np.frombuffer(doc.extract_image(int(info["xref"]))["image"], np.uint8), cv2.IMREAD_GRAYSCALE)
@@ -460,7 +475,7 @@ def test_midline_continuation_unclipped_clef_continuous_bridge_and_numbered(tmp_
     with pymupdf.open(rep["output_pdf"]) as doc:
         assert len(doc) == len(rep["pages"])
         for p_info, page in zip(rep["pages"], doc):
-            img_infos = page.get_image_info(xrefs=True)
+            img_infos = _line_images(page.get_image_info(xrefs=True))
             assert len(img_infos) == p_info["line_count"]
             for info in img_infos:
                 raw = doc.extract_image(int(info["xref"]))["image"]

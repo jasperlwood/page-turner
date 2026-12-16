@@ -63,6 +63,31 @@ class PastedLineRecord:
     ink_stacked: bool = False  # compressed page: placed by ink outline, white is transparent
 
 
+def _line_image_infos(img_infos: list[dict], recs: list[PastedLineRecord]) -> list[dict]:
+    """Drop the page composite, leaving one placed image per line.
+
+    A finished page paints each strip and then one opaque darken composite that
+    covers them. The composite is the picture on the page. The strips stay in
+    the file so each line can still be compared with the engraving.
+    """
+    if len(img_infos) != len(recs) + 1 or not recs:
+        return img_infos
+
+    def _contains_others(index: int) -> bool:
+        cover = pymupdf.Rect(img_infos[index]["bbox"])
+        cover += (-1.5, -1.5, 1.5, 1.5)
+        for other_i, other in enumerate(img_infos):
+            if other_i == index:
+                continue
+            if not cover.contains(pymupdf.Rect(other["bbox"])):
+                return False
+        return True
+
+    covers = [i for i in range(len(img_infos)) if _contains_others(i)]
+    composite_i = covers[-1] if covers else len(img_infos) - 1
+    return [info for i, info in enumerate(img_infos) if i != composite_i]
+
+
 def _verify_page_geometry_and_overlaps(
     out_pg: int,
     page: pymupdf.Page,
@@ -724,7 +749,7 @@ def verify_image_integrity(
         for out_pg in sorted(recs_by_page):
             page = doc[out_pg - 1]
             recs = sorted(recs_by_page[out_pg], key=lambda item: item.line_index)
-            img_infos = page.get_image_info(xrefs=True)
+            img_infos = _line_image_infos(page.get_image_info(xrefs=True), recs)
             stacked_pairs: list[tuple[int, int]] = []
             rects = _verify_page_geometry_and_overlaps(
                 out_pg=out_pg,

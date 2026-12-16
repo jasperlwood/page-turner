@@ -386,6 +386,20 @@ def test_web_11_default_bind_0000_and_non_localhost_request(tmp_path: Path) -> N
         srv.server_close()
 
 
+def test_upload_error_stays_on_the_page_and_is_shown() -> None:
+    """A failed upload must not submit the form, and the server's error stays on screen."""
+    web_dir = Path(__file__).resolve().parent.parent / "src" / "pageturner" / "web" / "static"
+    html = (web_dir / "index.html").read_text(encoding="utf-8")
+    script = (web_dir / "app.js").read_text(encoding="utf-8")
+    assert html.find('id="feedbackBanner"') < html.find('id="workspaceView"')
+    assert 'id="uploadForm"' in html
+    button = html[html.find('id="startAutoBtn"') - 20 : html.find('id="startAutoBtn"') + 90]
+    assert 'type="submit"' in button
+    assert "e.preventDefault()" in script
+    assert 'getElementById("uploadForm")' in script
+    assert 'showFeedback("error", (data && data.error)' in script
+
+
 def test_web_12_no_outbound_network_references_or_calls() -> None:
     """Acceptance 12: Static assets reference no external hosts; web Python modules make no outbound calls."""
     web_dir = Path(__file__).resolve().parent.parent / "src" / "pageturner" / "web"

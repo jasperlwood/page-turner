@@ -809,6 +809,50 @@ def _gray_to_png_bytes(gray: np.ndarray) -> bytes:
     return buf.tobytes()
 
 
+def _composite_strips_darken(
+    placements: list[tuple[pymupdf.Rect, np.ndarray]],
+    px_per_pt_x: float,
+    px_per_pt_y: float,
+    scale: float,
+) -> tuple[np.ndarray, pymupdf.Rect]:
+    """Lay strips on white and keep the darker pixel wherever their boxes overlap.
+
+    The result is one opaque grayscale image. It has no alpha channel, so the
+    PDF image is written with no soft mask.
+    """
+    scale = max(float(scale), 1e-6)
+
+    def _origin(rect: pymupdf.Rect) -> tuple[float, float]:
+        return (rect.x0 * px_per_pt_x / scale, rect.y0 * px_per_pt_y / scale)
+
+    origins = [_origin(rect) for rect, _arr in placements]
+    ox = min(x for x, _y in origins)
+    oy = min(y for _x, y in origins)
+    pastes: list[tuple[int, int, np.ndarray]] = []
+    for (rect, arr), (x, y) in zip(placements, origins):
+        flat = _flatten_strip_on_white(arr)
+        pastes.append((int(round(x - ox)), int(round(y - oy)), flat))
+    width = max(ix + flat.shape[1] for ix, _iy, flat in pastes)
+    height = max(iy + flat.shape[0] for _ix, iy, flat in pastes)
+    canvas = np.full((height, width), 255, np.uint8)
+    for ix, iy, flat in pastes:
+        y0 = max(0, iy)
+        x0 = max(0, ix)
+        y1 = min(height, iy + flat.shape[0])
+        x1 = min(width, ix + flat.shape[1])
+        if y1 <= y0 or x1 <= x0:
+            continue
+        src = flat[y0 - iy : y0 - iy + (y1 - y0), x0 - ix : x0 - ix + (x1 - x0)]
+        canvas[y0:y1, x0:x1] = np.minimum(canvas[y0:y1, x0:x1], src)
+    comp_rect = pymupdf.Rect(
+        ox * scale / px_per_pt_x,
+        oy * scale / px_per_pt_y,
+        (ox + width) * scale / px_per_pt_x,
+        (oy + height) * scale / px_per_pt_y,
+    )
+    return canvas, comp_rect
+
+
 def _page_plan_signature(plan: PagePlan, *, include_footer: bool) -> tuple:
     """Stable signature of a rendered PagePlan's geometry and content for incremental reuse."""
     return (
@@ -1019,6 +1063,7 @@ def compose_output_pdf(
             page_x0s: list[float] = []
             line_positions_for_bn: list[tuple[LineSlice, float, float]] = []
             pending_records: list[PastedLineRecord] = []
+            placements: list[tuple[pymupdf.Rect, np.ndarray]] = []
             for idx_l, prep in enumerate(prepared):
                 ln = prep.ln
                 if ink_tops is not None:
@@ -1036,12 +1081,7 @@ def compose_output_pdf(
                     (cur_y_px + disp_h) / px_per_pt_y,
                 )
                 rect = pymupdf.Rect(*rect_tuple)
-                out_page.insert_image(
-                    rect,
-                    stream=_gray_to_png_bytes(_flatten_strip_on_white(prep.crop)),
-                    alpha=0,
-                    keep_proportion=True,
-                )
+                placements.append((rect, prep.crop))
                 rendered_y0_px = cur_y_px + prep.rel_y0 * scale
                 line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
 
@@ -1105,6 +1145,28 @@ def compose_output_pdf(
                     )
                 )
                 cur_y_px += disp_h + gap_px
+
+            if placements:
+                # Keep each strip in the file so the engraving check can still read it,
+                # then cover the page with one opaque darken composite. The composite
+                # is what is seen: white from a later strip cannot hide earlier ink,
+                # and no soft mask is written.
+                for rect, crop in placements:
+                    out_page.insert_image(
+                        rect,
+                        stream=_gray_to_png_bytes(_flatten_strip_on_white(crop)),
+                        alpha=0,
+                        keep_proportion=True,
+                    )
+                canvas, comp_rect = _composite_strips_darken(
+                    placements, px_per_pt_x, px_per_pt_y, scale
+                )
+                out_page.insert_image(
+                    comp_rect,
+                    stream=_gray_to_png_bytes(canvas),
+                    alpha=0,
+                    keep_proportion=False,
+                )
 
             if page_x0s:
                 dev = max(page_x0s) - min(page_x0s)
