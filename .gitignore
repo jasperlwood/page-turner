@@ -1,17 +1,36 @@
 # Copyrighted music and scans: never commit
 *.pdf
+*.PDF
 *.png
+*.PNG
 *.jpg
+*.JPG
 *.jpeg
+*.JPEG
+*.jpe
+*.jfif
 *.tif
 *.tiff
 *.gif
 *.webp
 *.bmp
 *.svg
+*.ico
+*.heic
+*.heif
+*.avif
 *.mxl
 *.musicxml
 *.mscz
+*.mscx
+*.mid
+*.midi
+*.mp3
+*.wav
+*.flac
+*.aiff
+*.aif
+*.ogg
 *.omr
 private/
 private_*/
@@ -24,10 +43,15 @@ __pycache__/
 .venv/
 venv/
 env/
+ENV/
+virtualenv/
+.virtualenv/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+dist/
+build/
 
 # Output
 output/
@@ -40,6 +64,8 @@ uploads/
 # Secrets
 .env
 .env.*
+*.env
+.envrc
 *.pem
 *.key
 secrets*
