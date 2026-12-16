@@ -10,12 +10,11 @@ import pymupdf
 
 from pageturner.barlines import (
     confirm_movement_starts,
-    match_digit_component_with_margin,
     movement_start_candidates,
     read_number_from_crop,
 )
 from pageturner.config import Config
-from pageturner.models import Barline, BBox, ClefKeyState, Measure, PageImage, System
+from pageturner.models import BBox, ClefKeyState, Measure, PageImage, System
 from pageturner.staffs import binarize_gray, erase_staff_lines
 from pageturner.tempo import (
     beat_unit_for_time_sig,
@@ -2243,7 +2242,7 @@ def _analyze_measure_contents(
                 and (strict_ok or wide_hbar_ok)
             ):
                 ab_crop_b = above_crop[:, eff_x0:] if eff_x0 > 0 else above_crop
-                cnt, conf, cnt_bb = read_number_from_crop(
+                cnt, _, cnt_bb = read_number_from_crop(
                     ab_crop_b,
                     staff_space=s,
                     min_digit_h_s=1.45,
@@ -2283,7 +2282,7 @@ def _analyze_measure_contents(
                     if cnt2 is not None and 2 <= cnt2 <= 99 and bb2 is not None:
                         abs_bb2 = BBox(bb2.x0 + sub_off, bb2.y0, bb2.x1 + sub_off, bb2.y1)
                         if _is_isolated_multibar_numeral(abs_bb2) and abs(abs_bb2.cx - hbar_cx) <= max(1.8 * s, 0.35 * max_run):
-                            cnt, conf, cnt_bb = cnt2, conf2, abs_bb2
+                            cnt, _, cnt_bb = cnt2, conf2, abs_bb2
                 if (
                     (cnt is None or cnt < 2 or cnt > 99 or cnt_bb is None or not _is_isolated_multibar_numeral(cnt_bb))
                     and max_run >= cfg.hbar_unread_min_width_s * s
@@ -2485,7 +2484,6 @@ def _analyze_measure_contents(
     nh_boxes_cue = _extract_solid_notehead_boxes(nh_band_clean, s)
     nh_blobs = [(cw, ch) for (_, _, cw, ch) in nh_boxes_cue]
     nh_heights = [ch for _, ch in nh_blobs]
-    nh_widths = [cw for cw, _ in nh_blobs]
 
     med_nh_blob_h = float(np.median(nh_heights)) if nh_heights else 0.0
     small_cue_ovals = [

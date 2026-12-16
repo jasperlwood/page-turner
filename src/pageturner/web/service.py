@@ -1047,7 +1047,6 @@ class SessionManager:
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
-        pdf_path = sdir / f"{stem}.pdf"
         rep = self._load_report(sdir, stem)
         mc = self._ensure_mem_cache(session_id, sdir, state)
         systems, movements = mc["systems"], mc["movements"]

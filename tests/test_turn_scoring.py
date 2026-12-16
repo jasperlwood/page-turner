@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import numpy as np
 import pymupdf
 import pytest
 
@@ -17,18 +16,16 @@ from pageturner.barlines import (
 )
 from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
-from pageturner.fixes import FixesError
 from pageturner.models import LineSlice, PagePlan
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
-from pageturner.symbols import TimeSignatureError, analyze_systems_symbols
+from pageturner.symbols import analyze_systems_symbols
 from pageturner.tempo import quarter_bpm_to_beat_bpm, resolve_tempo_from_words
 from pageturner.turns import (
     MinimumLinesPerPageError,
     TurnPlacementError,
     build_turn_candidates,
     grade_turn,
-    plan_pages,
     verify_turns_inside_silence,
 )
 

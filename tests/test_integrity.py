@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import cv2
@@ -14,8 +13,6 @@ from pageturner.barnumbers import BarNumberStyle, measure_bar_number_style
 from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
 from pageturner.integrity import ImageIntegrityError, PastedLineRecord, verify_image_integrity
-from pageturner.models import LineSlice, Movement, PageImage, PagePlan, System
-from pageturner.ownership import compute_page_staff_ownership
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
 from pageturner.barlines import (
@@ -25,7 +22,6 @@ from pageturner.barlines import (
     reconcile_movements_and_bar_numbers,
 )
 from pageturner.symbols import analyze_systems_symbols
-from pageturner.turns import plan_pages
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
 SYNTH_DIR = Path(__file__).parent / "synthetic"

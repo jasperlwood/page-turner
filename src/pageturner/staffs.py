@@ -7,7 +7,7 @@ import numpy as np
 from scipy.ndimage import median_filter
 
 from pageturner.config import Config
-from pageturner.models import BBox, PageImage, System
+from pageturner.models import PageImage, System
 from pageturner.ownership import PageOwnership, compute_page_staff_ownership
 
 

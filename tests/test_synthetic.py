@@ -10,7 +10,6 @@ import pymupdf
 import pytest
 
 from pageturner.barlines import detect_system_barlines, reconcile_movements_and_bar_numbers
-from pageturner.check import BarCountMismatchError
 from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
 from pageturner.layout import compose_output_pdf

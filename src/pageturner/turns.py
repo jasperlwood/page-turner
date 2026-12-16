@@ -508,7 +508,6 @@ def build_turn_candidates(
             ):
                 continue
 
-        prev_m = flat_measures[fm_i - 1][3] if fm_i > 0 else None
         next_m = flat_measures[fm_i + 1][3] if fm_i + 1 < len(flat_measures) else None
         is_orig_page_end = (not mid_line) and (
             sys.orig_system == last_sys_on_page[sys.orig_page]
@@ -561,12 +560,6 @@ def build_turn_candidates(
         if is_piece_end:
             grade_lbl = "excellent"
             grade_rank = 4
-        is_multi_bar = bool(m.has_multibar_rest and m.multibar_count >= 2) or (
-            (m.is_full_rest_bar or m.has_whole_rest or m.is_cue_rest)
-            and prev_m is not None
-            and prev_m.movement_index == m.movement_index
-            and (prev_m.is_full_rest_bar or prev_m.has_multibar_rest or prev_m.has_whole_rest or prev_m.is_cue_rest)
-        )
         same_mvt_next = (
             next_m
             if (next_m is not None and next_m.movement_index == sys.movement_index)

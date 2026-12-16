@@ -227,7 +227,6 @@ def _sample_staff_line_profile(
 ) -> tuple[np.ndarray, int]:
     """Sample empirical anti-aliased grayscale vertical profile across clean staff columns."""
     r = max(2, int(round(0.22 * s)))
-    prof_len = 2 * r + 1
     h, w = ref_patch.shape
     # Find clean staff-line columns where inter-line spaces have almost no ink
     space_rows: list[int] = []

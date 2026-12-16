@@ -33,7 +33,6 @@ from pageturner.fixes import (
 )
 from pageturner.integrity import ImageIntegrityError
 from pageturner.layout import MissingClefKeyHeaderError, compose_output_pdf
-from pageturner.ownership import compute_page_staff_ownership
 from pageturner.preprocess import preprocess_pages
 from pageturner.render import render_pdf, resolve_input_pdf
 from pageturner.report import build_report_data, write_reports
