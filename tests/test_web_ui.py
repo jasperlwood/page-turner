@@ -20,6 +20,7 @@ from pageturner.web.__main__ import build_arg_parser
 from pageturner.web.bar_refs import parse_bar_reference
 from pageturner.web.service import _collect_warnings
 from tests.synthetic.engraver import engrave_mscx_to_pdf
+from tests.test_page_compression import _assert_exported_pdf_has_no_bad_soft_mask
 from tests.test_turn_scoring import _render_vector_score_pdf
 
 SYNTH_DIR = Path(__file__).parent / "synthetic"
@@ -790,3 +791,33 @@ def test_web_edits_never_rerun_detection(tmp_path: Path, monkeypatch) -> None:
 
     r_reset = client.post(f"/api/sessions/{sid}/reset")
     assert r_reset.status_code == 200 and r_reset.get_json()["bar_count_ok"]
+
+
+def test_download_when_working_directory_is_not_the_repo(tmp_path: Path, monkeypatch) -> None:
+    """A relative session directory is stored as one absolute path, so download does not look under the package."""
+    work = tmp_path / "elsewhere"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    app = create_app(work_dir=Path("out") / "web_sessions")
+    session_root = app.config["SESSION_MANAGER"].work_dir
+    assert session_root.is_absolute()
+    assert session_root == (work / "out" / "web_sessions").resolve()
+
+    client = app.test_client()
+    created = _upload_pdf(client, _make_part1_pdf(tmp_path))
+    assert created.status_code == 201
+    sid = created.get_json()["session_id"]
+
+    exported = client.get(f"/api/sessions/{sid}/sidecar")
+    assert exported.status_code == 200
+    assert b"turn after" in exported.data
+
+    downloaded = client.get(f"/api/sessions/{sid}/download")
+    assert downloaded.status_code == 200
+    assert downloaded.data.startswith(b"%PDF")
+    written = list((session_root / sid).glob("*_ipad.pdf"))
+    assert len(written) == 1
+    assert written[0].is_absolute()
+    assert written[0].read_bytes() == downloaded.data
+    assert not (Path(app.root_path) / "out" / "web_sessions" / sid).exists()
+    _assert_exported_pdf_has_no_bad_soft_mask(written[0])

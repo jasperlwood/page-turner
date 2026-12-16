@@ -236,7 +236,10 @@ class SessionManager:
     """Manages local gitignored session directories, engine cache reuse, and turn history."""
 
     def __init__(self, work_dir: Path, cfg: Config | None = None) -> None:
-        self.work_dir = Path(work_dir)
+        # One absolute directory for every session file. Flask's send_file resolves a
+        # relative path against the package directory, not the process working directory,
+        # which breaks downloads when the repo lives on a Windows UNC share.
+        self.work_dir = Path(work_dir).expanduser().resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or Config()
         self._mem_cache: dict[str, dict[str, Any]] = {}

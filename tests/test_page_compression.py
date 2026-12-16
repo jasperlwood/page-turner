@@ -9,9 +9,12 @@ lines with no rest at all.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
+import pymupdf
 import pytest
 
 from pageturner.cli import run_pipeline
@@ -32,11 +35,36 @@ def _part(tmp_path: Path, lines_after_rest: int, extra_rest_line: int | None = N
     return run_pipeline(pdf, out_dir=tmp_path / "out", dpi="auto")
 
 
+def _assert_exported_pdf_has_no_bad_soft_mask(pdf_path: Path) -> None:
+    """No image soft mask, and poppler does not report bad image parameters."""
+    with pymupdf.open(pdf_path) as doc:
+        pymupdf.TOOLS.reset_mupdf_warnings()
+        for page in doc:
+            page.get_pixmap(alpha=False)
+            for img in page.get_images(full=True):
+                smask = img[1]
+                assert smask == 0, f"image xref {img[0]} has an /SMask"
+        warnings = pymupdf.TOOLS.mupdf_warnings()
+    assert "error" not in warnings.lower()
+    pdftoppm = shutil.which("pdftoppm")
+    assert pdftoppm, "pdftoppm is required to check the exported PDF"
+    rendered = pdf_path.with_name(pdf_path.stem + "-poppler")
+    proc = subprocess.run(
+        [pdftoppm, "-png", str(pdf_path), str(rendered)],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert "Bad image parameters" not in proc.stderr
+    assert "Syntax Error" not in proc.stderr
+
+
 def _check_output(rep: dict) -> None:
     assert all(c["matched"] for c in rep["bar_count_checks"])
     integ = rep["image_integrity"]
     assert integ["pixel_exact"] and integ["zero_foreign_ink"] and integ["all_lines_numbered"]
     assert rep["min_observed_scale"] >= 0.90
+    _assert_exported_pdf_has_no_bad_soft_mask(Path(rep["output_pdf"]))
 
 
 @pytest.mark.parametrize("lines_after_rest", [13, 14])

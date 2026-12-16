@@ -772,9 +772,33 @@ def _ink_stack_layout(
     return tops, fit
 
 
-def _ink_mask_png(gray: np.ndarray, threshold: int) -> bytes:
-    """Soft mask: ink opaque, white transparent, so stacked lines never hide each other."""
-    return _gray_to_png_bytes(np.where(gray < threshold, 255, 0).astype(np.uint8))
+def _flatten_strip_on_white(gray: np.ndarray) -> np.ndarray:
+    """Opaque grayscale on white, with no alpha channel.
+
+    Inserting these strips with a soft mask made PyMuPDF write a 1-bit /SMask
+    whose /ColorSpace was the page's ICCBased profile. A soft mask must be
+    DeviceGray, and Acrobat and poppler reject that file. The strip is ink on
+    white, so the white is the background and no mask is required.
+    """
+    arr = np.asarray(gray)
+    if arr.ndim == 2:
+        flat = arr
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        bgr = arr[:, :, :3].astype(np.float32)
+        alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
+        flat_bgr = bgr * alpha + 255.0 * (1.0 - alpha)
+        flat = cv2.cvtColor(np.clip(flat_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY)
+    elif arr.ndim == 3 and arr.shape[2] == 2:
+        channel = arr[:, :, 0].astype(np.float32)
+        alpha = arr[:, :, 1].astype(np.float32) / 255.0
+        flat = channel * alpha + 255.0 * (1.0 - alpha)
+    elif arr.ndim == 3 and arr.shape[2] == 3:
+        flat = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    else:
+        raise ValueError(f"strip image has unexpected shape {getattr(arr, 'shape', None)}")
+    if flat.dtype != np.uint8:
+        flat = np.clip(np.rint(flat), 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(flat)
 
 
 def _gray_to_png_bytes(gray: np.ndarray) -> bytes:
@@ -1012,15 +1036,12 @@ def compose_output_pdf(
                     (cur_y_px + disp_h) / px_per_pt_y,
                 )
                 rect = pymupdf.Rect(*rect_tuple)
-                if ink_tops is not None:
-                    out_page.insert_image(
-                        rect,
-                        stream=_gray_to_png_bytes(prep.crop),
-                        mask=_ink_mask_png(prep.crop, cfg.compress_ink_threshold),
-                        keep_proportion=True,
-                    )
-                else:
-                    out_page.insert_image(rect, stream=_gray_to_png_bytes(prep.crop), keep_proportion=True)
+                out_page.insert_image(
+                    rect,
+                    stream=_gray_to_png_bytes(_flatten_strip_on_white(prep.crop)),
+                    alpha=0,
+                    keep_proportion=True,
+                )
                 rendered_y0_px = cur_y_px + prep.rel_y0 * scale
                 line_positions_for_bn.append((ln, realized_sx0_px, rendered_y0_px))
 
