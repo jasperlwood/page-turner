@@ -90,7 +90,9 @@ class Barline:
     x_right: float
     y0: float
     y4: float
-    kind: str = "single"  # "single", "double", "final", "repeat_start", "repeat_end"
+    kind: str = "single"  # "single", "double", "final", "repeat_start", "repeat_end", "repeat_both"
+    stroke_x_left: float = 0.0
+    stroke_x_right: float = 0.0
     is_system_start: bool = False
     is_system_end: bool = False
     movement_index: int = 1
@@ -223,6 +225,8 @@ class TurnCandidate:
     mid_line: bool
     x_left: float = 0.0
     x_right: float = 0.0
+    barline_kind: str = "single"
+    split_x: float = 0.0
     is_piece_end: bool = False
     is_movement_end: bool = False
     is_original_page_end: bool = False
@@ -266,8 +270,12 @@ class LineSlice:
     staff_space: float
     bar_start: int
     bar_end: int
+    start_barline_x_left: float = 0.0
     start_barline_x_right: float = 0.0
+    start_barline_kind: str = "single"
+    end_barline_x_left: float = 0.0
     end_barline_x_right: float = 0.0
+    end_barline_kind: str = "single"
     staff_slope: float = 0.0
     is_half_left: bool = False
     is_continuation: bool = False

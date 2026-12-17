@@ -61,6 +61,36 @@ class PastedLineRecord:
     bridge_line_ys_start_rel: tuple[float, ...] | None = None
     bridge_line_ys_end_rel: tuple[float, ...] | None = None
     ink_stacked: bool = False  # compressed page: placed by ink outline, white is transparent
+    is_half_left: bool = False
+    start_barline_x_left: float = 0.0
+    start_barline_x_right: float = 0.0
+    start_barline_kind: str = "single"
+    end_barline_x_left: float = 0.0
+    end_barline_x_right: float = 0.0
+    end_barline_kind: str = "single"
+
+
+def _verify_non_single_barlines_intact(out_pg: int, recs: list[PastedLineRecord]) -> None:
+    """Verify no part of a non-single barline group at a cut is clipped or masked."""
+    for rec in recs:
+        if rec.is_continuation and rec.start_barline_kind in ("repeat_start", "repeat_both") and rec.start_barline_x_right > 0.0:
+            req_xa = int(np.floor(rec.start_barline_x_left))
+            req_xb = int(np.ceil(rec.start_barline_x_right))
+            if rec.src_xa > req_xa or rec.src_xb < req_xb:
+                raise ImageIntegrityError(
+                    f"Non-single barline '{rec.start_barline_kind}' missing/clipped on output page {out_pg}, "
+                    f"line {rec.line_index}, bar {rec.bar_start}: crop [{rec.src_xa}, {rec.src_xb}) "
+                    f"does not cover [{req_xa}, {req_xb})."
+                )
+        if rec.is_half_left and rec.end_barline_kind in ("double", "final", "repeat_end", "repeat_both") and rec.end_barline_x_right > 0.0:
+            req_xa = int(np.floor(rec.end_barline_x_left))
+            req_xb = int(np.ceil(rec.end_barline_x_right))
+            if rec.src_xa > req_xa or rec.src_xb < req_xb:
+                raise ImageIntegrityError(
+                    f"Non-single barline '{rec.end_barline_kind}' missing/clipped on output page {out_pg}, "
+                    f"line {rec.line_index}, bar {rec.bar_end}: crop [{rec.src_xa}, {rec.src_xb}) "
+                    f"does not cover [{req_xa}, {req_xb})."
+                )
 
 
 def _line_image_infos(img_infos: list[dict], recs: list[PastedLineRecord]) -> list[dict]:
@@ -759,6 +789,7 @@ def verify_image_integrity(
                 footer_rect_pt=footer_rects_by_page.get(out_pg),
                 stacked_pairs_out=stacked_pairs,
             )
+            _verify_non_single_barlines_intact(out_pg, recs)
             for ia, ib in stacked_pairs:
                 psys_a = page_sys_map.get(recs[ia].orig_page, [])
                 s_px = (

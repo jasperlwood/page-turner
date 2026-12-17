@@ -417,10 +417,17 @@ def _compose_line_crop(
         ).any():
             xa -= 1
         if ln.is_half_left:
-            right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-            xb = _extend_half_left_right_edge(
-                src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
-            )
+            if ln.end_barline_kind == "repeat_start" and ln.end_barline_x_left > 0.0:
+                xb = max(xa + 4, int(np.floor(ln.end_barline_x_left)))
+            elif ln.end_barline_kind == "repeat_both" and ln.end_barline_x_right > 0.0:
+                xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)))
+            elif ln.end_barline_kind in ("double", "final", "repeat_end") and ln.end_barline_x_right > 0.0:
+                xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)) + 1)
+            else:
+                right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
+                xb = _extend_half_left_right_edge(
+                    src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
+                )
         else:
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
@@ -460,15 +467,27 @@ def _compose_line_crop(
             printed_bn_bbox_orig=printed_bn_tuple,
         )
 
-    # Mid-line continuation: crop music cleanly right of the cut barline (skipping any 1-2px
-    # vertical barline anti-alias sliver) and prepend an unclipped engraved clef+key header.
-    cut_xr = ln.start_barline_x_right if ln.start_barline_x_right > 0.0 else (ln.x_start + max(1.0, 0.15 * s))
-    music_xa = max(0, int(np.ceil(cut_xr)) + 1)
+    # Mid-line continuation: crop music cleanly right of the cut barline (or include
+    # start_repeat / start-repeat half of repeat_both complete) and prepend an unclipped header.
+    keep_start_repeat = ln.start_barline_kind in ("repeat_start", "repeat_both")
+    if keep_start_repeat and ln.start_barline_x_left > 0.0:
+        pad_rep = 1 if ln.start_barline_kind == "repeat_start" else 0
+        music_xa = max(0, int(np.floor(ln.start_barline_x_left)) - pad_rep)
+    else:
+        cut_xr = ln.start_barline_x_right if ln.start_barline_x_right > 0.0 else (ln.x_start + max(1.0, 0.15 * s))
+        music_xa = max(0, int(np.ceil(cut_xr)) + 1)
     if ln.is_half_left:
-        right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-        music_xb = _extend_half_left_right_edge(
-            src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
-        )
+        if ln.end_barline_kind == "repeat_start" and ln.end_barline_x_left > 0.0:
+            music_xb = max(music_xa + 4, int(np.floor(ln.end_barline_x_left)))
+        elif ln.end_barline_kind == "repeat_both" and ln.end_barline_x_right > 0.0:
+            music_xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)))
+        elif ln.end_barline_kind in ("double", "final", "repeat_end") and ln.end_barline_x_right > 0.0:
+            music_xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)) + 1)
+        else:
+            right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
+            music_xb = _extend_half_left_right_edge(
+                src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
+            )
     else:
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
@@ -480,49 +499,50 @@ def _compose_line_crop(
         ).any():
             music_xb += 1
 
-    # Strip up to 4 cols of residual vertical cut-barline ink inside inter-line spaces,
-    # then step cleanly past any overhanging above/below-staff glyph at the left cut edge.
-    for _ in range(4):
-        if music_xa + 4 >= music_xb:
-            break
-        allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
-        dark_rel = src_page.gray[ya:yb, music_xa] < 200
-        out_r0 = max(0, int(np.floor(local_lys[0])) - 2)
-        out_r1 = min(yb - ya, int(np.ceil(local_lys[4])) + 3)
-        sp_dark_in_staff = int((dark_rel[out_r0:out_r1] & (~allowed[out_r0:out_r1])).sum())
-        if sp_dark_in_staff == 0 and not (dark_rel & (~allowed)).any():
-            break
-        unmasked_in_staff = int((~allowed[out_r0:out_r1]).sum())
-        tall_barline_edge = (
-            unmasked_in_staff > 0
-            and sp_dark_in_staff >= max(3, int(round(0.55 * unmasked_in_staff)))
-        )
-        # Only ink that stays in the crop counts: another staff's ink here is whitened anyway.
-        # Staff-line pixels are not glyph ink either (on scans a line can sit a few px off its fit).
-        kept_dark = (
-            dark_rel
-            & ~allowed
-            & ~build_foreign_mask(own.owner_map[ya:yb, music_xa : music_xa + 1], local_k)[:, 0]
-        )
-        outside_dark = kept_dark[:out_r0].any() or kept_dark[out_r1:].any()
-        if tall_barline_edge or (sp_dark_in_staff > 0 and not outside_dark):
-            music_xa += 1
-        else:
-            break
+    # Strip up to 4 cols of residual vertical cut-barline ink inside inter-line spaces
+    # (only for plain/closing cuts; never strip a start_repeat opening the new line).
+    if not keep_start_repeat:
+        for _ in range(4):
+            if music_xa + 4 >= music_xb:
+                break
+            allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
+            dark_rel = src_page.gray[ya:yb, music_xa] < 200
+            out_r0 = max(0, int(np.floor(local_lys[0])) - 2)
+            out_r1 = min(yb - ya, int(np.ceil(local_lys[4])) + 3)
+            sp_dark_in_staff = int((dark_rel[out_r0:out_r1] & (~allowed[out_r0:out_r1])).sum())
+            if sp_dark_in_staff == 0 and not (dark_rel & (~allowed)).any():
+                break
+            unmasked_in_staff = int((~allowed[out_r0:out_r1]).sum())
+            tall_barline_edge = (
+                unmasked_in_staff > 0
+                and sp_dark_in_staff >= max(3, int(round(0.55 * unmasked_in_staff)))
+            )
+            # Only ink that stays in the crop counts: another staff's ink here is whitened anyway.
+            # Staff-line pixels are not glyph ink either (on scans a line can sit a few px off its fit).
+            kept_dark = (
+                dark_rel
+                & ~allowed
+                & ~build_foreign_mask(own.owner_map[ya:yb, music_xa : music_xa + 1], local_k)[:, 0]
+            )
+            outside_dark = kept_dark[:out_r0].any() or kept_dark[out_r1:].any()
+            if tall_barline_edge or (sp_dark_in_staff > 0 and not outside_dark):
+                music_xa += 1
+            else:
+                break
 
-    max_l_trim = min(music_xb - 4, music_xa + max(4, int(round(1.6 * s))))
-    while music_xa < max_l_trim:
-        allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
-        dark_rel = (src_page.gray[ya:yb, music_xa] < 200) & (~allowed) & (own.owner_map[ya:yb, music_xa] == local_k)
-        if not dark_rel.any():
-            break
-        band_r0 = max(0, int(np.floor(local_lys[0] - 0.5 * s)))
-        band_r1 = min(yb - ya, int(np.ceil(local_lys[4] + 0.5 * s)))
-        inside_band_dark = dark_rel[band_r0:band_r1].any() if band_r1 > band_r0 else False
-        if not inside_band_dark:
-            music_xa += 1
-        else:
-            break
+        max_l_trim = min(music_xb - 4, music_xa + max(4, int(round(1.6 * s))))
+        while music_xa < max_l_trim:
+            allowed, local_lys = _allowed_staff_mask(ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band)
+            dark_rel = (src_page.gray[ya:yb, music_xa] < 200) & (~allowed) & (own.owner_map[ya:yb, music_xa] == local_k)
+            if not dark_rel.any():
+                break
+            band_r0 = max(0, int(np.floor(local_lys[0] - 0.5 * s)))
+            band_r1 = min(yb - ya, int(np.ceil(local_lys[4] + 0.5 * s)))
+            inside_band_dark = dark_rel[band_r0:band_r1].any() if band_r1 > band_r0 else False
+            if not inside_band_dark:
+                music_xa += 1
+            else:
+                break
 
     music_crop = src_page.gray[ya:yb, music_xa:music_xb].copy()
     rel_y0 = ln.line_ys[0] - ya
@@ -1107,6 +1127,13 @@ def compose_output_pdf(
                         music_y_offset=prep.music_y_offset,
                         foreign_mask=prep.foreign_mask,
                         needs_bar_number=ln.needs_bar_number,
+                        is_half_left=ln.is_half_left,
+                        start_barline_x_left=ln.start_barline_x_left,
+                        start_barline_x_right=ln.start_barline_x_right,
+                        start_barline_kind=ln.start_barline_kind,
+                        end_barline_x_left=ln.end_barline_x_left,
+                        end_barline_x_right=ln.end_barline_x_right,
+                        end_barline_kind=ln.end_barline_kind,
                         printed_bn_bbox_orig=prep.printed_bn_bbox_orig,
                         hdr_orig_page=prep.hdr_orig_page,
                         hdr_orig_system=prep.hdr_orig_system,

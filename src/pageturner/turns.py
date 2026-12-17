@@ -587,9 +587,17 @@ def build_turn_candidates(
         if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space:
             bl_xl = float(matched_bl.x_left)
             bl_xr = float(matched_bl.x_right)
+            bl_kind = matched_bl.kind
+            bl_split = (
+                0.5 * (matched_bl.stroke_x_left + matched_bl.stroke_x_right)
+                if matched_bl.stroke_x_right > 0.0
+                else float(matched_bl.x)
+            )
         else:
             bl_xl = float(m.right_barline_x)
             bl_xr = float(m.right_barline_x)
+            bl_kind = m.ends_with_kind
+            bl_split = float(m.right_barline_x)
 
         candidates.append(
             TurnCandidate(
@@ -600,6 +608,8 @@ def build_turn_candidates(
                 x=m.right_barline_x,
                 x_left=bl_xl,
                 x_right=bl_xr,
+                barline_kind=bl_kind,
+                split_x=bl_split,
                 movement_index=sys.movement_index,
                 cut_after_bar=m.bar_end,
                 mid_line=mid_line,
@@ -654,21 +664,33 @@ def _slice_system_span(
 
         if is_cont:
             x0 = c_start.x
+            start_bl_xl = c_start.x_left if c_start.x_left > 0.0 else c_start.x
             start_bl_xr = c_start.x_right if c_start.x_right > 0.0 else c_start.x
+            start_bl_kind = c_start.barline_kind
+            if start_bl_kind == "repeat_both" and c_start.split_x > 0.0:
+                start_bl_xl = c_start.split_x
             b_start = c_start.cut_after_bar + 1
         else:
             x0 = sys.staff_x0
+            start_bl_xl = sys.staff_x0
             start_bl_xr = sys.staff_x0
+            start_bl_kind = "single"
             b_start = sys.first_bar
 
         if is_half_l:
             x1 = c_end.x
+            end_bl_xl = c_end.x_left if c_end.x_left > 0.0 else c_end.x
             end_bl_xr = c_end.x_right if c_end.x_right > 0.0 else c_end.x
+            end_bl_kind = c_end.barline_kind
+            if end_bl_kind == "repeat_both" and c_end.split_x > 0.0:
+                end_bl_xr = c_end.split_x
             b_end = c_end.cut_after_bar
         else:
             x1 = sys.staff_x1
-            sys_end_bls = [b.x_right for b in sys.barlines if b.is_system_end]
-            end_bl_xr = max([sys.staff_x1] + sys_end_bls)
+            sys_end_bls = [b for b in sys.barlines if b.is_system_end]
+            end_bl_xl = min([sys.staff_x1] + [b.x_left for b in sys_end_bls])
+            end_bl_xr = max([sys.staff_x1] + [b.x_right for b in sys_end_bls])
+            end_bl_kind = sys_end_bls[-1].kind if sys_end_bls else "single"
             b_end = sys.last_bar
 
         if b_end < b_start:
@@ -696,8 +718,12 @@ def _slice_system_span(
                 staff_space=sys.staff_space,
                 bar_start=b_start,
                 bar_end=b_end,
+                start_barline_x_left=float(start_bl_xl),
                 start_barline_x_right=float(start_bl_xr),
+                start_barline_kind=start_bl_kind,
+                end_barline_x_left=float(end_bl_xl),
                 end_barline_x_right=float(end_bl_xr),
+                end_barline_kind=end_bl_kind,
                 staff_slope=float(sys.staff_slope),
                 is_half_left=is_half_l,
                 is_continuation=is_cont,
@@ -2432,6 +2458,16 @@ def _find_manual_cut_candidate(
                     if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space
                     else float(m.right_barline_x)
                 )
+                bl_kind = (
+                    matched_bl.kind
+                    if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space
+                    else m.ends_with_kind
+                )
+                bl_split = (
+                    0.5 * (matched_bl.stroke_x_left + matched_bl.stroke_x_right)
+                    if matched_bl is not None and matched_bl.stroke_x_right > 0.0
+                    else float(m.right_barline_x)
+                )
                 return TurnCandidate(
                     index=max(1, target_cut_bar),
                     orig_page=sys.orig_page,
@@ -2440,6 +2476,8 @@ def _find_manual_cut_candidate(
                     x=float(m.right_barline_x),
                     x_left=bl_xl,
                     x_right=bl_xr,
+                    barline_kind=bl_kind,
+                    split_x=bl_split,
                     movement_index=mvt_idx,
                     cut_after_bar=m.bar_end,
                     mid_line=mid_line,
