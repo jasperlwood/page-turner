@@ -34,26 +34,20 @@ class BarRefResult:
 
 
 def _format_confirmation(mvt: Movement, bar: int, movements: list[Movement]) -> tuple[str, str, str]:
+    """`bar` is the first bar of the new page."""
     bar_ref = f"{mvt.label}:{bar}"
-    multi = len(movements) > 1
-    if bar < mvt.bar_count:
-        next_bar = bar + 1
-        next_ref = f"{mvt.label}:{next_bar}"
-        start_desc = f"Movement {mvt.label} bar {next_bar}" if multi else f"bar {next_bar}"
+    first = movements[0] if movements else mvt
+    if bar == 1 and mvt.index == first.index:
+        return (
+            bar_ref,
+            bar_ref,
+            f"{bar_ref} is the first bar of the piece, so it cannot start a new page.",
+        )
+    if bar == 1:
+        conf = f"New page starts at {bar_ref} (the start of Movement {mvt.label})."
     else:
-        nxt_mvt = next((m for m in movements if m.index == mvt.index + 1), None)
-        if nxt_mvt is not None:
-            next_ref = f"{nxt_mvt.label}:1"
-            start_desc = f"Movement {nxt_mvt.label} bar 1"
-        else:
-            next_ref = bar_ref
-            start_desc = "end of piece"
-    turn_desc = f"Movement {mvt.label} bar {bar}" if multi else f"bar {bar}"
-    if start_desc == "end of piece":
-        conf = f"Turn after {turn_desc} (end of piece)."
-    else:
-        conf = f"Turn after {turn_desc} — the new page starts at {start_desc}."
-    return (bar_ref, next_ref, conf)
+        conf = f"New page starts at {bar_ref}."
+    return (bar_ref, bar_ref, conf)
 
 
 def parse_bar_reference(raw: str, movements: list[Movement]) -> BarRefResult:
@@ -99,6 +93,8 @@ def parse_bar_reference(raw: str, movements: list[Movement]) -> BarRefResult:
             )
         mvt = matches[0]
         bar_ref, next_ref, conf = _format_confirmation(mvt, bar, movements)
+        if bar == 1 and mvt.index == movements[0].index:
+            return BarRefResult(ok=False, error=conf)
         return BarRefResult(
             ok=True,
             movement_index=mvt.index,
@@ -130,6 +126,8 @@ def parse_bar_reference(raw: str, movements: list[Movement]) -> BarRefResult:
                 error=f"Bar {bar} is out of range for Movement {mvt.label} (valid: 1–{mvt.bar_count}).",
             )
         bar_ref, next_ref, conf = _format_confirmation(mvt, bar, movements)
+        if bar == 1 and mvt.index == movements[0].index:
+            return BarRefResult(ok=False, error=conf)
         return BarRefResult(
             ok=True,
             movement_index=mvt.index,

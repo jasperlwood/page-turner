@@ -82,6 +82,8 @@ The same install also provides a command-line tool. It writes an iPad PDF, a rep
 pageturner "/path/to/part.pdf" --out-dir out/my_part
 ```
 
+In the web app, the bar you type is the first bar of the new page: `I:127` puts bar 127 at the top. A fixes file uses the same words, `page starts at I:127` and `no page starts at I:127`. An older file that says `turn after I:126` still makes that same turn. A pickup before bar 1 is not a numbered bar.
+
 Run the tests from the repository root:
 
 ```bash

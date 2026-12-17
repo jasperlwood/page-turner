@@ -75,8 +75,9 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn btn-small";
+        const pageStartRef = actionKind === "nearest" ? item.page_start_ref : item.bar_ref;
         if (actionKind === "nearest") {
-          btn.textContent = `${item.bar_ref} (${item.rest_seconds}s ${item.grade}, ${item.scale_pct}%)`;
+          btn.textContent = `${pageStartRef} (${item.rest_seconds}s ${item.grade}, ${item.scale_pct}%)`;
         } else {
           btn.textContent = `Movement ${item.movement_label}, bar ${item.bar} (${item.bar_ref})`;
         }
@@ -84,13 +85,11 @@
           if (state.panelMode === "replan" && state.activePage !== null) {
             replanFromPage({
               page: state.activePage,
-              movement_index: item.movement_index,
-              bar: item.bar,
+              bar_ref: pageStartRef,
             });
           } else {
             applyFix({
-              movement_index: item.movement_index,
-              bar: item.bar,
+              bar_ref: pageStartRef,
               replace_page: state.activePage,
             });
           }
@@ -242,7 +241,7 @@
         btn.dataset.page = String(p.output_page);
 
         const left = document.createElement("div");
-        left.innerHTML = `<strong>Turn after ${t.movement_label}:${t.cut_after_bar}</strong> → starts at ${t.next_start_bar}`;
+        left.innerHTML = `<strong>New page starts at ${t.page_start_ref}</strong>`;
         const right = document.createElement("div");
         right.style.display = "flex";
         right.style.gap = "0.4rem";
@@ -271,8 +270,8 @@
         const noTurnBtn = document.createElement("button");
         noTurnBtn.type = "button";
         noTurnBtn.className = "btn no-turn-btn";
-        noTurnBtn.textContent = "No turn here";
-        noTurnBtn.title = `Remove turn after ${t.movement_label}:${t.cut_after_bar} and re-lay from here`;
+        noTurnBtn.textContent = "No new page here";
+        noTurnBtn.title = `No new page at ${t.page_start_ref}`;
         noTurnBtn.addEventListener("click", () => removeTurn(t.movement_index, t.cut_after_bar));
 
         turnRow.appendChild(btn);
@@ -310,7 +309,7 @@
 
     const top = document.createElement("div");
     top.className = "cand-top";
-    top.innerHTML = `<span>Bar ${c.bar_ref}${c.mid_line ? " (mid-line)" : ""}${c.is_current ? " · CURRENT" : ""}</span><span class="grade-pill grade-${c.grade}">${c.grade}</span>`;
+    top.innerHTML = `<span>New page starts at ${c.page_start_ref}${c.mid_line ? " (mid-line)" : ""}${c.is_current ? " · CURRENT" : ""}</span><span class="grade-pill grade-${c.grade}">${c.grade}</span>`;
 
     const meta = document.createElement("div");
     meta.className = "muted small";
@@ -373,7 +372,7 @@
       const noTurnBtn = document.createElement("button");
       noTurnBtn.type = "button";
       noTurnBtn.className = "btn btn-small btn-danger-outline";
-      noTurnBtn.textContent = `No turn here (${pageObj.turn_after.movement_label}:${pageObj.turn_after.cut_after_bar})`;
+      noTurnBtn.textContent = `No new page at ${pageObj.turn_after.page_start_ref}`;
       noTurnBtn.addEventListener("click", () =>
         removeTurn(pageObj.turn_after.movement_index, pageObj.turn_after.cut_after_bar)
       );
@@ -383,7 +382,7 @@
         const unlockBtn = document.createElement("button");
         unlockBtn.type = "button";
         unlockBtn.className = "btn btn-small";
-        unlockBtn.textContent = `Unlock ${pageObj.turn_after.movement_label}:${pageObj.turn_after.cut_after_bar}`;
+        unlockBtn.textContent = `Unlock ${pageObj.turn_after.page_start_ref}`;
         unlockBtn.addEventListener("click", () =>
           unlockTurn(pageObj.turn_after.movement_index, pageObj.turn_after.cut_after_bar)
         );
@@ -602,7 +601,7 @@
     e.preventDefault();
     const val = els.barRefInput.value.trim();
     if (!val) {
-      showFeedback("error", "Enter a bar number (for example: 232, m.232, or II:18).");
+      showFeedback("error", "Enter the first bar of the new page (for example: 232 or II:18).");
       return;
     }
     applyFix({ bar_ref: val, replace_page: state.activePage });

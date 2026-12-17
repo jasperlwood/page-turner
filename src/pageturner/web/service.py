@@ -20,7 +20,13 @@ from pageturner.check import BarCountMismatchError, verify_bar_counts
 from pageturner.cli import run_pipeline
 from pageturner.compress import CompressModel, restack_shrunk_pages
 from pageturner.config import Config
-from pageturner.fixes import FixesError, parse_fixes_file, resolve_fixes
+from pageturner.fixes import (
+    FixesError,
+    cut_key_for_page_start,
+    page_start_for_cut,
+    parse_fixes_file,
+    resolve_fixes,
+)
 from pageturner.integrity import ImageIntegrityError
 from pageturner.layout import compose_output_pdf
 from pageturner.models import Movement, System, TurnCandidate
@@ -73,19 +79,32 @@ def _format_fixes_text(
     cuts: list[tuple[int, int]],
     mvt_labels: dict[int, str],
     *,
+    movements: list[Movement],
     locked_cuts: set[tuple[int, int]] | None = None,
     forbidden_cuts: list[tuple[int, int]] | set[tuple[int, int]] | None = None,
     preserved_directives: list[str] | None = None,
 ) -> str:
-    lines: list[str] = ["# Page Turner turns sidecar (.fixes.txt format)"]
+    """Write the current sidecar form. Each named bar is the first bar of the new page.
+
+    `cuts` and `forbidden_cuts` are planner keys: the bar the turn comes after.
+    Older files that say `turn after I:126` still load as the same turn.
+    """
+    lines = [
+        "# Page Turner turns (.fixes.txt)",
+        "# The bar you name is the first bar of the new page.",
+        "# page starts at I:127",
+        "# no page starts at I:40",
+        "# Older files: 'turn after I:126' is the same turn as 'page starts at I:127'.",
+        "# A pickup before bar 1 is not a numbered bar; it stays before bar 1.",
+    ]
     locked = locked_cuts or set()
     for mvt_idx, bar in cuts:
-        lbl = mvt_labels.get(mvt_idx, str(mvt_idx))
+        _mvt_i, start_bar, ref = page_start_for_cut(movements, mvt_idx, bar)
         suffix = "  # locked" if (mvt_idx, bar) in locked else ""
-        lines.append(f"turn after {lbl}:{bar}{suffix}")
+        lines.append(f"page starts at {ref}{suffix}")
     for mvt_idx, bar in sorted(set(forbidden_cuts or ())):
-        lbl = mvt_labels.get(mvt_idx, str(mvt_idx))
-        lines.append(f"no turn after {lbl}:{bar}")
+        _mvt_i, start_bar, ref = page_start_for_cut(movements, mvt_idx, bar)
+        lines.append(f"no page starts at {ref}")
     for line in preserved_directives or []:
         lines.append(line)
     return "\n".join(lines) + "\n"
@@ -288,6 +307,9 @@ class SessionManager:
         confirmation: str | None = None,
     ) -> dict[str, Any]:
         fixed_set = {(int(m), int(b)) for m, b in state.get("fixed_turns", [])}
+        mvt_labels = {
+            int(m["index"]): str(m["label"]) for m in report.get("movements", [])
+        }
         snap_notes = dict(state.get("snap_notes", {}))
         auto_pages = state.get("auto_output_pages")
         total_out_pages = int(report["output_pages"])
@@ -319,6 +341,10 @@ class SessionManager:
                     "cut_after_bar": int(t["cut_after_bar"]),
                     "next_start_movement": int(t["next_start_movement"]),
                     "next_start_bar": int(t["next_start_bar"]),
+                    "page_start_ref": (
+                        f"{mvt_labels.get(int(t['next_start_movement']), t['movement_label'])}:"
+                        f"{int(t['next_start_bar'])}"
+                    ),
                     "mid_line": bool(t["mid_line"]),
                     "silence_seconds": round(float(t.get("silence_seconds", 0.0)), 2),
                     "combined_rest_beats": round(float(t.get("combined_rest_beats", 0.0)), 2),
@@ -484,6 +510,7 @@ class SessionManager:
         n_lines: int,
         *,
         is_current: bool,
+        movements: list[Movement],
     ) -> dict[str, Any]:
         fits, scale, gap_px = fit
         best_fits = bool(
@@ -507,7 +534,9 @@ class SessionManager:
             warnings_preview.append("Leaves a fragment line")
 
         default_gap = max(1.0, 2.4 * s_med)
-        next_bar = c.cut_after_bar + 1 if c.cut_after_bar < mvt.bar_count else 1
+        _start_mvt, start_bar, page_start_ref = page_start_for_cut(
+            movements, c.movement_index, c.cut_after_bar
+        )
         return {
             "movement_index": int(c.movement_index),
             "movement_label": mvt.label,
@@ -515,7 +544,9 @@ class SessionManager:
             "orig_system": int(c.orig_system),
             "bar": int(c.cut_after_bar),
             "bar_ref": f"{mvt.label}:{c.cut_after_bar}",
-            "next_start_bar": int(next_bar),
+            "page_start_bar": int(start_bar),
+            "page_start_ref": page_start_ref,
+            "next_start_bar": int(start_bar),
             "mid_line": bool(c.mid_line),
             "rest_seconds": round(float(c.silence_seconds), 2),
             "combined_rest_beats": round(float(c.combined_rest_beats), 2),
@@ -660,7 +691,13 @@ class SessionManager:
             is_cur = cur_cut is not None and (c_end.movement_index, c_end.cut_after_bar) == cur_cut
             items.append(
                 self._candidate_dict(
-                    c_end, mvt, (fits, scale, gap_px), s_med, len(lines), is_current=is_cur
+                    c_end,
+                    mvt,
+                    (fits, scale, gap_px),
+                    s_med,
+                    len(lines),
+                    is_current=is_cur,
+                    movements=movements,
                 )
             )
 
@@ -748,7 +785,13 @@ class SessionManager:
                 continue
             s_med = sum(ln.staff_space for ln in lines) / float(len(lines))
             item = self._candidate_dict(
-                c, mvt_map[c.movement_index], (fits, scale, gap_px), s_med, len(lines), is_current=False
+                c,
+                mvt_map[c.movement_index],
+                (fits, scale, gap_px),
+                s_med,
+                len(lines),
+                is_current=False,
+                movements=movements,
             )
             nearest.append((abs(c.cut_after_bar - target_bar), item))
 
@@ -758,7 +801,13 @@ class SessionManager:
                 if c.movement_index != target_mvt or c.is_piece_end:
                     continue
                 item = self._candidate_dict(
-                    c, mvt_map[c.movement_index], (True, 1.0, 2.4 * 20.0), 20.0, 4, is_current=False
+                    c,
+                    mvt_map[c.movement_index],
+                    (True, 1.0, 2.4 * 20.0),
+                    20.0,
+                    4,
+                    is_current=False,
+                    movements=movements,
                 )
                 nearest.append((abs(c.cut_after_bar - target_bar), item))
 
@@ -793,9 +842,11 @@ class SessionManager:
 
         fixes_arg: Path | None = None
         if new_fixed or forbidden_list or extra_directives:
+            _pages_unused, movements, _titles = self._load_cached_analysis(sdir, stem, pdf_path)
             text = _format_fixes_text(
                 new_fixed,
                 mvt_labels,
+                movements=movements,
                 locked_cuts=set(new_fixed),
                 forbidden_cuts=forbidden_list,
                 preserved_directives=extra_directives,
@@ -1023,7 +1074,15 @@ class SessionManager:
                 )
                 return (None, (400, payload))
             assert parsed.movement_index is not None and parsed.bar is not None
-            return ((parsed.movement_index, parsed.bar, parsed.confirmation or ""), None)
+            try:
+                cut_mvt, cut_bar = cut_key_for_page_start(
+                    movements, parsed.movement_index, parsed.bar
+                )
+            except FixesError as exc:
+                payload = self._build_payload(session_id, rep, state)
+                payload["error"] = str(exc)
+                return (None, (400, payload))
+            return ((cut_mvt, cut_bar, parsed.confirmation or ""), None)
 
         if movement_index is None or bar is None:
             payload = self._build_payload(session_id, rep, state)
@@ -1035,7 +1094,8 @@ class SessionManager:
             payload = self._build_payload(session_id, rep, state)
             payload["error"] = f"Bar {target_bar} is out of range."
             return (None, (400, payload))
-        _, _, conf_msg = _format_confirmation(mvt, target_bar, movements)
+        _si, _sb, start_ref = page_start_for_cut(movements, target_mvt, target_bar)
+        conf_msg = f"New page starts at {start_ref}."
         return ((target_mvt, target_bar, conf_msg), None)
 
     def apply_turn_fix(
@@ -1080,8 +1140,8 @@ class SessionManager:
 
         target_mvt, target_bar = snapped_key
         if snap_note is not None:
-            _, _, conf_msg = _format_confirmation(mvt_map[target_mvt], target_bar, movements)
-            conf_msg = f"{snap_note} {conf_msg}"
+            _si, _sb, start_ref = page_start_for_cut(movements, target_mvt, target_bar)
+            conf_msg = f"{snap_note} New page starts at {start_ref}."
 
         # Preserve all user-locked turns; replace previous turn on replace_page only if page-scoped.
         new_fixed_set = set(old_fixed)
@@ -1123,7 +1183,7 @@ class SessionManager:
         movement_index: int,
         bar: int,
     ) -> tuple[int, dict[str, Any]]:
-        """Remove any turn (auto or locked) by adding `no turn after` and re-laying from that point."""
+        """Remove any turn (auto or locked). The named bar is the first bar that will no longer start a new page."""
         sdir = self._session_dir(session_id)
         state = self._load_state(sdir)
         stem = state["stem"]
@@ -1155,7 +1215,8 @@ class SessionManager:
             )
         except (FixesError, ManualTurnError, MinimumLinesPerPageError, TurnPlacementError, BarCountMismatchError, ImageIntegrityError) as exc:
             payload = self._build_payload(session_id, rep, state)
-            payload["error"] = f"Cannot remove turn after {mvt.label}:{target[1]}: {exc}"
+            _si, _sb, start_ref = page_start_for_cut(movements, target[0], target[1])
+            payload["error"] = f"Cannot remove the new page at {start_ref}: {exc}"
             return (422, payload)
 
         state.setdefault("history", []).append(snap)
@@ -1169,7 +1230,7 @@ class SessionManager:
                 session_id,
                 new_rep,
                 state,
-                confirmation=f"Removed turn after {mvt.label}:{target[1]}; re-laid out from that point.",
+                confirmation=f"No new page at {page_start_for_cut(movements, target[0], target[1])[2]}.",
             ),
         )
 
@@ -1233,8 +1294,8 @@ class SessionManager:
 
         target_mvt, target_bar = snapped_key
         if snap_note is not None:
-            _, _, conf_msg = _format_confirmation(mvt_map[target_mvt], target_bar, movements)
-            conf_msg = f"{snap_note} {conf_msg}"
+            _si, _sb, start_ref = page_start_for_cut(movements, target_mvt, target_bar)
+            conf_msg = f"{snap_note} New page starts at {start_ref}."
 
         new_fixed = sorted(set(prior_locked) | old_fixed | {(target_mvt, target_bar)})
         new_forbidden = sorted(k for k in snap["forbidden_turns"] if k != (target_mvt, target_bar))
@@ -1325,9 +1386,11 @@ class SessionManager:
         state["fixed_turns"] = [[m, b] for m, b in new_fixed]
         state["snap_notes"] = new_snap_notes
         self._save_state(sdir, state)
-        lbl = mvt_labels.get(target[0], str(target[0]))
         return self._build_payload(
-            session_id, new_rep, state, confirmation=f"Unlocked turn after {lbl}:{target[1]}."
+            session_id,
+            new_rep,
+            state,
+            confirmation=f"Unlocked the new page at {page_start_for_cut(movements, target[0], target[1])[2]}.",
         )
 
     def undo(self, session_id: str) -> tuple[int, dict[str, Any]]:
@@ -1367,12 +1430,14 @@ class SessionManager:
         stem = state["stem"]
         rep = self._load_report(sdir, stem)
         mvt_labels = {int(m["index"]): str(m["label"]) for m in rep.get("movements", [])}
+        _, movements, _ = self._load_cached_analysis(sdir, stem, sdir / f"{stem}.pdf")
         fixed_set = {(int(m), int(b)) for m, b in state.get("fixed_turns", [])}
         forbidden_list = [(int(m), int(b)) for m, b in state.get("forbidden_turns", [])]
         all_turns = [(int(t["movement_index"]), int(t["cut_after_bar"])) for t in rep.get("turns", [])]
         text = _format_fixes_text(
             all_turns,
             mvt_labels,
+            movements=movements,
             locked_cuts=fixed_set,
             forbidden_cuts=forbidden_list,
             preserved_directives=list(state.get("extra_directives", [])),
@@ -1429,15 +1494,24 @@ class SessionManager:
         new_forbidden_list: list[tuple[int, int]] = []
         extra_directives: list[str] = []
         for entry in parsed.entries:
-            if entry.kind in ("turn_after", "no_turn_after"):
-                cut, err_msg = self._resolve_sidecar_cut_ref(
+            if entry.kind in ("turn_after", "no_turn_after", "page_starts", "no_page_starts"):
+                named, err_msg = self._resolve_sidecar_cut_ref(
                     entry.bar_ref, entry.line_no, entry.raw_line, movements, by_label, by_index
                 )
-                if err_msg is not None or cut is None:
+                if err_msg is not None or named is None:
                     payload = self._build_payload(session_id, rep, state)
                     payload["error"] = err_msg or "Invalid bar reference in sidecar."
                     return (400, payload)
-                if entry.kind == "turn_after":
+                if entry.kind in ("page_starts", "no_page_starts"):
+                    try:
+                        cut = cut_key_for_page_start(movements, named[0], named[1])
+                    except FixesError as exc:
+                        payload = self._build_payload(session_id, rep, state)
+                        payload["error"] = str(exc)
+                        return (400, payload)
+                else:
+                    cut = named
+                if entry.kind in ("turn_after", "page_starts"):
                     new_fixed_list.append(cut)
                 else:
                     new_forbidden_list.append(cut)
@@ -1468,6 +1542,9 @@ class SessionManager:
                 session_id,
                 new_rep,
                 state,
-                confirmation=f"Loaded {len(new_fixed)} turn(s) and {len(new_forbidden)} 'no turn' rule(s) from sidecar.",
+                confirmation=(
+                    f"Loaded {len(new_fixed)} page start(s) and "
+                    f"{len(new_forbidden)} 'no new page' rule(s) from sidecar."
+                ),
             ),
         )

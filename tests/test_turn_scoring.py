@@ -721,12 +721,12 @@ def test_continuous_no_rest_never_shrinks_and_lists_needs_your_decision(tmp_path
     first_dec = rep["needs_decision"][0]
     assert first_dec["why_chosen"]
     assert len(first_dec["alternatives"]) == 2
-    assert all(a["fix_directive"].startswith("turn after ") for a in first_dec["alternatives"])
+    assert all(a["fix_directive"].startswith("page starts at ") for a in first_dec["alternatives"])
 
     md_text = Path(rep["report_md"]).read_text(encoding="utf-8")
     assert "## Needs Your Decision" in md_text
     assert "chosen because:" in md_text
-    assert "turn after " in md_text
+    assert "page starts at " in md_text
 
 
 def test_longer_rest_away_beats_shorter_rest_at_ideal_page_length(tmp_path: Path) -> None:

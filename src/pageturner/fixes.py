@@ -17,6 +17,8 @@ class FixesError(ValueError):
 
 _RE_TURN_AFTER = re.compile(r"^turn after ([A-Za-z0-9]+:[0-9]+|[0-9]+)$")
 _RE_NO_TURN_AFTER = re.compile(r"^no turn after ([A-Za-z0-9]+:[0-9]+|[0-9]+)$")
+_RE_PAGE_STARTS = re.compile(r"^page starts at ([A-Za-z0-9]+:[0-9]+|[0-9]+)$")
+_RE_NO_PAGE_STARTS = re.compile(r"^no page starts at ([A-Za-z0-9]+:[0-9]+|[0-9]+)$")
 _RE_KEEP_PAGES = re.compile(r"^keep pages ([0-9]+)-([0-9]+)$")
 _RE_OK_SHRINK_PAGE = re.compile(r"^ok to shrink page ([0-9]+)$")
 _RE_NO_SHRINK = re.compile(r"^no shrink$")
@@ -27,8 +29,12 @@ _ROMAN = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XI
 
 _SYNTAX_HELP = (
     "Supported directives (one per line, # for comments): "
-    "'turn after <bar>', 'no turn after <bar>', 'keep pages <a>-<b>', "
-    "'ok to shrink page <n>', 'no shrink', 'tempo <bar> <bpm>', 'time <movement> <meter>'."
+    "'page starts at <bar>' (the named bar is the first bar of the new page), "
+    "'no page starts at <bar>', 'keep pages <a>-<b>', "
+    "'ok to shrink page <n>', 'no shrink', 'tempo <bar> <bpm>', 'time <movement> <meter>'. "
+    "Older files may still say 'turn after <bar>' or 'no turn after <bar>': "
+    "those name the bar before the turn, so 'turn after I:126' is the same turn as "
+    "'page starts at I:127'."
 )
 
 
@@ -39,7 +45,7 @@ class RawFixEntry:
     line_no: int
     raw_line: str
     normalized: str
-    kind: str  # "turn_after", "no_turn_after", "keep_pages", "ok_shrink_page", "no_shrink", "tempo", "time"
+    kind: str  # "turn_after", "no_turn_after", "page_starts", "no_page_starts", "keep_pages", "ok_shrink_page", "no_shrink", "tempo", "time"
     bar_ref: str = ""
     page_start: int = 0
     page_end: int = 0
@@ -159,6 +165,32 @@ def parse_fixes_file(path: Path) -> ParsedFixes:
                     normalized=content,
                     kind="no_turn_after",
                     bar_ref=m_noturn.group(1),
+                )
+            )
+            continue
+
+        m_start = _RE_PAGE_STARTS.match(content)
+        if m_start:
+            entries.append(
+                RawFixEntry(
+                    line_no=line_no,
+                    raw_line=raw_line.strip(),
+                    normalized=content,
+                    kind="page_starts",
+                    bar_ref=m_start.group(1),
+                )
+            )
+            continue
+
+        m_nostart = _RE_NO_PAGE_STARTS.match(content)
+        if m_nostart:
+            entries.append(
+                RawFixEntry(
+                    line_no=line_no,
+                    raw_line=raw_line.strip(),
+                    normalized=content,
+                    kind="no_page_starts",
+                    bar_ref=m_nostart.group(1),
                 )
             )
             continue
@@ -304,6 +336,49 @@ def _resolve_bar_ref(
     return (mvt.index, bar_num, mvt.label)
 
 
+def cut_key_for_page_start(
+    movements: list[Movement],
+    movement_index: int,
+    start_bar: int,
+) -> tuple[int, int]:
+    """Turn that puts `start_bar` at the top of the new page.
+
+    The planner still stores the bar the turn comes after. Bar 1 of a later
+    movement is the movement boundary (the cut after the previous movement's
+    last bar). Bar 1 of the piece is not a turn. A pickup before bar 1 is not
+    a numbered bar, so it stays before bar 1.
+    """
+    ordered = sorted(movements, key=lambda m: m.index)
+    mvt = next((m for m in ordered if m.index == movement_index), None)
+    if mvt is None:
+        raise FixesError(f"Movement {movement_index} does not exist.")
+    if start_bar == 1:
+        if mvt.index == ordered[0].index:
+            raise FixesError(
+                f"{mvt.label}:1 is the first bar of the piece, so it cannot start a new page."
+            )
+        prev = ordered[ordered.index(mvt) - 1]
+        return (prev.index, prev.bar_count)
+    return (mvt.index, start_bar - 1)
+
+
+def page_start_for_cut(
+    movements: list[Movement],
+    movement_index: int,
+    cut_after_bar: int,
+) -> tuple[int, int, str]:
+    """The bar that begins the page after a turn, as `(movement_index, bar, 'I:127')`."""
+    ordered = sorted(movements, key=lambda m: m.index)
+    mvt = next((m for m in ordered if m.index == movement_index), None)
+    if mvt is None:
+        raise FixesError(f"Movement {movement_index} does not exist.")
+    nxt = next((m for m in ordered if m.index > mvt.index), None)
+    if cut_after_bar == mvt.bar_count and nxt is not None:
+        return (nxt.index, 1, f"{nxt.label}:1")
+    start_bar = cut_after_bar + 1
+    return (mvt.index, start_bar, f"{mvt.label}:{start_bar}")
+
+
 def resolve_fixes(
     parsed: ParsedFixes,
     systems: list[System],
@@ -335,33 +410,47 @@ def resolve_fixes(
 
     for entry in parsed.entries:
         resolved.applied_lines.append(entry.normalized)
-        if entry.kind in ("turn_after", "no_turn_after"):
+        if entry.kind in ("turn_after", "no_turn_after", "page_starts", "no_page_starts"):
             mvt_idx, bar_num, mvt_lbl = _resolve_bar_ref(
                 entry.bar_ref, movements, entry.line_no, entry.raw_line, file_name
             )
-            key = (mvt_idx, bar_num)
+            names_page_start = entry.kind in ("page_starts", "no_page_starts")
+            if names_page_start:
+                try:
+                    key = cut_key_for_page_start(movements, mvt_idx, bar_num)
+                except FixesError as exc:
+                    raise FixesError(
+                        f"Line {entry.line_no} of {file_name} ({entry.raw_line!r}): {exc}"
+                    ) from exc
+                cut_lbl = next(m.label for m in movements if m.index == key[0])
+                described = f"page starts at {mvt_lbl}:{bar_num}"
+            else:
+                key = (mvt_idx, bar_num)
+                cut_lbl = mvt_lbl
+                described = f"turn after {mvt_lbl}:{bar_num}"
             if key == piece_end_key:
                 raise FixesError(
                     f"Line {entry.line_no} of {file_name} ({entry.raw_line!r}): "
-                    f"cannot add '{entry.kind.replace('_', ' ')}' at the final bar of the piece."
+                    f"cannot place '{described}' at the final bar of the piece."
                 )
 
-            if entry.kind == "turn_after":
+            if entry.kind in ("turn_after", "page_starts"):
                 if key not in measure_ends:
-                    for mbr in multibar_enclosures.get(mvt_idx, []):
-                        if mbr.bar_start <= bar_num < mbr.bar_end:
+                    for mbr in multibar_enclosures.get(key[0], []):
+                        if mbr.bar_start <= key[1] < mbr.bar_end:
                             raise FixesError(
                                 f"Line {entry.line_no} of {file_name} ({entry.raw_line!r}): "
-                                f"bar {mvt_lbl}:{bar_num} falls inside a {mbr.bar_span}-bar rest "
-                                f"(bars {mbr.bar_start}-{mbr.bar_end}); cuts must land on a barline."
+                                f"{described} falls inside a {mbr.bar_span}-bar rest "
+                                f"(bars {mbr.bar_start}-{mbr.bar_end}); the turn must land on a barline."
                             )
                     raise FixesError(
                         f"Line {entry.line_no} of {file_name} ({entry.raw_line!r}): "
-                        f"bar {mvt_lbl}:{bar_num} could not be mapped to a barline."
+                        f"{described} could not be mapped to a barline "
+                        f"(the turn would be after {cut_lbl}:{key[1]})."
                     )
                 explicit_forced.add(key)
                 resolved.forced_cuts.add(key)
-                resolved.forced_reasons[key] = f"fix: turn after {mvt_lbl}:{bar_num}"
+                resolved.forced_reasons[key] = f"fix: {described}"
             else:
                 resolved.forbidden_cuts.add(key)
 
@@ -452,8 +541,9 @@ def resolve_fixes(
         m_i, b_i = sorted(overlap)[0]
         lbl = next(m.label for m in movements if m.index == m_i)
         raise FixesError(
-            f"Conflicting fixes in {file_name}: bar {lbl}:{b_i} is both required "
-            "('turn after' / 'keep pages') and forbidden ('no turn after')."
+            f"Conflicting fixes in {file_name}: the turn after {lbl}:{b_i} is both required "
+            "('page starts at' / 'turn after' / 'keep pages') and forbidden "
+            "('no page starts at' / 'no turn after')."
         )
 
     for start_cut, end_cut, p_num in resolved.locked_pages:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from pageturner.config import Config
+from pageturner.fixes import page_start_for_cut
 from pageturner.models import (
     BarCountCheck,
     FlaggedCrossing,
@@ -204,7 +205,9 @@ def build_report_data(
             "turn_grade": str(getattr(c, "turn_grade", "bad")),
             "score": round(float(c.score), 2),
             "reason": c.reason,
-            "fix_directive": f"turn after {m_lbl}:{c.cut_after_bar}",
+            "fix_directive": (
+                f"page starts at {page_start_for_cut(movements, c.movement_index, c.cut_after_bar)[2]}"
+            ),
         }
 
     turns_list: list[dict] = []

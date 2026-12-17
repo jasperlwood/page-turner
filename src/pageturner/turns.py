@@ -10,7 +10,7 @@ import numpy as np
 from pageturner.barnumbers import measure_bar_number_style
 from pageturner.compress import CompressFit, CompressModel
 from pageturner.config import Config
-from pageturner.fixes import FixesError, ResolvedFixes
+from pageturner.fixes import FixesError, ResolvedFixes, page_start_for_cut
 from pageturner.models import (
     LineSlice,
     Measure,
@@ -1762,7 +1762,7 @@ def _analyze_poor_or_bad_alternative(
         "direct_scale_pct": float(direct_scale_pct),
         "direct_fits": bool(direct_fits),
         "why_lost": "; ".join(reasons_lost),
-        "fix_directive": f"turn after {m_lbl}:{alt.cut_after_bar}",
+        "fix_directive": f"page starts at {page_start_for_cut(movements, alt.movement_index, alt.cut_after_bar)[2]}",
     }
 
 

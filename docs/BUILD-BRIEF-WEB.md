@@ -23,7 +23,7 @@ A small local web page where Jasper uploads a PDF part, sees the engine's sugges
 2. **Auto mode:** the engine picks all turns. Show the output pages, each turn marked at its barline and graded (rest seconds and quality grade), with scale per page.
 3. **Fix mode (main workflow: run Auto, then fix a few spots):**
    - Tap an existing turn to see nearby alternative turn points, ranked, each with bar, rest seconds, grade, scale and line spacing needed. Pick one and the layout is redone.
-   - Or type a bar reference in a box. Accept `232`, `m.232`, `m232`, `bar 232`, and movement-qualified `II:18`, `II 18`, `2:18` (roman or arabic movement). The convention "turn after bar N" means the new page starts at bar N+1; show this clearly in the confirmation.
+   - Or type a bar reference in a box. Accept `232`, `m.232`, `m232`, `bar 232`, and movement-qualified `II:18`, `II 18`, `2:18` (roman or arabic movement). The bar you name is the first bar of the new page: `I:127` puts bar 127 at the top. Show that plainly in the confirmation, for example "New page starts at I:127."
    - Earlier fixed turns stay fixed when later turns change. Re-layout after a change should take a couple of seconds (reuse cached analysis).
    - If the requested bar is not feasible (not a barline, or the page would need scale below 90%), say why in plain words and offer the nearest feasible candidates.
    - Fixed turns are shown as locked; the user can unlock one.

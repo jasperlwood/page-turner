@@ -12,7 +12,14 @@ import pageturner.cache as cache_mod
 import pageturner.cli as cli_mod
 from pageturner.cli import main as cli_main, run_pipeline
 from pageturner.config import Config
-from pageturner.fixes import FixesError
+from pageturner.fixes import (
+    FixesError,
+    cut_key_for_page_start,
+    page_start_for_cut,
+    parse_fixes_file,
+    resolve_fixes,
+)
+from pageturner.models import BBox, Measure, Movement, System
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 from tests.test_synthetic import SYNTH_DIR, _write_custom_mscx
 
@@ -317,3 +324,160 @@ def test_fixes_tempo_override_updates_seconds_and_preserves_raw_cache(tmp_path: 
     rep_restored = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
     assert rep_restored["cache_used"] is True
     assert rep_restored["turns"][0]["silence_seconds"] == pytest.approx(base_sec, abs=0.05)
+
+
+def _numbered_bar(movement_index: int, bar: int, *, span: int = 1) -> Measure:
+    return Measure(
+        orig_page=1,
+        orig_system=movement_index,
+        movement_index=movement_index,
+        bar_start=bar,
+        bar_end=bar + span - 1,
+        bar_span=span,
+        bbox=BBox(0, 0, 10, 10),
+        left_barline_x=0,
+        right_barline_x=10,
+    )
+
+
+def _staff(movement_index: int, measures: list[Measure], global_index: int) -> System:
+    return System(
+        orig_page=1,
+        orig_system=movement_index,
+        global_index=global_index,
+        line_ys=(0, 1, 2, 3, 4),
+        staff_space=1,
+        staff_x0=0,
+        staff_x1=100,
+        crop_y0=0,
+        crop_y1=20,
+        content_x0=0,
+        movement_index=movement_index,
+        first_bar=1,
+        last_bar=measures[-1].bar_end,
+        measures=measures,
+    )
+
+
+def _two_movements_with_pickup() -> tuple[list[System], list[Movement]]:
+    """Movement I opens with an unnumbered pickup, then bars 1-3. Movement II has bars 1-2."""
+    pickup = Measure(
+        orig_page=1,
+        orig_system=1,
+        movement_index=1,
+        bar_start=0,
+        bar_end=0,
+        bar_span=0,
+        bbox=BBox(0, 0, 4, 10),
+        left_barline_x=0,
+        right_barline_x=4,
+    )
+    systems = [
+        _staff(1, [pickup, _numbered_bar(1, 1), _numbered_bar(1, 2), _numbered_bar(1, 3)], 0),
+        _staff(2, [_numbered_bar(2, 1), _numbered_bar(2, 2)], 1),
+    ]
+    movements = [
+        Movement(1, "I", "I", 1, 1, 1, 1, 3),
+        Movement(2, "II", "II", 1, 2, 1, 2, 2),
+    ]
+    return systems, movements
+
+
+def _resolve_text(tmp_path: Path, text: str, systems: list[System], movements: list[Movement]):
+    path = tmp_path / "piece.fixes.txt"
+    path.write_text(text, encoding="utf-8")
+    return resolve_fixes(parse_fixes_file(path), systems, movements, None, "piece.pageturner.json")
+
+
+def test_page_start_names_the_first_bar_and_keeps_old_turn_after(tmp_path: Path) -> None:
+    """`page starts at N` cuts before N. `turn after N-1` is that same cut. A pickup is not bar 1."""
+    systems, movements = _two_movements_with_pickup()
+
+    started = _resolve_text(tmp_path, "page starts at 2\n", systems, movements)
+    after = _resolve_text(tmp_path, "turn after 1\n", systems, movements)
+    assert started.forced_cuts == {(1, 1)}
+    assert after.forced_cuts == {(1, 1)}
+    assert started.forced_reasons[(1, 1)] == "fix: page starts at I:2"
+    assert after.forced_reasons[(1, 1)] == "fix: turn after I:1"
+
+    no_new = _resolve_text(tmp_path, "no page starts at I:2\n", systems, movements)
+    no_old = _resolve_text(tmp_path, "no turn after 1\n", systems, movements)
+    assert no_new.forbidden_cuts == {(1, 1)}
+    assert no_old.forbidden_cuts == {(1, 1)}
+
+    boundary = _resolve_text(tmp_path, "page starts at II:1\n", systems, movements)
+    old_boundary = _resolve_text(tmp_path, "turn after I:3\n", systems, movements)
+    assert boundary.forced_cuts == {(1, 3)}
+    assert old_boundary.forced_cuts == {(1, 3)}
+    assert page_start_for_cut(movements, 1, 3) == (2, 1, "II:1")
+    assert cut_key_for_page_start(movements, 2, 1) == (1, 3)
+
+    for bad, snippet in (
+        ("page starts at I:1\n", "first bar of the piece"),
+        ("page starts at 9\n", "does not exist"),
+        ("page starts at II:9\n", "does not exist"),
+        ("no page starts at 1\n", "first bar of the piece"),
+    ):
+        with pytest.raises(FixesError) as exc:
+            _resolve_text(tmp_path, bad, systems, movements)
+        assert snippet in str(exc.value)
+
+
+def _turn_layout(rep: dict) -> list[tuple]:
+    return [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"], t["next_start_bar"], t["next_start_movement"])
+        for t in rep["turns"]
+    ]
+
+
+def _page_layout(rep: dict) -> list[tuple]:
+    return [
+        (p["output_page"], p["line_count"], p["scale"], p.get("bar_span"), p.get("range"))
+        for p in rep["pages"]
+    ]
+
+
+def test_page_starts_at_matches_turn_after_layout(tmp_path: Path) -> None:
+    """The new fixes wording and the old wording print the same pages."""
+    pdf_path = tmp_path / "part1.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part1_rests_and_turns.mscx", pdf_path, target_dpi=150)
+    out_dir = tmp_path / "out_same"
+    old = tmp_path / "old.fixes.txt"
+    new = tmp_path / "new.fixes.txt"
+    old.write_text("turn after 16\nno turn after 38\n", encoding="utf-8")
+    new.write_text("page starts at 17\nno page starts at 39\n", encoding="utf-8")
+
+    rep_old = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", fixes=old)
+    old_pdf = Path(rep_old["output_pdf"]).read_bytes()
+    rep_new = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", fixes=new)
+
+    assert rep_new["applied_fixes"] == ["page starts at 17", "no page starts at 39"]
+    turn = next(t for t in rep_new["turns"] if t["cut_after_bar"] == 16)
+    assert turn["next_start_bar"] == 17
+    assert _turn_layout(rep_new) == _turn_layout(rep_old)
+    assert _page_layout(rep_new) == _page_layout(rep_old)
+    assert Path(rep_new["output_pdf"]).read_bytes() == old_pdf
+    assert all(c["matched"] is True for c in rep_new["bar_count_checks"])
+
+
+def test_page_starts_at_movement_boundary_matches_turn_after_last_bar(tmp_path: Path) -> None:
+    """`page starts at II:1` is the turn after Movement I's last bar."""
+    pdf_path = tmp_path / "part3.pdf"
+    engrave_mscx_to_pdf(SYNTH_DIR / "part3_two_movements.mscx", pdf_path, target_dpi=150)
+    out_dir = tmp_path / "out_boundary"
+    old = tmp_path / "old.fixes.txt"
+    new = tmp_path / "new.fixes.txt"
+    old.write_text("turn after I:12\n", encoding="utf-8")
+    new.write_text("page starts at II:1\n", encoding="utf-8")
+
+    rep_old = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", fixes=old)
+    old_pdf = Path(rep_old["output_pdf"]).read_bytes()
+    rep_new = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", fixes=new)
+
+    assert any(t["movement_index"] == 1 and t["cut_after_bar"] == 12 for t in rep_new["turns"])
+    boundary = next(t for t in rep_new["turns"] if t["cut_after_bar"] == 12 and t["movement_index"] == 1)
+    assert boundary["next_start_movement"] == 2
+    assert boundary["next_start_bar"] == 1
+    assert _turn_layout(rep_new) == _turn_layout(rep_old)
+    assert _page_layout(rep_new) == _page_layout(rep_old)
+    assert Path(rep_new["output_pdf"]).read_bytes() == old_pdf
