@@ -11,7 +11,7 @@ I'm Jasper Wood, a Canadian violinist. I've taught at the University of British 
 
 **What's working: Page Turner.** Page Turner re-paginates clean printed string parts for the iPad so page turns fall at barlines after rests. It keeps the original engraving: it cuts and rearranges the printed music and never re-engraves it. Every line carries its bar numbers, and a bar-count check confirms that no bar is lost or duplicated. It runs as a locally installed web app, so the music stays on the player's own device. The logic is plain, rule-based code, not AI, so it behaves the same way every time. It grades each turn by the length of the rest before it, from excellent down to poor. And the musician always has the final say: you can place or remove any turn, and the app will explain why a spot may not be ideal but will never block your choice.
 
-I built it with AI coding tools working in turns: Gemini does the first build, Claude reviews, and Grok finishes and maintains the code.
+I built it with AI coding tools working in turns: Gemini does the first build, Claude reviews, and Grok Build finishes and maintains the code. Grok Build took Page Turner to its public release. It added the open-source licence and this README, and checked the whole code history to make sure no copyrighted music or private files were included. When I tested it with my own Brahms part, Grok Build fixed the bugs I found: a failed download, a PDF that Acrobat and the iPad couldn't open cleanly, and overlapping lines hiding ink. Each fix came with an automated test. It also made custom page turns work the way a musician thinks, by naming the bar that starts the new page.
 
 - Code: [REPO LINK] (code only; no copyrighted music is included)
 - Demo on a public-domain part: [DEMO LINK]
@@ -81,6 +81,8 @@ The same install also provides a command-line tool. It writes an iPad PDF, a rep
 ```bash
 pageturner "/path/to/part.pdf" --out-dir out/my_part
 ```
+
+In the web app, the bar you type is the first bar of the new page: `I:127` puts bar 127 at the top. A fixes file uses the same words, `page starts at I:127` and `no page starts at I:127`. An older file that says `turn after I:126` still makes that same turn. A pickup before bar 1 is not a numbered bar.
 
 Run the tests from the repository root:
 

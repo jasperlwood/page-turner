@@ -361,7 +361,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fixes",
         default=None,
-        help="Path to optional fixes file (<name>.fixes.txt).",
+        help=(
+            "Path to optional fixes file (<name>.fixes.txt). "
+            "'page starts at I:127' makes bar 127 the first bar of the new page. "
+            "Older lines 'turn after I:126' still mean that same turn."
+        ),
     )
     args = parser.parse_args(argv)
 

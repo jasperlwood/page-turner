@@ -108,8 +108,15 @@ def test_web_3_bar_reference_parser() -> None:
         res = parse_bar_reference(raw, mvts_large)
         assert res.ok is True, raw
         assert (res.movement_index, res.movement_label, res.bar) == (2, "II", 18)
-        assert "18" in (res.confirmation or "")
-        assert "19" in (res.confirmation or "")
+        assert res.confirmation == "New page starts at II:18."
+
+    start_ii = parse_bar_reference("II:1", mvts_large)
+    assert start_ii.ok is True
+    assert start_ii.confirmation == "New page starts at II:1 (the start of Movement II)."
+
+    first = parse_bar_reference("I:1", mvts_large)
+    assert first.ok is False
+    assert "first bar of the piece" in (first.error or "")
 
     # Ambiguous bare bar existing in both I and II (18 <= 80 and 18 <= 250)
     amb = parse_bar_reference("18", mvts_large)
@@ -133,7 +140,8 @@ def test_web_4_non_barline_snaps_and_below_90_fix_accepted_with_warning(tmp_path
     sess = _upload_pdf(client, pdf_path).get_json()
     sid = sess["session_id"]
 
-    # Bar 4 lies inside the 3-6 multibar rest on System 1 (not a barline): snaps to bar 6 and explains.
+    # Typing 4 means the new page starts at bar 4. That bar is inside the 3-6
+    # multibar rest (not a barline), so the turn snaps to the barline after bar 6.
     r_nonbl = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "4"})
     assert r_nonbl.status_code == 200
     b1 = r_nonbl.get_json()
@@ -189,14 +197,14 @@ def test_web_5_fixing_turns_preserves_locks_scale_and_bar_counts(tmp_path: Path)
     )
     res1 = client.post(
         f"/api/sessions/{sid}/fix",
-        json={"bar_ref": f"m.{alt1['bar']}", "replace_page": 1},
+        json={"bar_ref": alt1["page_start_ref"], "replace_page": 1},
     )
     assert res1.status_code == 200
     d1 = res1.get_json()
     assert any(t["cut_after_bar"] == alt1["bar"] and t["locked"] for t in d1["turns"])
     assert d1["min_observed_scale"] >= 0.90
     assert d1["bar_count_ok"] is True
-    assert f"new page starts at bar {alt1['bar'] + 1}" in d1["confirmation"].lower()
+    assert f"new page starts at {alt1['page_start_ref']}".lower() in d1["confirmation"].lower()
 
     # If multiple turns exist, fix a second turn and verify the first lock remains
     if d1["output_pages"] >= 3:
@@ -253,7 +261,11 @@ def test_web_8_sidecar_save_and_load_roundtrip(tmp_path: Path) -> None:
     sidecar_resp = client.get(f"/api/sessions/{s1['session_id']}/sidecar")
     assert sidecar_resp.status_code == 200
     sidecar_text = sidecar_resp.data.decode("utf-8")
-    assert f"turn after I:{alt1['bar']}" in sidecar_text
+    locked = next(t for t in fixed["turns"] if t["locked"] and t["cut_after_bar"] == alt1["bar"])
+    assert f"page starts at {locked['page_start_ref']}" in sidecar_text
+    directive_lines = [ln for ln in sidecar_text.splitlines() if ln and not ln.startswith("#")]
+    assert directive_lines
+    assert all(not ln.startswith("turn after ") for ln in directive_lines)
 
     # Load into a brand-new session
     s2 = _upload_pdf(client, pdf_path).get_json()
@@ -501,7 +513,7 @@ def test_web_warning_reasons_never_blank_and_multi_second_names_factor() -> None
 
 
 def test_web_no_turn_here_re_lays_from_auto_turn_and_sidecar_roundtrips(tmp_path: Path) -> None:
-    """Clicking 'No turn here' on any auto turn removes it cleanly and re-lays from that point."""
+    """Removing a turn forbids that page start and re-lays from that point."""
     app = create_app(work_dir=tmp_path / "sessions")
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
@@ -530,7 +542,7 @@ def test_web_no_turn_here_re_lays_from_auto_turn_and_sidecar_roundtrips(tmp_path
     assert s1["min_observed_scale"] >= 0.90
 
     sidecar_txt = client.get(f"/api/sessions/{sid}/sidecar").data.decode("utf-8")
-    assert f"no turn after {first_auto['movement_label']}:{first_auto['cut_after_bar']}" in sidecar_txt
+    assert f"no page starts at {first_auto['page_start_ref']}" in sidecar_txt
 
     s_new = _upload_pdf(client, pdf_path).get_json()
     reloaded = client.post(
@@ -579,7 +591,7 @@ def test_web_replan_from_here_locks_prior_offers_top_alts_and_chains(tmp_path: P
             alt2 = cands_p2[0]
             r2 = client.post(
                 f"/api/sessions/{sid}/replan",
-                json={"page": 2, "bar_ref": f"m.{alt2['bar']}"},
+                json={"page": 2, "bar_ref": alt2["page_start_ref"]},
             )
             assert r2.status_code == 200
             s2 = r2.get_json()
@@ -596,7 +608,7 @@ def test_web_replan_from_here_locks_prior_offers_top_alts_and_chains(tmp_path: P
             if alt1_b is not None:
                 r3 = client.post(
                     f"/api/sessions/{sid}/replan",
-                    json={"page": 1, "bar_ref": str(alt1_b["bar"])},
+                    json={"page": 1, "bar_ref": alt1_b["page_start_ref"]},
                 )
                 assert r3.status_code == 200
                 s3 = r3.get_json()
@@ -658,8 +670,8 @@ def test_web_reset_to_auto_and_undo_steps_back_through_all_changes(tmp_path: Pat
 def test_web_user_turn_no_rest_below_90_and_clean_pdf(tmp_path: Path) -> None:
     """User turn with 0s rest and <90% scale is accepted, warns in UI, passes bar checks, and keeps PDF clean."""
     # 20 continuous busy systems (4 bars/system = 80 bars, zero rests anywhere).
-    # Page 1 capacity is ~9 lines @ 100%, so placing a user turn after bar 64 (line 16) forces ~67% (<90%)
-    # with 0s rest even after ink-outline stacking.
+    # Page 1 capacity is ~9 lines @ 100%. Typing 65 puts bar 65 at the top of the new
+    # page (the turn is after bar 64, line 16) and forces ~67% (<90%) with 0s rest.
     specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(20)]
     pdf_path = tmp_path / "busy_20.pdf"
     _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
@@ -671,7 +683,7 @@ def test_web_user_turn_no_rest_below_90_and_clean_pdf(tmp_path: Path) -> None:
 
     res = client.post(
         f"/api/sessions/{sid}/fix",
-        json={"bar_ref": "64", "replace_page": 1},
+        json={"bar_ref": "65", "replace_page": 1},
     )
     assert res.status_code == 200
     s1 = res.get_json()
@@ -696,7 +708,7 @@ def test_web_user_turn_no_rest_below_90_and_clean_pdf(tmp_path: Path) -> None:
 def test_web_user_turn_overflows_to_new_page_when_cannot_fit_at_any_scale(tmp_path: Path) -> None:
     """When a user turn span cannot fit even at manual_min_scale (<50%), overflow breaks before it cleanly."""
     # 24 systems of busy notes (96 bars): 24 lines cannot fit on 1 page even at 50% scale (~39% needed).
-    # Placing a turn at bar 84 (system 21) overflows page 1 -> page 2 ends cleanly at bar 84!
+    # Typing 85 puts bar 85 at the top of the new page, so page 2 ends at the turn after bar 84.
     specs = [[{"kind": "busy"} for _ in range(4)] for _ in range(24)]
     pdf_path = tmp_path / "busy_24_overflow.pdf"
     _render_vector_score_pdf(pdf_path, specs, systems_per_page=8, time_sig="4/4")
@@ -708,7 +720,7 @@ def test_web_user_turn_overflows_to_new_page_when_cannot_fit_at_any_scale(tmp_pa
 
     res = client.post(
         f"/api/sessions/{sid}/fix",
-        json={"bar_ref": "84", "replace_page": 1},
+        json={"bar_ref": "85", "replace_page": 1},
     )
     assert res.status_code == 200
     s1 = res.get_json()
@@ -736,15 +748,15 @@ def test_web_auto_planning_replan_keep_user_turns_and_undo_reset_remove_them(tmp
     s0 = _upload_pdf(client, pdf_path).get_json()
     sid = s0["session_id"]
 
-    # Lock a downstream turn at bar 76 (system 19 -> cannot fit on page 1 at >=90%, so lands on page >=2)
-    r_lock = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "76"})
+    # Lock a page start at bar 77 (the turn after bar 76). System 19 cannot fit on page 1 at >=90%.
+    r_lock = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "77"})
     assert r_lock.status_code == 200
     s1 = r_lock.get_json()
     t76 = next(t for t in s1["turns"] if t["cut_after_bar"] == 76)
     assert t76["locked"] is True and t76["output_page"] >= 2
 
-    # Re-plan page 1 to bar 20 -> bar 76 must STILL stay locked where the user put it!
-    r_replan = client.post(f"/api/sessions/{sid}/replan", json={"page": 1, "bar_ref": "20"})
+    # Re-plan page 1 so bar 21 starts the next page. The page start at bar 77 stays locked.
+    r_replan = client.post(f"/api/sessions/{sid}/replan", json={"page": 1, "bar_ref": "21"})
     assert r_replan.status_code == 200
     s2 = r_replan.get_json()
     assert any(t["cut_after_bar"] == 20 and t["locked"] for t in s2["turns"])
@@ -788,12 +800,15 @@ def test_web_edits_never_rerun_detection(tmp_path: Path, monkeypatch) -> None:
     cands = client.get(f"/api/sessions/{sid}/candidates/1").get_json()["candidates"]
     alt = next(c for c in cands if not c["is_current"] and not c["is_piece_end"])
 
-    r_fix = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": alt["bar_ref"], "replace_page": 1})
+    r_fix = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": alt["page_start_ref"], "replace_page": 1})
     assert r_fix.status_code == 200 and r_fix.get_json()["bar_count_ok"]
 
     # Also test cold _mem_cache hydration from disk cache
     app.config["SESSION_MANAGER"]._mem_cache.clear()
-    r_replan = client.post(f"/api/sessions/{sid}/replan", json={"page": 1, "bar_ref": str(s0["turns"][0]["cut_after_bar"])})
+    r_replan = client.post(
+        f"/api/sessions/{sid}/replan",
+        json={"page": 1, "bar_ref": s0["turns"][0]["page_start_ref"]},
+    )
     assert r_replan.status_code == 200 and r_replan.get_json()["bar_count_ok"]
 
     t0 = r_replan.get_json()["turns"][0]
@@ -824,7 +839,7 @@ def test_download_when_working_directory_is_not_the_repo(tmp_path: Path, monkeyp
 
     exported = client.get(f"/api/sessions/{sid}/sidecar")
     assert exported.status_code == 200
-    assert b"turn after" in exported.data
+    assert b"page starts at" in exported.data
 
     downloaded = client.get(f"/api/sessions/{sid}/download")
     assert downloaded.status_code == 200
@@ -835,3 +850,62 @@ def test_download_when_working_directory_is_not_the_repo(tmp_path: Path, monkeyp
     assert written[0].read_bytes() == downloaded.data
     assert not (Path(app.root_path) / "out" / "web_sessions" / sid).exists()
     _assert_exported_pdf_has_no_bad_soft_mask(written[0])
+
+
+def test_web_page_start_wording_edges_and_old_sidecar_round_trip(tmp_path: Path) -> None:
+    """Typing a bar names the first bar of the new page. An old sidecar still makes that turn."""
+    app = create_app(work_dir=tmp_path / "sessions")
+    client = app.test_client()
+    html = client.get("/").data.decode("utf-8")
+    assert "New page starts at bar:" in html
+    assert "first bar of the new page" in html
+    js = client.get("/static/app.js").data.decode("utf-8")
+    assert "New page starts at" in js
+    assert "No new page here" in js
+
+    pdf_path = _make_part1_pdf(tmp_path)
+    s0 = _upload_pdf(client, pdf_path).get_json()
+    sid = s0["session_id"]
+
+    missing = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "999"})
+    assert missing.status_code == 400
+    assert "out of range" in missing.get_json()["error"].lower()
+
+    first = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "I:1"})
+    assert first.status_code == 400
+    assert "first bar of the piece" in first.get_json()["error"].lower()
+    assert first.get_json()["turns"] == s0["turns"]
+
+    placed = client.post(f"/api/sessions/{sid}/fix", json={"bar_ref": "I:17", "replace_page": 1})
+    assert placed.status_code == 200
+    body = placed.get_json()
+    assert body["confirmation"] == "New page starts at I:17."
+    assert any(t["cut_after_bar"] == 16 and t["locked"] and t["page_start_ref"] == "I:17" for t in body["turns"])
+
+    fresh = _upload_pdf(client, pdf_path).get_json()
+    loaded = client.post(
+        f"/api/sessions/{fresh['session_id']}/sidecar",
+        json={"content": "turn after I:16\nno turn after I:38\n"},
+    )
+    assert loaded.status_code == 200
+    loaded_body = loaded.get_json()
+    assert any(t["cut_after_bar"] == 16 and t["page_start_ref"] == "I:17" for t in loaded_body["turns"])
+    assert {"movement_index": 1, "bar": 38} in loaded_body["forbidden_turns"]
+
+    exported = client.get(f"/api/sessions/{fresh['session_id']}/sidecar").data.decode("utf-8")
+    directives = [ln for ln in exported.splitlines() if ln and not ln.startswith("#")]
+    assert "page starts at I:17" in exported
+    assert "no page starts at I:39" in exported
+    assert all(not ln.startswith("turn after ") and not ln.startswith("no turn after ") for ln in directives)
+
+    again = _upload_pdf(client, pdf_path).get_json()
+    reloaded = client.post(
+        f"/api/sessions/{again['session_id']}/sidecar",
+        json={"content": exported},
+    ).get_json()
+    assert [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in reloaded["turns"]
+    ] == [
+        (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in loaded_body["turns"]
+    ]
+    assert reloaded["forbidden_turns"] == loaded_body["forbidden_turns"]
