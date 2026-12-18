@@ -1256,7 +1256,8 @@ def _refine_local_line_ys(
 ) -> tuple[float, ...]:
     """Refine nominal 5 staff line y-rows within a horizontal sub-crop."""
     if sub_bw.shape[0] < 5 or sub_bw.shape[1] < 2:
-        return nominal_rel_ys
+        h_s = sub_bw.shape[0]
+        return tuple(float(np.clip(ly, 0.0, float(max(0, h_s - 1)))) for ly in nominal_rel_ys)
     r = max(2, int(round(0.45 * s)))
     h_sub, w_sub = sub_bw.shape
     min_hits = 0.40 * w_sub
@@ -1272,7 +1273,7 @@ def _refine_local_line_ys(
             if window[best_off] >= min_hits:
                 refined.append(float(r0 + best_off))
                 continue
-        refined.append(float(ly))
+        refined.append(float(np.clip(ly, 0.0, float(h_sub - 1))))
     return tuple(refined)
 
 

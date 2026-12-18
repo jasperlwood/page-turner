@@ -41,6 +41,7 @@ def create_app(work_dir: str | Path | None = None, cfg: Config | None = None) ->
         try:
             payload = manager.create_session(raw, uploaded.filename)
         except Exception as exc:
+            app.logger.exception("Error creating session for %s", uploaded.filename)
             return (jsonify({"error": str(exc)}), 422)
         return (jsonify(payload), 201)
 
