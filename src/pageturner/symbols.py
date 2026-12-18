@@ -266,6 +266,28 @@ def _read_stacked_ts_number(
     return (val, float(np.mean(scores)), gx0, gx1)
 
 
+def _header_right_x(bw: np.ndarray, system: System, glyph_x1: float) -> float:
+    """Right edge of the header box: 0.15 s past the last header glyph, but never closer than
+    2 px to the next ink in the staff (a first-note accidental can sit 0.2 s after the clef)."""
+    h, w = bw.shape
+    s = system.staff_space
+    pad = 0.15 * s
+    xa = max(0, int(np.ceil(glyph_x1)))
+    xb = min(w, int(np.ceil(glyph_x1 + pad)) + 3)
+    ya = max(0, int(round(system.line_ys[0] - 0.30 * s)))
+    yb = min(h, int(round(system.line_ys[4] + 0.30 * s)))
+    if xb <= xa or yb <= ya + 6:
+        return float(glyph_x1 + pad)
+    sub = bw[ya:yb, xa:xb]
+    dx = 0.5 * (xa + xb) - 0.5 * w
+    nom_ys = tuple(ly + system.staff_slope * dx - ya for ly in system.line_ys)
+    clean = erase_staff_lines(sub, _refine_local_line_ys(sub, nom_ys, s), s)
+    ink_cols = np.flatnonzero((clean > 0).any(axis=0))
+    if ink_cols.size:
+        pad = min(pad, max(0.0, float(xa + int(ink_cols[0])) - 2.0 - glyph_x1))
+    return float(glyph_x1 + pad)
+
+
 def _first_ink_x_after(bw: np.ndarray, system: System, x_from: float, *, max_gap_s: float) -> float:
     """x of the first symbol inside the staff (staff lines erased) after `x_from`.
 
@@ -1292,6 +1314,24 @@ _KEYSIG_FLAT_SLOTS: dict[str, tuple[int, ...]] = {
 }
 
 
+def _accidental_is_flat(mask: np.ndarray) -> bool:
+    """Flat or sharp, from its vertical strokes: a sharp has two tall strokes side by side, a flat
+    one tall stem (its belly is short). Ink balance between the box halves is not reliable: a
+    flat with a tall stem can carry as much ink in its top half as a sharp."""
+    h = mask.shape[0]
+    if h == 0 or mask.shape[1] == 0:
+        return False
+    runs = np.zeros(mask.shape[1], dtype=np.int32)
+    for c in range(mask.shape[1]):
+        col = mask[:, c].astype(np.int8)
+        if col.any():
+            edges = np.flatnonzero(np.diff(np.concatenate(([0], col, [0]))))
+            runs[c] = int((edges[1::2] - edges[0::2]).max())
+    tall = runs >= 0.6 * h
+    strokes = int(np.count_nonzero(np.diff(np.concatenate(([0], tall.astype(np.int8)))) == 1))
+    return strokes <= 1
+
+
 def _is_valid_keysig_slot(
     clef: str,
     is_flat: bool,
@@ -1320,9 +1360,11 @@ def _detect_opening_clef_and_key(
     y0, y1, y2, y3, y4 = system.line_ys
     sx0 = int(round(system.staff_x0))
 
-    # Find clef bounding box in [sx0, sx0 + 3.2s]
+    # Find clef bounding box in [sx0, sx0 + 4.4s]: a clef can start ~1 s after the staff and be
+    # ~2.8 s wide, so a narrower window cuts off its right side. Key-signature accidentals that
+    # fall inside the window are separate components and are not taken into the clef.
     cx_start = max(0, sx0 + max(1, int(round(0.12 * s))))
-    cx_end = min(w, sx0 + int(round(3.2 * s)))
+    cx_end = min(w, sx0 + int(round(4.4 * s)))
     cy_top = max(0, int(round(y0 - 2.2 * s)))
     cy_bot = min(h, int(round(y4 + 2.2 * s)))
 
@@ -1335,18 +1377,33 @@ def _detect_opening_clef_and_key(
 
     # Find clef glyph using connected components (with staff lines erased) so a close
     # accidental to the right is never absorbed into clef_bbox.
-    n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    # Erasing a staff line cuts a glyph into pieces stacked above each other (e.g. the right bulge
+    # of a treble clef's body); a short vertical closing rejoins them. A neighbouring accidental
+    # sits beside the clef, not above or below it, so it is never joined.
+    v_close = np.ones((max(3, int(round(0.4 * s))), 1), dtype=np.uint8)
+    clean_cc = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, v_close)
+    n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(clean_cc, connectivity=8)
     min_cc_area = max(4, int(round(0.04 * s * s)))
     cands: list[tuple[int, int, int, int, int]] = []
     for lbl in range(1, n_cc):
         ax, ay, aw, ah, area = [int(v) for v in cc_stats[lbl]]
         if area < min_cc_area:
             continue
+        # A clef always crosses the staff; bar numbers and marks above/below it never join it
+        if cy_top + ay + ah - 1 < y0 - 0.3 * s or cy_top + ay > y4 + 0.3 * s:
+            continue
         cands.append((ax, ay, aw, ah, area))
     cands.sort(key=lambda b: b[0])
 
-    # Drop a thin opening barline sliver at the far left if a real clef body follows
-    if len(cands) >= 2 and cands[0][0] <= 2 and cands[0][2] <= max(2, int(round(0.22 * s))) and cands[0][3] >= 3.2 * s:
+    # Drop opening-barline slivers at the far left if a real clef body follows. On a skewed scan
+    # the barline slants across the window edge, so only part of it may fall inside. A clef never
+    # starts with a stroke this thin (a C-clef's thick bar is >= 0.25 s).
+    while (
+        len(cands) >= 2
+        and cands[0][0] <= max(2, int(round(0.35 * s)))
+        and cands[0][2] <= max(2, int(round(0.22 * s)))
+        and cands[0][3] >= 1.5 * s
+    ):
         cands = cands[1:]
 
     main_cands = [b for b in cands if b[3] >= 1.1 * s]
@@ -1363,10 +1420,27 @@ def _detect_opening_clef_and_key(
     glyph_top = cy_top + main_box[1]
     glyph_bot = cy_top + main_box[1] + main_box[3] - 1
 
-    # Absorb only fragments overlapping/inside the clef's x-range, plus bass-clef dots
+    # A C-clef (alto/tenor) starts with a thick bar spanning four staff spaces; once staff lines
+    # are erased its thin bar and curves are usually separate components. They are part of the
+    # clef when they span the same height and follow within 0.6 s. An accidental is never four
+    # spaces tall, so it is never taken in.
+    tallest = max(left_group, key=lambda b: b[3])
+    c_bar = 3.4 * s <= tallest[3] <= 4.6 * s and 0.25 * s <= tallest[2] <= 0.8 * s  # not a thin barline
+    bar_top = tallest[1]
+    bar_bot = tallest[1] + tallest[3] - 1
+
+    # Absorb the rest of the leftmost group (nothing that close can be an accidental), the
+    # C-clef's thin bar, fragments overlapping/inside the clef's x-range, plus bass-clef dots
     for ax, ay, aw, ah, _ in cands:
         ax1 = ax + aw - 1
-        overlaps_clef_x = ax <= clef_c1 + 1 and ax1 >= clef_c0 - 1
+        in_left_group = ax <= first_x + max(2, int(round(0.4 * s))) and ah >= 1.1 * s
+        c_clef_part = (
+            c_bar
+            and ax <= clef_c1 + max(2, int(round(0.6 * s)))
+            and abs(ay - bar_top) <= 0.35 * s
+            and abs((ay + ah - 1) - bar_bot) <= 0.35 * s
+        )
+        overlaps_clef_x = in_left_group or c_clef_part or (ax <= clef_c1 + 1 and ax1 >= clef_c0 - 1)
         is_bass_dot = (
             aw <= 0.45 * s
             and ah <= 0.45 * s
@@ -1385,8 +1459,15 @@ def _detect_opening_clef_and_key(
     above_ext = (y0 - glyph_top) / s
     below_ext = (glyph_bot - y4) / s
 
-    # Classify clef using invariant vertical geometry relative to [y0, y4]
-    if above_ext >= 0.70 and below_ext >= 0.60:
+    # Classify clef using invariant vertical geometry relative to [y0, y4]. A C-clef is named by
+    # the line its centre sits on: middle line = alto, second line from the top = tenor.
+    c_mid = cy_top + 0.5 * (bar_top + bar_bot)
+    dy_c = system.staff_slope * (cx_start + tallest[0] - x_mid_page)
+    if c_bar and abs(c_mid - (y1 + dy_c)) <= 0.5 * s:
+        clef = "tenor"
+    elif c_bar and abs(c_mid - (y2 + dy_c)) <= 0.5 * s:
+        clef = "alto"
+    elif above_ext >= 0.70 and below_ext >= 0.60:
         clef = "treble"
     elif glyph_bot <= y3 + 0.55 * s and above_ext <= 0.45:
         clef = "bass"
@@ -1429,10 +1510,17 @@ def _detect_opening_clef_and_key(
     for i, (ax, ay, aw, ah, area) in enumerate(raw_boxes):
         cx_i = ax + 0.5 * aw
         cy_i = ay + 0.5 * ah
-        stacked = any(
+        # Time-signature digits: two full-width glyphs on one column, one above the middle line
+        # and one below. A flat's stem split off by staff-line erasure is thin, so a key
+        # signature's B-flat and the next flat's stem are never taken for digits.
+        mid_rel = y2 - ks_y0
+        stacked = aw >= 0.5 * s and any(
             j != i
+            and bw_b >= 0.5 * s
+            and max(aw, bw_b) <= 1.6 * min(aw, bw_b)
             and abs((bx + 0.5 * bw_b) - cx_i) <= 0.45 * s
             and abs((by + 0.5 * bh_b) - cy_i) >= 1.25 * s
+            and (cy_i - mid_rel) * ((by + 0.5 * bh_b) - mid_rel) < 0
             for j, (bx, by, bw_b, bh_b, _) in enumerate(raw_boxes)
         )
         if stacked:
@@ -1455,7 +1543,15 @@ def _detect_opening_clef_and_key(
             y_ov = min(ay + ah, py + ph) - max(ay, py)
             comb_x1 = max(px + pw, ax + aw)
             comb_w = comb_x1 - min(px, ax)
-            if (prev_is_frag or inside_prev) and x_gap <= 0.16 * s and y_ov >= 0.45 * s and comb_w <= 1.25 * s:
+            # No accidental is taller than ~3 s: a whole flat never takes in the next flat's stem
+            comb_h = max(py + ph, ay + ah) - min(py, ay)
+            if (
+                (prev_is_frag or inside_prev)
+                and x_gap <= 0.16 * s
+                and y_ov >= 0.45 * s
+                and comb_w <= 1.25 * s
+                and comb_h <= 3.0 * s
+            ):
                 nx0 = min(px, ax)
                 ny0 = min(py, ay)
                 nx1 = comb_x1
@@ -1487,14 +1583,20 @@ def _detect_opening_clef_and_key(
             break
 
         p0 = ks_clean[by : by + bh_a, bx : bx + bw_a]
-        top_half = float((p0[: bh_a // 2, :] > 0).sum())
-        bot_half = float((p0[bh_a // 2 :, :] > 0).sum())
-        cand_is_flat = (bot_half / max(1.0, top_half)) > 1.35
-        if key_is_flat is not None and cand_is_flat != key_is_flat:
-            break
+        looks_flat = _accidental_is_flat(p0 > 0)
+        # Top line at this accidental's x (a skewed staff drifts away from its page-centre y)
+        y0_here = y0 + system.staff_slope * (ks_search_x0 + bx + 0.5 * bw_a - x_mid_page)
 
-        glyph_y = float(ks_y0 + by + (0.64 if cand_is_flat else 0.50) * bh_a)
-        if not _is_valid_keysig_slot(clef, cand_is_flat, len(key_accs), glyph_y, y0, s):
+        def _fits(as_flat: bool) -> bool:
+            # A flat's pitch is its belly (~3/4 down its box, below the tall stem); a sharp's is
+            # its centre.
+            gy = float(ks_y0 + by + (0.74 if as_flat else 0.50) * bh_a)
+            return _is_valid_keysig_slot(clef, as_flat, len(key_accs), gy, y0_here, s)
+
+        if key_is_flat is not None and looks_flat != key_is_flat:
+            break
+        cand_is_flat = looks_flat
+        if not _fits(cand_is_flat):
             break
 
         key_is_flat = cand_is_flat
@@ -3053,7 +3155,7 @@ def analyze_systems_symbols(
         sys.header_bbox = BBox(
             sys.staff_x0,
             max(0.0, sys.line_ys[0] - 2.4 * s),
-            hdr_x1 + 0.15 * s,
+            _header_right_x(bw, sys, hdr_x1),
             min(float(page.height), sys.line_ys[4] + 2.2 * s),
         )
 
@@ -3160,6 +3262,13 @@ def analyze_systems_symbols(
                     next_same = j + 1 < end_i and systems[j + 1].opening_key == sj.opening_key
                     if prev_same or next_same:
                         continue
+                    # A real key change at a line break follows a double (or final/repeat)
+                    # barline ending the previous line: keep it, even for a single line.
+                    if j > start_i and any(
+                        b.is_system_end and b.kind in ("double", "final", "repeat_end", "repeat_both")
+                        for b in systems[j - 1].barlines
+                    ):
+                        continue
                     # Isolated outlier system: clamp to consensus_key (if 0 or smaller magnitude of same sign)
                     if consensus_key == 0 or (
                         sj.opening_key * consensus_key > 0 and abs(sj.opening_key) > abs(consensus_key)
@@ -3178,7 +3287,7 @@ def analyze_systems_symbols(
                         sj.header_bbox = BBox(
                             sj.staff_x0,
                             max(0.0, sj.line_ys[0] - 2.4 * s_j),
-                            new_hdr_x1 + 0.15 * s_j,
+                            _header_right_x(bw_cache[sj.orig_page], sj, new_hdr_x1),
                             min(float(page_j.height), sj.line_ys[4] + 2.2 * s_j),
                         )
                         sj.content_x0 = max(new_hdr_x1 + 0.4 * s_j, sj.staff_x0)

@@ -12,7 +12,7 @@ from pageturner import __version__ as PACKAGE_VERSION
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 10
+CACHE_SCHEMA_VERSION = 11
 
 
 def compute_code_fingerprint() -> str:
