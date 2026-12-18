@@ -129,3 +129,23 @@ def test_wrong_staff_leak_records_warning_instead_of_crashing(tmp_path: Path, mo
     assert out_pdf.exists()
     assert summary["zero_foreign_ink"] is False
     assert len(summary["warnings"]) >= 1
+
+
+def test_report_says_when_integrity_checks_only_warned() -> None:
+    """Clipping and stray- or missing-ink checks warn instead of failing, so the report must not
+    claim a clean pass with 0 clipped edges and 0 foreign ink when they fired."""
+    from pageturner.report import _integrity_line
+
+    clean = _integrity_line({"verified_lines": 12})
+    assert "PASS (12/12" in clean and "0 clipped edges" in clean
+
+    warned = _integrity_line(
+        {
+            "verified_lines": 12,
+            "edge_clipped_lines": 1,
+            "warnings": ["Crop edge clipping detected on output p2 line 3", "Wrong-staff component leaked"],
+        }
+    )
+    assert "PASS WITH WARNINGS" in warned
+    assert "1 line(s) with ink at a crop edge" in warned and "1 stray- or missing-ink" in warned
+    assert "0 clipped edges" not in warned and "0 foreign ink" not in warned

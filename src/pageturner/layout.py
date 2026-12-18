@@ -516,9 +516,10 @@ def _compose_line_crop(
         xa = max(0, int(round(ln.staff_x0 - pad_left)))
         if printed_bn_tuple is not None:
             xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
-        # Anchor left crop to staff/clef/bar-number geometry (step at most 0.6s for AA clef edge,
-        # never expanding 3s into stray margin pencil/circles).
-        min_xa = max(0, xa - max(2, int(round(0.6 * s))))
+        # Owned ink (e.g. a clef on a scan whose staff lines start faint or curve) may begin left
+        # of the padded staff start: widen until the left edge is clear, as the right edge does.
+        # The walk stops at the first clean column, so margin marks apart from the staff stay out.
+        min_xa = max(0, xa - max(4, int(round(3.0 * s))))
         while xa > min_xa and (
             (src_page.gray[ya:yb, xa] < 200) & (own.owner_map[ya:yb, xa] == local_k)
         ).any():
@@ -531,8 +532,9 @@ def _compose_line_crop(
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
             xb = base_xb
-            # Anchor right crop to ending barline (step at most 0.6s for AA edge, not 8s into margin ink).
-            max_r_ext = min(src_page.width, base_xb + max(2, int(round(0.6 * s))))
+            # Widen while owned ink touches the edge (a curved staff's last bar can run past the
+            # barline estimate); the walk stops at the first clean column.
+            max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
             while xb < max_r_ext and (
                 (src_page.gray[ya:yb, xb - 1] < 200)
                 & (own.owner_map[ya:yb, xb - 1] == local_k)
