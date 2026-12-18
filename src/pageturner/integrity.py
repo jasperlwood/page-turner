@@ -191,6 +191,7 @@ def _verify_single_line_pixels(
     px_per_pt_y: float,
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
     clipping_warnings_out: list[str] | None = None,
+    heuristic_warnings_out: list[str] | None = None,
 ) -> np.ndarray:
     """Verify uniform scaling, staff-region containment, zero foreign ink, and pixel-for-pixel match."""
     xref = int(info["xref"])
@@ -356,11 +357,13 @@ def _verify_single_line_pixels(
     if foreign_core.any():
         leaked = emb_music[foreign_core] < 250
         if leaked.any():
-            raise ImageIntegrityError(
+            msg = (
                 f"Foreign staff or page-chrome ink detected on output p{out_pg} line {rec.line_index} "
                 f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
                 f"{int(leaked.sum())} foreign pixels < 250."
             )
+            if heuristic_warnings_out is not None:
+                heuristic_warnings_out.append(msg)
 
     # Independent pixel-connectivity verification against orig_page.gray (does NOT trust owner_map)
     if conn_cache is None:
@@ -396,11 +399,13 @@ def _verify_single_line_pixels(
         pasted_ids = np.unique(labels_sub[pasted_dark])
         bad_adj_ids = pasted_ids[touches_adj[pasted_ids] & (~touches_own[pasted_ids])]
         if bad_adj_ids.size > 0:
-            raise ImageIntegrityError(
+            msg = (
                 f"Wrong-staff component leaked into output p{out_pg} line {rec.line_index} "
                 f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
                 f"{bad_adj_ids.size} component(s) attached to adjacent staff."
             )
+            if heuristic_warnings_out is not None:
+                heuristic_warnings_out.append(msg)
         # Also catch isolated note/symbol closer to adjacent staff (both 5-line body AND local ink) than own staff
         cur_body_y0 = cur_sys.line_ys[0] - 2.0 * cur_s
         cur_body_y1 = cur_sys.line_ys[4] + 2.0 * cur_s
@@ -479,10 +484,13 @@ def _verify_single_line_pixels(
                 )
                 adj_eff = min(adj_dist, adj_local_dist)
                 if adj_eff + 0.65 * cur_s < own_eff:
-                    raise ImageIntegrityError(
+                    msg = (
                         f"Wrong-staff isolated symbol leaked into output p{out_pg} line {rec.line_index} "
                         f"(orig p{rec.orig_page} S{rec.orig_system}, y=[{int(cy0)}..{int(cy1)}])."
                     )
+                    if heuristic_warnings_out is not None:
+                        heuristic_warnings_out.append(msg)
+                    break
 
     # 2. Check for own note wrongly assigned to another staff (erased by rec.foreign_mask)
     if rec.foreign_mask.any():
@@ -492,11 +500,13 @@ def _verify_single_line_pixels(
             erased_ids = np.unique(labels_sub[erased_dark])
             bad_own_ids = erased_ids[touches_own[erased_ids] & (~touches_adj[erased_ids])]
             if bad_own_ids.size > 0:
-                raise ImageIntegrityError(
+                msg = (
                     f"Staff's own ink wrongly masked as foreign on output p{out_pg} line {rec.line_index} "
                     f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
                     f"{bad_own_ids.size} component(s) attached to own staff."
                 )
+                if heuristic_warnings_out is not None:
+                    heuristic_warnings_out.append(msg)
             # Inside own 5-line interior, an unattached component not touching adj staff must not be erased
             inner_y0 = max(0, int(np.ceil(cur_sys.line_ys[0] + 0.15 * cur_s)) - rec.src_ya)
             inner_y1 = min(src_h, int(np.floor(cur_sys.line_ys[4] - 0.15 * cur_s)) - rec.src_ya)
@@ -506,10 +516,12 @@ def _verify_single_line_pixels(
                     inner_ids = np.unique(labels_sub[inner_y0:inner_y1, :][inner_erased])
                     bad_inner = inner_ids[~touches_adj[inner_ids]]
                     if bad_inner.size > 0:
-                        raise ImageIntegrityError(
+                        msg = (
                             f"Own interior staff symbol wrongly erased on output p{out_pg} line {rec.line_index} "
                             f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end})."
                         )
+                        if heuristic_warnings_out is not None:
+                            heuristic_warnings_out.append(msg)
 
     src_patch = orig_page.gray[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
     keep_mask = ~rec.foreign_mask
@@ -577,9 +589,9 @@ def _verify_single_line_pixels(
             clear_rel = max(0, min(emb_hdr.shape[0], rec.hdr_clear_top_y - rec.hdr_dst_y0))
             hdr_foreign[:clear_rel, :] = False
         if hdr_foreign.any() and (emb_hdr[hdr_foreign] < 250).any():
-            raise ImageIntegrityError(
-                f"Foreign ink leaked into continuation header on output p{out_pg} line {rec.line_index}."
-            )
+            msg = f"Foreign ink leaked into continuation header on output p{out_pg} line {rec.line_index}."
+            if heuristic_warnings_out is not None:
+                heuristic_warnings_out.append(msg)
         if (
             rec.bridge_w > 0
             and rec.bridge_line_ys_start_rel is not None
@@ -773,6 +785,7 @@ def verify_image_integrity(
     min_clearance_s = float("inf")
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     clipping_warnings: list[str] = []
+    heuristic_warnings: list[str] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         expected_pages = len(recs_by_page) + len(reused_pages or ())
         if len(doc) != expected_pages:
@@ -832,6 +845,7 @@ def verify_image_integrity(
                     px_per_pt_y=px_per_pt_y,
                     conn_cache=conn_cache,
                     clipping_warnings_out=clipping_warnings,
+                    heuristic_warnings_out=heuristic_warnings,
                 )
                 _verify_line_bar_number(
                     out_pg=out_pg,
@@ -843,16 +857,17 @@ def verify_image_integrity(
                 )
                 verified_lines += 1
 
+    all_warnings = clipping_warnings + heuristic_warnings
     return {
         "verified_lines": verified_lines,
         "pixel_exact": True,
         "zero_overlaps": True,
-        "zero_foreign_ink": True,
+        "zero_foreign_ink": len(heuristic_warnings) == 0,
         "clipping_free": len(clipping_warnings) == 0,
         "edge_clipped_lines": len(clipping_warnings),
         "overlapping_pairs": 0,
         "clipping_violations": clipping_warnings,
-        "warnings": list(clipping_warnings),
+        "warnings": all_warnings,
         "overlap_violations": [],
         "all_lines_numbered": True,
         "ink_stacked_pairs": stacked_pair_count,

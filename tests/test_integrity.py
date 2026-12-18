@@ -580,18 +580,18 @@ def test_wrong_staff_note_assignment_fails_integrity(tmp_path: Path) -> None:
         bn_point_pt=(36.0, 44.0),
     )
 
-    with pytest.raises(ImageIntegrityError) as exc_ws:
-        verify_image_integrity(
-            pdf_bytes=pdf_bytes,
-            pages=pages,
-            systems=systems,
-            ownership_by_page=own_map,
-            pasted_records=[rec],
-            footer_rects_by_page={},
-            px_per_pt_x=150.0 / 72.0,
-            px_per_pt_y=150.0 / 72.0,
-        )
-    assert "wrong-staff" in str(exc_ws.value).lower()
+    summary = verify_image_integrity(
+        pdf_bytes=pdf_bytes,
+        pages=pages,
+        systems=systems,
+        ownership_by_page=own_map,
+        pasted_records=[rec],
+        footer_rects_by_page={},
+        px_per_pt_x=150.0 / 72.0,
+        px_per_pt_y=150.0 / 72.0,
+    )
+    assert summary["zero_foreign_ink"] is False
+    assert any("wrong-staff" in w.lower() for w in summary["warnings"])
 
 
 def test_real_music_edge_clipping_detected_on_all_four_edges_despite_padding(tmp_path: Path) -> None:

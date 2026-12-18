@@ -791,7 +791,7 @@ def build_foreign_mask(
         return np.zeros(owner_sub.shape, dtype=bool)
     foreign_core = foreign_core_b.astype(np.uint8)
     owned_core = (owner_sub == system_local_idx).astype(np.uint8)
-    f_dil = cv2.dilate(foreign_core, np.ones((5, 5), np.uint8)) > 0
+    f_dil = cv2.dilate(foreign_core, np.ones((7, 7), np.uint8)) > 0
     o_dil = cv2.dilate(owned_core, np.ones((3, 3), np.uint8)) > 0
     mask = f_dil & (~o_dil)
     if gray_sub is not None:
