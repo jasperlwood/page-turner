@@ -308,6 +308,20 @@ def _draw_barline(
 ) -> None:
     shape = page.new_shape()
     y4 = y0 + 4.0 * s
+    if start_repeat and end_repeat:
+        # Back-to-back repeat as engraved: dots, thin, thick, thin, dots
+        shape.draw_line(pymupdf.Point(x - 0.55 * s, y0), pymupdf.Point(x - 0.55 * s, y4))
+        shape.draw_line(pymupdf.Point(x + 0.55 * s, y0), pymupdf.Point(x + 0.55 * s, y4))
+        shape.finish(color=(0, 0, 0), width=max(0.8, 0.12 * s))
+        shape.commit()
+        r_shape = page.new_shape()
+        r_shape.draw_rect(pymupdf.Rect(x - 0.2 * s, y0, x + 0.2 * s, y4))
+        for dx in (-0.95 * s, 0.95 * s):
+            r_shape.draw_circle(pymupdf.Point(x + dx, y0 + 1.5 * s), 0.14 * s)
+            r_shape.draw_circle(pymupdf.Point(x + dx, y0 + 2.5 * s), 0.14 * s)
+        r_shape.finish(color=(0, 0, 0), fill=(0, 0, 0))
+        r_shape.commit()
+        return
     if kind == "end":
         shape.draw_line(pymupdf.Point(x - 0.38 * s, y0), pymupdf.Point(x - 0.38 * s, y4))
         shape.finish(color=(0, 0, 0), width=max(0.8, 0.12 * s))
@@ -546,14 +560,18 @@ def engrave_mscx_to_pdf(
                     s,
                     multibar_numeral=(multibar_numerals or {}).get(sm.multibar_count),
                 )
-                if sm.start_repeat:
+                # A start repeat right after an end repeat is drawn once, as a back-to-back repeat
+                prev_end = m_i > 0 and sys_measures[m_i - 1].end_repeat
+                if sm.start_repeat and not prev_end:
                     _draw_barline(page, mx, y0, s, "single", start_repeat=True)
+                next_start = m_i + 1 < len(sys_measures) and sys_measures[m_i + 1].start_repeat
                 _draw_barline(
                     page,
                     mx_next,
                     y0,
                     s,
                     sm.barline_kind,
+                    start_repeat=bool(sm.end_repeat and next_start),
                     end_repeat=sm.end_repeat,
                 )
                 if add_fake_pencil and m_i == 0:

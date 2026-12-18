@@ -229,7 +229,7 @@ def _measure_turn_score(
         flags.append("movement_end")
 
     valid_fermata = bool(
-        m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "double"))
+        m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "repeat_both", "double"))
     )
     grade_lbl, grade_rank = grade_turn(
         silence_secs,
@@ -361,7 +361,7 @@ def _measure_turn_score(
             flags.append("sub_beat_rest")
 
     # Section-end & fermata preferences
-    if m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "double")):
+    if m.has_fermata and (m.has_held_note or m.ends_with_kind in ("final", "repeat_end", "repeat_both", "double")):
         score += cfg.score_held_note_fermata
         reasons.append("held note with fermata")
         flags.append("fermata")
@@ -377,7 +377,7 @@ def _measure_turn_score(
             score += cfg.score_section_end_partial_rest
         else:
             score += cfg.score_section_end_no_rest
-        if m.ends_with_kind == "repeat_end":
+        if m.ends_with_kind in ("repeat_end", "repeat_both"):
             reasons.append("repeat section end")
         elif m.has_key_change_after:
             reasons.append("section end / key change")
@@ -406,7 +406,7 @@ def _measure_turn_score(
         and not m.has_whole_rest
         and not m.is_cue_rest
         and combined_beats < 1.0
-        and m.ends_with_kind != "repeat_end"
+        and m.ends_with_kind not in ("repeat_end", "repeat_both")
     ):
         score += cfg.penalty_running_passage
         if "pickup_last_beat" not in flags:
@@ -418,7 +418,7 @@ def _measure_turn_score(
         score -= 3.0 * min(16, m.note_count)
 
     # Avoid turning inside repeat blocks unless at repeat end or movement end
-    if m.inside_repeat and m.ends_with_kind not in ("repeat_end", "final") and not is_mvt_end:
+    if m.inside_repeat and m.ends_with_kind not in ("repeat_end", "repeat_both", "final") and not is_mvt_end:
         score += cfg.penalty_inside_repeat
         flags.append("inside_repeat")
 
@@ -588,16 +588,16 @@ def build_turn_candidates(
             bl_xl = float(matched_bl.x_left)
             bl_xr = float(matched_bl.x_right)
             bl_kind = matched_bl.kind
-            bl_split = (
-                0.5 * (matched_bl.stroke_x_left + matched_bl.stroke_x_right)
-                if matched_bl.stroke_x_right > 0.0
-                else float(matched_bl.x)
-            )
+            bl_end_part = float(matched_bl.end_part_x_right)
+            bl_start_part = float(matched_bl.start_part_x_left)
         else:
+            # No detected barline geometry here: crop as a plain barline (the edge check still
+            # guards against clipped ink).
             bl_xl = float(m.right_barline_x)
             bl_xr = float(m.right_barline_x)
-            bl_kind = m.ends_with_kind
-            bl_split = float(m.right_barline_x)
+            bl_kind = "single"
+            bl_end_part = 0.0
+            bl_start_part = 0.0
 
         candidates.append(
             TurnCandidate(
@@ -609,7 +609,8 @@ def build_turn_candidates(
                 x_left=bl_xl,
                 x_right=bl_xr,
                 barline_kind=bl_kind,
-                split_x=bl_split,
+                end_part_x_right=bl_end_part,
+                start_part_x_left=bl_start_part,
                 movement_index=sys.movement_index,
                 cut_after_bar=m.bar_end,
                 mid_line=mid_line,
@@ -667,8 +668,8 @@ def _slice_system_span(
             start_bl_xl = c_start.x_left if c_start.x_left > 0.0 else c_start.x
             start_bl_xr = c_start.x_right if c_start.x_right > 0.0 else c_start.x
             start_bl_kind = c_start.barline_kind
-            if start_bl_kind == "repeat_both" and c_start.split_x > 0.0:
-                start_bl_xl = c_start.split_x
+            if start_bl_kind == "repeat_both" and c_start.start_part_x_left > 0.0:
+                start_bl_xl = c_start.start_part_x_left
             b_start = c_start.cut_after_bar + 1
         else:
             x0 = sys.staff_x0
@@ -682,8 +683,8 @@ def _slice_system_span(
             end_bl_xl = c_end.x_left if c_end.x_left > 0.0 else c_end.x
             end_bl_xr = c_end.x_right if c_end.x_right > 0.0 else c_end.x
             end_bl_kind = c_end.barline_kind
-            if end_bl_kind == "repeat_both" and c_end.split_x > 0.0:
-                end_bl_xr = c_end.split_x
+            if end_bl_kind == "repeat_both" and c_end.end_part_x_right > 0.0:
+                end_bl_xr = c_end.end_part_x_right
             b_end = c_end.cut_after_bar
         else:
             x1 = sys.staff_x1
@@ -2458,16 +2459,12 @@ def _find_manual_cut_candidate(
                     if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space
                     else float(m.right_barline_x)
                 )
-                bl_kind = (
-                    matched_bl.kind
-                    if matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space
-                    else m.ends_with_kind
+                bl_matched = (
+                    matched_bl is not None and abs(matched_bl.x - m.right_barline_x) <= 0.8 * sys.staff_space
                 )
-                bl_split = (
-                    0.5 * (matched_bl.stroke_x_left + matched_bl.stroke_x_right)
-                    if matched_bl is not None and matched_bl.stroke_x_right > 0.0
-                    else float(m.right_barline_x)
-                )
+                bl_kind = matched_bl.kind if bl_matched else "single"
+                bl_end_part = float(matched_bl.end_part_x_right) if bl_matched else 0.0
+                bl_start_part = float(matched_bl.start_part_x_left) if bl_matched else 0.0
                 return TurnCandidate(
                     index=max(1, target_cut_bar),
                     orig_page=sys.orig_page,
@@ -2477,7 +2474,8 @@ def _find_manual_cut_candidate(
                     x_left=bl_xl,
                     x_right=bl_xr,
                     barline_kind=bl_kind,
-                    split_x=bl_split,
+                    end_part_x_right=bl_end_part,
+                    start_part_x_left=bl_start_part,
                     movement_index=mvt_idx,
                     cut_after_bar=m.bar_end,
                     mid_line=mid_line,

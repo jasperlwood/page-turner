@@ -367,6 +367,70 @@ def _extend_half_left_right_edge(
     return xb
 
 
+def _edge_col_has_ink(
+    src_page: PageImage,
+    own_map: np.ndarray,
+    local_k: int,
+    ya: int,
+    yb: int,
+    x: int,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> bool:
+    """True if column `x` holds this staff's dark ink outside the five staff-line bands."""
+    if x < 0 or x >= src_page.width:
+        return False
+    allowed, _ = _allowed_staff_mask(ya, yb, x, ln, cur_slope, x_mid_s, line_band)
+    return bool(((src_page.gray[ya:yb, x] < 200) & (~allowed) & (own_map[ya:yb, x] == local_k)).any())
+
+
+def _half_left_right_edge_xb(
+    src_page: PageImage,
+    own_map: np.ndarray,
+    local_k: int,
+    ya: int,
+    yb: int,
+    xa: int,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> int:
+    """Exclusive right crop bound for a line that ends at a mid-line cut.
+
+    - single / double / final / end repeat: the whole barline group closes this line; step past
+      its last stroke and any overhanging owned ink, exactly as for a plain barline.
+    - start repeat: it opens the next line complete, so stop just left of its first stroke.
+    - back-to-back repeat: keep the end-repeat part (dots up to end_barline_x_right) and stop
+      just past it, before the start-repeat dots.
+    """
+    s = ln.staff_space
+    aa = max(1, int(round(0.25 * s)))  # anti-aliased stroke edge, never a glyph
+    kind = ln.end_barline_kind
+    if kind == "repeat_start" and ln.end_barline_x_left > 0.0:
+        xb = int(np.floor(ln.end_barline_x_left))
+        for _ in range(aa):
+            if not _edge_col_has_ink(src_page, own_map, local_k, ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band):
+                break
+            xb -= 1
+        return max(xa + 4, xb)
+    if kind == "repeat_both" and ln.end_barline_x_right > 0.0:
+        xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)) + 1)
+        for _ in range(aa):
+            if xb >= src_page.width or not _edge_col_has_ink(
+                src_page, own_map, local_k, ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band
+            ):
+                break
+            xb += 1
+        return xb
+    right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
+    return _extend_half_left_right_edge(
+        src_page, own_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
+    )
+
+
 def _compose_line_crop(
     ln: LineSlice,
     systems: list[System],
@@ -417,17 +481,9 @@ def _compose_line_crop(
         ).any():
             xa -= 1
         if ln.is_half_left:
-            if ln.end_barline_kind == "repeat_start" and ln.end_barline_x_left > 0.0:
-                xb = max(xa + 4, int(np.floor(ln.end_barline_x_left)))
-            elif ln.end_barline_kind == "repeat_both" and ln.end_barline_x_right > 0.0:
-                xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)))
-            elif ln.end_barline_kind in ("double", "final", "repeat_end") and ln.end_barline_x_right > 0.0:
-                xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)) + 1)
-            else:
-                right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-                xb = _extend_half_left_right_edge(
-                    src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
-                )
+            xb = _half_left_right_edge_xb(
+                src_page, own.owner_map, local_k, ya, yb, xa, ln, cur_slope, x_mid_s, line_band
+            )
         else:
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
@@ -469,25 +525,26 @@ def _compose_line_crop(
 
     # Mid-line continuation: crop music cleanly right of the cut barline (or include
     # start_repeat / start-repeat half of repeat_both complete) and prepend an unclipped header.
-    keep_start_repeat = ln.start_barline_kind in ("repeat_start", "repeat_both")
-    if keep_start_repeat and ln.start_barline_x_left > 0.0:
-        pad_rep = 1 if ln.start_barline_kind == "repeat_start" else 0
-        music_xa = max(0, int(np.floor(ln.start_barline_x_left)) - pad_rep)
+    keep_start_repeat = (
+        ln.start_barline_kind in ("repeat_start", "repeat_both") and ln.start_barline_x_left > 0.0
+    )
+    if keep_start_repeat:
+        # The start repeat opens this line complete: begin just left of its first stroke,
+        # stepping past the stroke's anti-aliased edge so no ink touches the cut.
+        music_xa = max(0, int(np.floor(ln.start_barline_x_left)) - 1)
+        for _ in range(max(1, int(round(0.25 * s)))):
+            if music_xa <= 0 or not _edge_col_has_ink(
+                src_page, own.owner_map, local_k, ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band
+            ):
+                break
+            music_xa -= 1
     else:
         cut_xr = ln.start_barline_x_right if ln.start_barline_x_right > 0.0 else (ln.x_start + max(1.0, 0.15 * s))
         music_xa = max(0, int(np.ceil(cut_xr)) + 1)
     if ln.is_half_left:
-        if ln.end_barline_kind == "repeat_start" and ln.end_barline_x_left > 0.0:
-            music_xb = max(music_xa + 4, int(np.floor(ln.end_barline_x_left)))
-        elif ln.end_barline_kind == "repeat_both" and ln.end_barline_x_right > 0.0:
-            music_xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)))
-        elif ln.end_barline_kind in ("double", "final", "repeat_end") and ln.end_barline_x_right > 0.0:
-            music_xb = min(src_page.width, int(np.ceil(ln.end_barline_x_right)) + 1)
-        else:
-            right_edge = ln.end_barline_x_right if ln.end_barline_x_right > 0.0 else ln.x_end
-            music_xb = _extend_half_left_right_edge(
-                src_page, own.owner_map, local_k, ya, yb, right_edge, ln, cur_slope, x_mid_s, line_band
-            )
+        music_xb = _half_left_right_edge_xb(
+            src_page, own.owner_map, local_k, ya, yb, music_xa, ln, cur_slope, x_mid_s, line_band
+        )
     else:
         right_edge = max(ln.x_end, ln.end_barline_x_right)
         base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))

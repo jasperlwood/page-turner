@@ -417,45 +417,66 @@ def _repeat_dots_range(
     s: float,
     direction: int,
 ) -> tuple[int, int] | None:
-    """Check for two repeat dots in spaces 2 and 3 to left (-1) or right (+1), returning (min_x, max_x)."""
+    """Find repeat dots in spaces 2 and 3 left (-1) or right (+1) of a stroke; return (min_x, max_x).
+
+    A repeat dot is a small, solid, isolated blob sitting inside its space: it touches neither
+    staff line, is no wider or taller than 0.75 s, and does not run on past the dot zone.
+    The two dots must line up vertically and match in size. Noteheads (which fill the space
+    from line to line and are wider), stems, beams and slurs therefore never count as dots.
+    """
     h, w = bw.shape
-    dx1 = int(round(0.35 * s))
-    dx2 = int(round(1.05 * s))
+    far = int(round(1.5 * s))
+    # Window starts right beside the stroke (dots can sit as close as ~0.3 s on real scans);
+    # anti-aliased stroke edges are tall and fail the size test below.
     if direction < 0:
-        xa, xb = max(0, x_ref - dx2), max(0, x_ref - dx1)
+        xa, xb = max(0, x_ref - far), max(0, x_ref)
     else:
-        xa, xb = min(w, x_ref + dx1), min(w, x_ref + dx2)
-    if xb <= xa:
+        xa, xb = min(w, x_ref + 1), min(w, x_ref + far + 1)
+    if xb - xa < 3:
         return None
+    max_dim = 0.75 * s
+    min_dim = max(2.0, 0.2 * s)
+    dot_zone = 1.15 * s  # dot must end within this distance of the stroke
+    half_band = max(2, int(round(0.4 * s)))
 
-    space2_y = 0.5 * (line_ys[1] + line_ys[2])
-    space3_y = 0.5 * (line_ys[2] + line_ys[3])
-    tol = max(1, int(round(0.28 * s)))
-    dot_hits = 0
-    xs_all: list[int] = []
-    for sy in (space2_y, space3_y):
-        ya = max(0, int(round(sy)) - tol)
-        yb = min(h, int(round(sy)) + tol + 1)
-        patch = bw[ya:yb, xa:xb]
-        if patch.size > 0 and (patch > 0).sum() >= max(2, int(round(0.06 * s * s))):
-            dot_hits += 1
-            _, px = np.where(patch > 0)
-            xs_all.append(int(xa + px.min()))
-            xs_all.append(int(xa + px.max()))
-    if dot_hits == 2 and xs_all:
-        return (min(xs_all), max(xs_all))
-    return None
-
-
-def _has_repeat_dots(
-    bw: np.ndarray,
-    x_ref: int,
-    line_ys: tuple[float, float, float, float, float],
-    s: float,
-    direction: int,
-) -> bool:
-    """Check for two repeat dots in spaces 2 and 3 to left (-1) or right (+1)."""
-    return _repeat_dots_range(bw, x_ref, line_ys, s, direction) is not None
+    found: list[tuple[float, int, int, int]] = []  # (x_center, x_min, x_max, width)
+    for k in (1, 2):
+        sy = 0.5 * (line_ys[k] + line_ys[k + 1])
+        ya = max(0, int(round(sy)) - half_band)
+        yb = min(h, int(round(sy)) + half_band + 1)
+        if yb - ya < 3:
+            return None
+        patch = (bw[ya:yb, xa:xb] > 0).astype(np.uint8)
+        n, _, stats, _ = cv2.connectedComponentsWithStats(patch, connectivity=8)
+        best = None
+        for i in range(1, n):
+            cx, cy, cw, ch, area = (int(v) for v in stats[i])
+            if cw < min_dim or ch < min_dim or cw > max_dim or ch > max_dim:
+                continue
+            # Isolated inside the space: not joined to a staff line, stem or other glyph
+            if cy == 0 or cy + ch >= patch.shape[0]:
+                continue
+            # Must end inside the window on the far side (not part of a longer glyph)
+            if (direction > 0 and cx + cw >= patch.shape[1]) or (direction < 0 and cx == 0):
+                continue
+            if area < 0.5 * cw * ch:
+                continue
+            gx0, gx1 = xa + cx, xa + cx + cw - 1
+            dist = (x_ref - gx1) if direction < 0 else (gx0 - x_ref)
+            far_dist = (x_ref - gx0) if direction < 0 else (gx1 - x_ref)
+            if dist < 1 or far_dist > dot_zone:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, gx0, gx1, cw)
+        if best is None:
+            return None
+        found.append((0.5 * (best[1] + best[2]), best[1], best[2], best[3]))
+    (c2, l2, r2, w2), (c3, l3, r3, w3) = found
+    if abs(c2 - c3) > max(2.0, 0.3 * s):
+        return None
+    if max(w2, w3) > 1.6 * min(w2, w3) + 1:
+        return None
+    return (min(l2, l3), max(r2, r3))
 
 
 def detect_system_barlines(
@@ -626,19 +647,37 @@ def detect_system_barlines(
         if not is_start and (xc - system.staff_x0) < cfg.barline_min_gap_from_header_s * s:
             continue
 
-        stroke_xl, stroke_xr = xl, xr
         kind = "single"
-        left_dots = _repeat_dots_range(bw, stroke_xl, system.line_ys, s, direction=-1)
-        right_dots = _repeat_dots_range(bw, stroke_xr, system.line_ys, s, direction=+1)
+        end_part_xr = 0.0
+        start_part_xl = 0.0
+        # A repeat sign always has a heavy part: a stroke pair (thin+thick, thick+thick) or one
+        # thick stroke. A plain thin barline is never read as a repeat, however dot-like the ink
+        # beside it (e.g. augmentation dots of a chord in spaces 2 and 3).
+        multi = len(cl) >= 2
+        thick_thresh = max(5, int(round(0.35 * s)))
+        heavy = multi or (xr - xl + 1) >= thick_thresh
+        left_dots = _repeat_dots_range(bw, xl, system.line_ys, s, direction=-1) if heavy else None
+        right_dots = _repeat_dots_range(bw, xr, system.line_ys, s, direction=+1) if heavy else None
+        stroke_xl, stroke_xr = xl, xr
         if left_dots is not None and right_dots is not None:
             kind = "repeat_both"
+            # Back-to-back repeat: the earlier line keeps dots..end of its stroke group, the new
+            # line starts with its stroke group..dots. A shared middle stroke (thin-thick-thin)
+            # goes to both lines, so each shows a complete repeat sign.
+            if len(cl) >= 3:
+                widths = [st[1] - st[0] + 1 for st in cl[1:-1]]
+                shared = cl[1 + int(np.argmax(widths))]
+                end_part_xr = float(shared[1])
+                start_part_xl = float(shared[0])
+            else:
+                end_part_xr = float(cl[0][1])
+                start_part_xl = float(cl[-1][0])
             xl = min(xl, left_dots[0])
             xr = max(xr, right_dots[1])
-        elif len(cl) >= 2:
+        elif multi:
             w_left = cl[0][1] - cl[0][0] + 1
             w_right = cl[-1][1] - cl[-1][0] + 1
             cluster_w = stroke_xr - stroke_xl + 1
-            thick_thresh = max(5, int(round(0.35 * s)))
             if w_right >= thick_thresh and w_right >= 1.8 * max(1, w_left) and cluster_w >= max(8, int(round(0.65 * s))):
                 if left_dots is not None:
                     kind = "repeat_end"
@@ -651,23 +690,23 @@ def detect_system_barlines(
                     xr = max(xr, right_dots[1])
                 else:
                     kind = "double"
-            else:
-                if left_dots is not None:
-                    kind = "repeat_end"
-                    xl = min(xl, left_dots[0])
-                elif right_dots is not None:
-                    kind = "repeat_start"
-                    xr = max(xr, right_dots[1])
-                else:
-                    kind = "double"
-        else:
-            if left_dots is not None:
+            elif left_dots is not None:
                 kind = "repeat_end"
                 xl = min(xl, left_dots[0])
             elif right_dots is not None:
                 kind = "repeat_start"
                 xr = max(xr, right_dots[1])
-            elif is_end and (stroke_xr - stroke_xl + 1) >= max(8, int(round(0.65 * s))):
+            else:
+                kind = "double"
+        elif left_dots is not None:
+            kind = "repeat_end"  # one heavy stroke with dots on its left
+            xl = min(xl, left_dots[0])
+        elif right_dots is not None:
+            kind = "repeat_start"  # one heavy stroke with dots on its right
+            xr = max(xr, right_dots[1])
+        else:
+            # Single merged stroke near right end might be a thin+thick final where thin+gap merged
+            if is_end and (xr - xl + 1) >= max(8, int(round(0.65 * s))):
                 kind = "final"
 
         barlines.append(
@@ -682,8 +721,8 @@ def detect_system_barlines(
                 kind=kind,
                 is_system_start=is_start,
                 is_system_end=is_end,
-                stroke_x_left=float(stroke_xl),
-                stroke_x_right=float(stroke_xr),
+                end_part_x_right=end_part_xr,
+                start_part_x_left=start_part_xl,
             )
         )
 

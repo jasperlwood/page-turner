@@ -3185,7 +3185,7 @@ def analyze_systems_symbols(
             analysis_right_x = min(right_x, float(bar.x_left)) if bar.x_left > 0 else right_x
             if idx == 0 and (
                 (right_x - left_x) < 1.2 * s
-                or (bar.kind == "repeat_start" and (right_x - left_x) <= 2.6 * s)
+                or (bar.kind in ("repeat_start", "repeat_both") and (right_x - left_x) <= 2.6 * s)
             ):
                 left_x = max(left_x, right_x)
                 analysis_left_x = max(analysis_left_x, float(bar.x_right) if bar.x_right > 0 else right_x)
@@ -3278,7 +3278,7 @@ def analyze_systems_symbols(
             # at any other barline only a metronome mark over that bar (words are too easily
             # confused with other text there).
             section_start = bool(measures) and (
-                prev_kind in ("double", "repeat_end", "repeat_start") or meter_read_here
+                prev_kind in ("double", "repeat_end", "repeat_start", "repeat_both") or meter_read_here
             )
             if measures:
                 mid_tempo = detect_tempo_in_region(
@@ -3309,6 +3309,8 @@ def analyze_systems_symbols(
             bar.inside_repeat = inside_repeat
             if bar.kind == "repeat_end":
                 inside_repeat = False
+            elif bar.kind == "repeat_both":
+                inside_repeat = True  # closes one repeat and opens the next
 
             is_sys_end_bar = bool(bar.is_system_end) or (idx == len(non_start_bars) - 1)
             slur_cross = _detect_barline_slur_crossing(page.gray, sys, right_x, is_sys_end_bar)
@@ -3351,7 +3353,7 @@ def analyze_systems_symbols(
                 note_count=info["note_count"],
                 has_tempo_change_start=has_tempo_start,
                 tempo_is_fast=cur_tempo_is_fast,
-                is_section_end=bool(bar.kind in ("double", "repeat_end", "final") or has_key_after),
+                is_section_end=bool(bar.kind in ("double", "repeat_end", "repeat_both", "final") or has_key_after),
                 has_key_change_after=has_key_after,
                 is_full_rest_bar=bool(info["is_full_rest_bar"]),
                 time_sig=cur_ts_label,

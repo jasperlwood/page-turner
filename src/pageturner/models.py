@@ -91,8 +91,9 @@ class Barline:
     y0: float
     y4: float
     kind: str = "single"  # "single", "double", "final", "repeat_start", "repeat_end", "repeat_both"
-    stroke_x_left: float = 0.0
-    stroke_x_right: float = 0.0
+    # repeat_both only: right end of the end-repeat part / left end of the start-repeat part
+    end_part_x_right: float = 0.0
+    start_part_x_left: float = 0.0
     is_system_start: bool = False
     is_system_end: bool = False
     movement_index: int = 1
@@ -226,7 +227,8 @@ class TurnCandidate:
     x_left: float = 0.0
     x_right: float = 0.0
     barline_kind: str = "single"
-    split_x: float = 0.0
+    end_part_x_right: float = 0.0  # repeat_both: where the earlier line's end repeat stops
+    start_part_x_left: float = 0.0  # repeat_both: where the new line's start repeat begins
     is_piece_end: bool = False
     is_movement_end: bool = False
     is_original_page_end: bool = False

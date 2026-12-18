@@ -12,7 +12,7 @@ from pageturner import __version__ as PACKAGE_VERSION
 from pageturner.config import Config
 from pageturner.models import Barline, BBox, Measure, Movement, PageImage, PagePlan, System
 
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 
 
 def compute_code_fingerprint() -> str:
@@ -82,6 +82,8 @@ def _barline_to_dict(b: Barline) -> dict[str, Any]:
         "y0": float(b.y0),
         "y4": float(b.y4),
         "kind": b.kind,
+        "end_part_x_right": float(b.end_part_x_right),
+        "start_part_x_left": float(b.start_part_x_left),
         "is_system_start": bool(b.is_system_start),
         "is_system_end": bool(b.is_system_end),
         "movement_index": int(b.movement_index),
@@ -102,6 +104,8 @@ def _barline_from_dict(d: dict[str, Any]) -> Barline:
         y0=float(d["y0"]),
         y4=float(d["y4"]),
         kind=str(d["kind"]),
+        end_part_x_right=float(d.get("end_part_x_right", 0.0)),
+        start_part_x_left=float(d.get("start_part_x_left", 0.0)),
         is_system_start=bool(d["is_system_start"]),
         is_system_end=bool(d["is_system_end"]),
         movement_index=int(d["movement_index"]),
