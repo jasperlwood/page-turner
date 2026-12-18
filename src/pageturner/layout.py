@@ -1128,6 +1128,14 @@ def compose_output_pdf(
                 prep = _trim_prepared_whitespace(prep, ln.staff_space)
                 prepared.append(prep)
 
+            safe_left_px = max(4.0, 0.015 * ref_page.width)
+            safe_right_px = ref_page.width - safe_left_px
+            printable_w_px = max(1.0, safe_right_px - safe_left_px)
+            max_crop_w = max((float(item.crop.shape[1]) for item in prepared), default=1.0)
+            if max_crop_w * scale > printable_w_px:
+                scale = min(scale, printable_w_px / max_crop_w)
+                plan.scale = round(scale, 4)
+
             # Enforce strictly non-overlapping spacing above bottom margin
             usable_bot_px = ref_page.height * (1.0 - cfg.bottom_margin_frac)
             avail_h_px = max(1.0, usable_bot_px - cur_y_px)
@@ -1196,6 +1204,10 @@ def compose_output_pdf(
                 disp_w = prep.crop.shape[1] * scale
                 disp_h = prep.crop.shape[0] * scale
                 x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
+                if x_left_px < safe_left_px:
+                    x_left_px = safe_left_px
+                if x_left_px + disp_w > safe_right_px:
+                    x_left_px = max(safe_left_px, safe_right_px - disp_w)
                 realized_sx0_px = x_left_px + prep.sx0_in_crop * scale
                 page_x0s.append(realized_sx0_px)
 
