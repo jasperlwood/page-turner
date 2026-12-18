@@ -769,6 +769,7 @@ def verify_image_integrity(
     px_per_pt_x: float,
     px_per_pt_y: float,
     reused_pages: set[int] | None = None,
+    include_bar_numbers: bool = True,
 ) -> dict:
     """Independently verify pixel-exact source fidelity, zero overlaps, zero foreign bleed, and numbering."""
     page_map = {p.page_number: p for p in pages}
@@ -847,14 +848,15 @@ def verify_image_integrity(
                     clipping_warnings_out=clipping_warnings,
                     heuristic_warnings_out=heuristic_warnings,
                 )
-                _verify_line_bar_number(
-                    out_pg=out_pg,
-                    page=page,
-                    rec=rec,
-                    bbox=bbox,
-                    emb_music=emb_music,
-                    words=words,
-                )
+                if include_bar_numbers:
+                    _verify_line_bar_number(
+                        out_pg=out_pg,
+                        page=page,
+                        rec=rec,
+                        bbox=bbox,
+                        emb_music=emb_music,
+                        words=words,
+                    )
                 verified_lines += 1
 
     all_warnings = clipping_warnings + heuristic_warnings

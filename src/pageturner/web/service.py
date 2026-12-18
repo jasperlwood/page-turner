@@ -414,7 +414,12 @@ class SessionManager:
             "confirmation": confirmation,
         }
 
-    def create_session(self, pdf_bytes: bytes, filename: str | None = None) -> dict[str, Any]:
+    def create_session(
+        self,
+        pdf_bytes: bytes,
+        filename: str | None = None,
+        include_bar_numbers: bool = True,
+    ) -> dict[str, Any]:
         orig_name, safe_stem = _sanitize_pdf_name(filename)
         session_id = secrets.token_hex(8)
         sdir = self.work_dir / session_id
@@ -429,6 +434,7 @@ class SessionManager:
             dpi=self.cfg.dpi,
             min_scale=self.cfg.min_scale,
             include_footer=False,
+            include_bar_numbers=include_bar_numbers,
             details_out=details,
         )
         _systems, _movements, title_pages = self._load_cached_analysis(sdir, safe_stem, pdf_path)
@@ -439,6 +445,7 @@ class SessionManager:
             "stem": safe_stem,
             "filename": orig_name,
             "mode": "auto",
+            "include_bar_numbers": bool(include_bar_numbers),
             "page_h_px": page_h_px,
             "auto_output_pages": int(rep["output_pages"]),
             "fixed_turns": [],
@@ -861,6 +868,7 @@ class SessionManager:
             d.startswith(("time ", "tempo ")) for d in extra_directives
         )
 
+        inc_bn = bool(state.get("include_bar_numbers", self.cfg.include_bar_numbers))
         try:
             if needs_full_pipeline:
                 rep = run_pipeline(
@@ -870,6 +878,7 @@ class SessionManager:
                     min_scale=self.cfg.min_scale,
                     fixes=fixes_arg,
                     include_footer=False,
+                    include_bar_numbers=inc_bn,
                 )
             else:
                 mc = self._ensure_mem_cache(session_id, sdir, state)
@@ -938,7 +947,7 @@ class SessionManager:
                     page_plans=page_plans,
                     header_library={},
                     out_pdf_path=out_pdf_path,
-                    cfg=self.cfg,
+                    cfg=Config(**{**self.cfg.__dict__, "include_bar_numbers": inc_bn}),
                     integrity_out=integrity_summary,
                     ownership_by_page=mc["ownership_by_page"],
                     include_footer=False,

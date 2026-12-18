@@ -59,6 +59,7 @@ def run_pipeline(
     fixes: str | Path | None = None,
     cfg: Config | None = None,
     include_footer: bool = True,
+    include_bar_numbers: bool | None = None,
     details_out: dict | None = None,
 ) -> dict:
     """Execute pipeline Steps 1-6 end-to-end (reusing analysis cache when source PDF is unchanged)."""
@@ -68,6 +69,11 @@ def run_pipeline(
             **base_cfg.__dict__,
             "dpi": dpi,
             "min_scale": float(min_scale),
+            "include_bar_numbers": (
+                base_cfg.include_bar_numbers
+                if include_bar_numbers is None
+                else bool(include_bar_numbers)
+            ),
         }
     )
 
@@ -367,6 +373,11 @@ def main(argv: list[str] | None = None) -> int:
             "Older lines 'turn after I:126' still mean that same turn."
         ),
     )
+    parser.add_argument(
+        "--no-bar-numbers",
+        action="store_true",
+        help="Do not stamp missing bar numbers onto output lines.",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -378,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             min_scale=args.min_scale,
             turns=args.turns,
             fixes=args.fixes,
+            include_bar_numbers=not args.no_bar_numbers,
         )
     except BarCountMismatchError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
