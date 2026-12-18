@@ -355,16 +355,59 @@ def _extend_half_left_right_edge(
             xb += 1
         else:
             break
-    # Step 2: Extend up to 1.6s past barline while owned non-staff ink touches the right edge
+    # Step 2: Find the earliest clean white column within 1.6s past the barline.
+    # If a crossing marking (e.g. slur/tie) prevents a completely white column, do not march
+    # into the next bar's notes/accidentals: pick the column with fewest dark pixels near base_xb.
     max_r_ext = min(src_page.width, base_xb + max(4, int(round(1.6 * s))))
-    while xb < max_r_ext:
-        allowed, _ = _allowed_staff_mask(ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band)
-        col_dark = (src_page.gray[ya:yb, xb - 1] < 200) & (~allowed) & (own_map[ya:yb, xb - 1] == local_k)
-        if col_dark.any():
-            xb += 1
-        else:
-            break
-    return xb
+    best_xb = base_xb
+    best_dark_cnt: int | None = None
+    near_limit = min(src_page.width, base_xb + max(3, int(round(0.55 * s))))
+    cur_xb = base_xb
+    while cur_xb < max_r_ext:
+        allowed, _ = _allowed_staff_mask(ya, yb, cur_xb - 1, ln, cur_slope, x_mid_s, line_band)
+        col_dark = (src_page.gray[ya:yb, cur_xb - 1] < 200) & (~allowed) & (own_map[ya:yb, cur_xb - 1] == local_k)
+        cnt = int(col_dark.sum())
+        if cnt == 0:
+            return cur_xb
+        if cur_xb <= near_limit and (best_dark_cnt is None or cnt < best_dark_cnt):
+            best_dark_cnt = cnt
+            best_xb = cur_xb
+        cur_xb += 1
+    return best_xb
+
+
+def _mask_next_bar_components(
+    crop: np.ndarray,
+    ya: int,
+    yb: int,
+    xa: int,
+    xb: int,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> None:
+    """Whiten non-staff ink components lying strictly right of the ending barline (next bar)."""
+    if ln.end_barline_kind in ("repeat_start", "repeat_both") or ln.end_barline_x_right <= 0.0:
+        return
+    bar_rx = int(np.ceil(ln.end_barline_x_right)) - xa
+    if bar_rx < 0 or bar_rx >= crop.shape[1] - 1:
+        return
+    # Build non-staff dark mask on the right tail [bar_rx + 1 .. end]
+    tail_x0 = bar_rx + 1
+    tail = crop[:, tail_x0:]
+    if tail.size == 0:
+        return
+    dark = (tail < 200).astype(np.uint8)
+    for col_rel in range(tail.shape[1]):
+        allowed, _ = _allowed_staff_mask(ya, yb, xa + tail_x0 + col_rel, ln, cur_slope, x_mid_s, line_band)
+        dark[allowed, col_rel] = 0
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    for lbl in range(1, n_cc):
+        cx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        # Only remove components strictly detached to the right of the barline (not touching bar_rx+1)
+        if cx > 0:
+            crop[:, tail_x0:][labels == lbl] = 255
 
 
 def _edge_col_has_ink(
@@ -507,6 +550,8 @@ def _compose_line_crop(
             left_non_owned = (owner_sub[mask_y:, :mask_x] != local_k) & (crop[mask_y:, :mask_x] < 245)
             f_mask[mask_y:, :mask_x] |= left_non_owned
         crop[f_mask] = 255
+        if ln.is_half_left:
+            _mask_next_bar_components(crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band)
         return _PreparedCrop(
             ln=ln,
             crop=crop,
@@ -608,6 +653,8 @@ def _compose_line_crop(
         own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
     )
     music_crop[music_f_mask] = 255
+    if ln.is_half_left:
+        _mask_next_bar_components(music_crop, ya, yb, music_xa, music_xb, ln, cur_slope, x_mid_s, line_band)
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
     hdr_page = page_map[hdr_sys.orig_page]
