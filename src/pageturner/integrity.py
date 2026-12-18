@@ -190,6 +190,7 @@ def _verify_single_line_pixels(
     px_per_pt_x: float,
     px_per_pt_y: float,
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    clipping_warnings_out: list[str] | None = None,
 ) -> np.ndarray:
     """Verify uniform scaling, staff-region containment, zero foreign ink, and pixel-for-pixel match."""
     xref = int(info["xref"])
@@ -336,11 +337,13 @@ def _verify_single_line_pixels(
             edges.append(f"left={left_clip}px")
         if right_clip > 0:
             edges.append(f"right={right_clip}px")
-        raise ImageIntegrityError(
+        msg = (
             f"Crop edge clipping detected on output p{out_pg} line {rec.line_index} "
             f"(orig p{rec.orig_page} S{rec.orig_system}, bars {rec.bar_start}-{rec.bar_end}): "
             f"dark pixels touch {', '.join(edges)}."
         )
+        if clipping_warnings_out is not None:
+            clipping_warnings_out.append(msg)
 
     owner_sub = own.owner_map[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
     if (rec.foreign_mask & (owner_sub == rec.local_system_index)).any():
@@ -769,6 +772,7 @@ def verify_image_integrity(
     stacked_pair_count = 0
     min_clearance_s = float("inf")
     conn_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    clipping_warnings: list[str] = []
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         expected_pages = len(recs_by_page) + len(reused_pages or ())
         if len(doc) != expected_pages:
@@ -827,6 +831,7 @@ def verify_image_integrity(
                     px_per_pt_x=px_per_pt_x,
                     px_per_pt_y=px_per_pt_y,
                     conn_cache=conn_cache,
+                    clipping_warnings_out=clipping_warnings,
                 )
                 _verify_line_bar_number(
                     out_pg=out_pg,
@@ -843,10 +848,11 @@ def verify_image_integrity(
         "pixel_exact": True,
         "zero_overlaps": True,
         "zero_foreign_ink": True,
-        "clipping_free": True,
-        "edge_clipped_lines": 0,
+        "clipping_free": len(clipping_warnings) == 0,
+        "edge_clipped_lines": len(clipping_warnings),
         "overlapping_pairs": 0,
-        "clipping_violations": [],
+        "clipping_violations": clipping_warnings,
+        "warnings": list(clipping_warnings),
         "overlap_violations": [],
         "all_lines_numbered": True,
         "ink_stacked_pairs": stacked_pair_count,

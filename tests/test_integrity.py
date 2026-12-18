@@ -410,13 +410,15 @@ def test_integrity_fails_on_cropped_dark_edges(tmp_path: Path, monkeypatch: pyte
     xa0, xb0 = int(round(s0.staff_x0 - 15)), int(round(s0.staff_x1 + 5))
 
     for edge_name in ("top", "bottom", "left"):
-        crop = p1.gray[ya0:yb0, xa0:xb0].copy()
+        orig_slice = p1.gray[ya0:yb0, xa0:xb0].copy()
+        crop = orig_slice.copy()
         if edge_name == "top":
             crop[0, 30:36] = 20
         elif edge_name == "bottom":
             crop[-1, 30:36] = 20
         else:
             crop[crop.shape[0] // 2 - 2 : crop.shape[0] // 2 + 2, 0] = 20
+        p1.gray[ya0:yb0, xa0:xb0] = crop
 
         ok, buf = cv2.imencode(".png", crop)
         assert ok
@@ -436,12 +438,15 @@ def test_integrity_fails_on_cropped_dark_edges(tmp_path: Path, monkeypatch: pyte
             music_x_offset=0, foreign_mask=np.zeros(crop.shape, dtype=bool),
             needs_bar_number=True, bn_point_pt=(55.0, 46.0),
         )
-        with pytest.raises(ImageIntegrityError, match=f"Crop edge clipping detected.*{edge_name}="):
-            verify_image_integrity(
-                pdf_bytes=pdf_bytes, pages=pages, systems=systems,
-                ownership_by_page=own_map, pasted_records=[rec],
-                footer_rects_by_page={}, px_per_pt_x=px_pt, px_per_pt_y=px_pt,
-            )
+        summary = verify_image_integrity(
+            pdf_bytes=pdf_bytes, pages=pages, systems=systems,
+            ownership_by_page=own_map, pasted_records=[rec],
+            footer_rects_by_page={}, px_per_pt_x=px_pt, px_per_pt_y=px_pt,
+        )
+        assert summary["clipping_free"] is False
+        assert summary["edge_clipped_lines"] == 1
+        assert any(f"{edge_name}=" in w and "Crop edge clipping detected" in w for w in summary["clipping_violations"])
+        p1.gray[ya0:yb0, xa0:xb0] = orig_slice
 
     # Verify real CLI path returns exit code 6 and writes no PDF on clipping failure
     def _clip_err(*args, **kwargs):
@@ -666,16 +671,17 @@ def test_real_music_edge_clipping_detected_on_all_four_edges_despite_padding(tmp
             needs_bar_number=True,
             bn_point_pt=(36.0, 44.0),
         )
-        with pytest.raises(ImageIntegrityError) as exc_e:
-            verify_image_integrity(
-                pdf_bytes=pdf_bytes,
-                pages=pages,
-                systems=systems,
-                ownership_by_page=own_map,
-                pasted_records=[rec],
-                footer_rects_by_page={},
-                px_per_pt_x=150.0 / 72.0,
-                px_per_pt_y=150.0 / 72.0,
-            )
-        assert edge in str(exc_e.value).lower()
+        summary = verify_image_integrity(
+            pdf_bytes=pdf_bytes,
+            pages=pages,
+            systems=systems,
+            ownership_by_page=own_map,
+            pasted_records=[rec],
+            footer_rects_by_page={},
+            px_per_pt_x=150.0 / 72.0,
+            px_per_pt_y=150.0 / 72.0,
+        )
+        assert summary["clipping_free"] is False
+        assert summary["edge_clipped_lines"] == 1
+        assert any(f"{edge}=" in w and "Crop edge clipping detected" in w for w in summary["clipping_violations"])
 

@@ -107,8 +107,8 @@ def test_single_bar_midline_cut_with_close_next_bar_accidental_and_slur(tmp_path
     assert out_pdf.exists()
 
 
-def test_outer_margin_clipping_still_caught_by_integrity(tmp_path: Path) -> None:
-    """Genuine ink clipping on outer top margin still raises ImageIntegrityError."""
+def test_handwritten_margin_ink_anchored_and_warns_without_crashing(tmp_path: Path) -> None:
+    """Handwritten margin/edge ink keeps crop anchored to staves/barlines and warns without crashing."""
     h, w = 240, 600
     gray = np.full((h, w), 255, dtype=np.uint8)
     s = 12.0
@@ -118,8 +118,10 @@ def test_outer_margin_clipping_still_caught_by_integrity(tmp_path: Path) -> None
         gray[int(round(ly)) - 1 : int(round(ly)) + 1, 60:540] = 0
     gray[y0 : y4 + 1, 60:62] = 0
     gray[y0 : y4 + 1, 538:540] = 0
-    # Tall mark above top line that gets clipped at crop_y0=75
+    # Handwritten-style circle/mark in the margin crossing top crop edge (y=65..90)
     gray[65:90, 200:210] = 0
+    # Stray pencil mark far out in right margin (x=565..585, well past staff_x1=540)
+    gray[100:115, 565:585] = 0
 
     page = PageImage(
         page_number=1,
@@ -139,7 +141,7 @@ def test_outer_margin_clipping_still_caught_by_integrity(tmp_path: Path) -> None
         staff_space=s,
         staff_x0=60.0,
         staff_x1=540.0,
-        crop_y0=75.0,  # deliberately clips the tall mark at y=65..90
+        crop_y0=75.0,
         crop_y1=160.0,
         content_x0=70.0,
     )
@@ -158,9 +160,21 @@ def test_outer_margin_clipping_still_caught_by_integrity(tmp_path: Path) -> None
         staff_space=s,
         bar_start=1,
         bar_end=1,
+        needs_bar_number=True,
     )
     own = compute_page_staff_ownership(page, [sys])
+    prep = _compose_line_crop(ln, [sys], {0: sys}, {(1, 0): 0}, {1: own}, {1: page}, Config())
+    # Horizontal crop stays anchored to staff/barline (does not expand 8*s into x=565..585)
+    assert prep.src_xb < 560
+
     plan = PagePlan(output_page=1, include_title=False, scale=1.0, system_gap_px=20.0, lines=[ln])
-    out_pdf = tmp_path / "clipped.pdf"
-    with pytest.raises(ImageIntegrityError, match=r"Crop edge clipping detected.*top="):
-        compose_output_pdf([page], [sys], [plan], {}, out_pdf, Config(), ownership_by_page={1: own})
+    out_pdf = tmp_path / "margin_warn.pdf"
+    integrity_summary: dict = {}
+    compose_output_pdf(
+        [page], [sys], [plan], {}, out_pdf, Config(),
+        integrity_out=integrity_summary, ownership_by_page={1: own},
+    )
+    assert out_pdf.exists()
+    assert integrity_summary["clipping_free"] is False
+    assert integrity_summary["edge_clipped_lines"] == 1
+    assert any("Crop edge clipping detected" in w and "top=" in w for w in integrity_summary["clipping_violations"])
