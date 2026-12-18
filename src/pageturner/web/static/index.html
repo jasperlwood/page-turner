@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Page Turner</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-title">Page Turner</span>
+      <span id="fileBadge" class="badge hidden"></span>
+    </div>
+    <div id="toolbar" class="toolbar hidden">
+      <button id="undoBtn" class="btn" type="button" disabled>Undo</button>
+      <button id="saveSidecarBtn" class="btn" type="button">Save .fixes.txt</button>
+      <label class="btn btn-file">
+        Load .fixes.txt
+        <input id="loadSidecarInput" type="file" accept=".txt,.fixes.txt" hidden />
+      </label>
+      <a id="downloadPdfBtn" class="btn btn-primary" href="#" download>Download clean PDF</a>
+      <button id="newPdfBtn" class="btn btn-ghost" type="button">New PDF</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="feedbackBanner" class="card banner hidden">
+      <div id="feedbackMessage"></div>
+      <div id="feedbackActions" class="feedback-actions"></div>
+    </div>
+
+    <!-- Step 1: Choose PDF & Mode -->
+    <form id="uploadForm" method="post" action="#upload">
+    <section id="uploadView" class="card upload-card">
+      <h1>Choose your PDF</h1>
+      <p class="subtitle">
+        Files stay on your computer. The output PDF keeps the original engraving with clean margins (no added page numbers or percentages).
+      </p>
+
+      <div id="dropZone" class="drop-zone" tabindex="0">
+        <p class="drop-title">Drag a sheet-music PDF here</p>
+        <p class="drop-or">or</p>
+        <label class="btn btn-primary btn-large">
+          Choose PDF file
+          <input id="pdfInput" type="file" accept=".pdf,application/pdf" hidden />
+        </label>
+        <p id="selectedFileName" class="muted"></p>
+      </div>
+
+      <div class="mode-row">
+        <h2>Auto mode or page by page?</h2>
+        <div class="mode-buttons">
+          <button id="startAutoBtn" class="btn btn-primary btn-large" type="submit" disabled>
+            Auto mode (pick all turns, then fix any spot)
+          </button>
+          <button id="pageByPageBtn" class="btn btn-large" type="button" disabled title="Coming in Phase 2">
+            Page by page (Phase 2)
+          </button>
+        </div>
+        <p id="modeHint" class="muted">Auto mode analyses the part once and lets you tap any turn or type a bar reference to adjust it.</p>
+      </div>
+    </section>
+    </form>
+
+    <!-- Workspace View (Auto + Fix) -->
+    <section id="workspaceView" class="hidden">
+      <div id="statusBar" class="status-bar card">
+        <div id="barCountChecks" class="checks-list"></div>
+        <div id="summaryStats" class="summary-stats"></div>
+      </div>
+
+      <div id="warningsBanner" class="card banner banner-warn hidden">
+        <div class="banner-head">
+          <strong>Engine Warnings (<span id="warningCount">0</span>)</strong>
+          <button id="toggleWarningsBtn" class="btn btn-small" type="button">Show</button>
+        </div>
+        <ul id="warningsList" class="hidden"></ul>
+      </div>
+
+      <div class="card fix-bar-card">
+        <form id="barRefForm" class="bar-ref-form">
+          <label for="barRefInput">New page starts at bar:</label>
+          <input
+            id="barRefInput"
+            type="text"
+            placeholder="e.g. 232, m.232, bar 232, II:18"
+            autocomplete="off"
+          />
+          <button class="btn btn-primary" type="submit">Fix turn</button>
+        </form>
+        <span class="muted small">The bar you name is the first bar of the new page. I:127 puts bar 127 at the top.</span>
+      </div>
+
+      <div id="turnListControls" class="card turn-list-controls">
+        <div class="controls-left">
+          <strong>Turns &amp; Pages</strong>
+          <span id="overridesHint" class="muted small">Auto layout</span>
+        </div>
+        <div class="controls-right">
+          <button id="listUndoBtn" class="btn" type="button" disabled>Undo</button>
+          <button id="resetAutoBtn" class="btn" type="button" disabled>Reset to Auto</button>
+        </div>
+      </div>
+
+      <div class="workspace-grid">
+        <div id="pagesList" class="pages-list"></div>
+
+        <aside id="candidatesPanel" class="card candidates-panel hidden" aria-label="Turn alternatives">
+          <div class="panel-head">
+            <div>
+              <h2 id="panelTitle">Alternatives</h2>
+              <p id="panelSubtitle" class="muted small"></p>
+            </div>
+            <button id="closePanelBtn" class="btn btn-small" type="button">Close</button>
+          </div>
+          <form id="panelBarRefForm" class="panel-bar-form hidden">
+            <input
+              id="panelBarRefInput"
+              type="text"
+              placeholder="Or type a bar (e.g. 232, II:18)"
+              autocomplete="off"
+            />
+            <button id="panelBarRefSubmit" class="btn btn-primary btn-small" type="submit">Apply</button>
+          </form>
+          <div id="panelActions" class="panel-actions"></div>
+          <div id="topAlternativesBox" class="top-alternatives hidden"></div>
+          <div id="candidatesList" class="candidates-list"></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <div id="loadingOverlay" class="loading-overlay hidden" aria-live="polite">
+    <div class="spinner-box">
+      <div class="spinner"></div>
+      <p id="loadingText">Analyzing score...</p>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

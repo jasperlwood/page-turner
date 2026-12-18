@@ -1,0 +1,15 @@
+{
+  "name": "part3_two_movements",
+  "provenance": "Self-written original exercise for Page Turner testing (CC0)",
+  "movements": [
+    {
+      "movement": "I",
+      "bars": 12
+    },
+    {
+      "movement": "II",
+      "bars": 8
+    }
+  ],
+  "total_bars": 20
+}

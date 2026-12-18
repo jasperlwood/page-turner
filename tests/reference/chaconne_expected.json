@@ -1,0 +1,63 @@
+{
+  "piece": "Chaconne, violin part",
+  "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
+  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score",
+  "output_pages": 7,
+  "movements": [
+    {
+      "label": "I",
+      "bars": 173
+    }
+  ],
+  "multibar_rests": [],
+  "turns": [
+    {
+      "movement": "I",
+      "orig_page": 1,
+      "orig_system": 7,
+      "cut_after_bar": 33,
+      "next_start_bar": 34,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 1,
+      "cut_after_bar": 56,
+      "next_start_bar": 57,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 3,
+      "orig_system": 8,
+      "cut_after_bar": 82,
+      "next_start_bar": 83,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 4,
+      "orig_system": 8,
+      "cut_after_bar": 92,
+      "next_start_bar": 93,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 5,
+      "orig_system": 9,
+      "cut_after_bar": 107,
+      "next_start_bar": 108,
+      "mid_line": false
+    },
+    {
+      "movement": "I",
+      "orig_page": 6,
+      "orig_system": 4,
+      "cut_after_bar": 132,
+      "next_start_bar": 133,
+      "mid_line": false
+    }
+  ]
+}

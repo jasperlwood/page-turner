@@ -5,7 +5,7 @@
   "title_page": 1,
   "original_music_pages": 19,
   "output_pages": 20,
-  "output_page_1_includes_title": true,
+  "output_page_1_includes_title": false,
   "turn_count": 19,
   "bar_numbering": "Printed Henle bar numbers; they restart at 1 in each movement. cut_after_bar is the last bar on the page before the turn.",
   "system_numbering": "S = system (line) on the original PDF page, counted from the top.",
@@ -251,9 +251,8 @@
     "ipad_page_index": 20,
     "content": "p20 S1-S11",
     "final_bar_in_table": "~422",
-    "notes": "Final fermata chord. Scan check of p20 S11 (starts at printed 412): 10 bars, 412-421, so final bar is 421. Confirm with Jasper.",
-    "final_bar": 421,
-    "awaiting_jasper_confirmation": true
+    "notes": "Final fermata rest bar. Jasper confirmed the final bar is 422 (p20 S11 starts at printed 412 and has 11 bars, 412-422).",
+    "final_bar": 422
   },
   "original_turns": [
     {
@@ -367,6 +366,6 @@
   ],
   "defaults_pending_jasper": {
     "dpi": "Use the current 72 dpi scan as is; pipeline must accept a 300-400 dpi rescan later without code changes.",
-    "bar_numbers": "Use corrected values: turn 15 after b180, turn 16 after Rondo b57, end b421. Awaiting Jasper's confirmation."
+    "bar_numbers": "Turn 15 after b180, turn 16 after Rondo b57 (awaiting confirmation); final bar confirmed by Jasper as 422."
   }
 }

@@ -20,3 +20,10 @@ engraving by cutting and rearranging the page images.
 4. **Fail loudly on a bar-count mismatch** between original and output, per movement.
 5. **Record any spec deviation** in `DECISIONS.md` with the date and reason.
 6. **Git:** small commits on a branch, pull request to `main`. Never push to `main` directly.
+
+## Third-party code and licences
+- This project will be released under the MIT License. Copy code only from projects licensed MIT, BSD or Apache 2.0, and keep their copyright notice.
+- Record every copied or adapted piece in THIRD_PARTY_NOTICES.md: project name, URL, licence, and which of our files use it.
+- GPL, LGPL, AGPL, "Commons Clause" or unlicensed projects (for example smude, score-processor, ScanTailor) are ideas only. You may read their READMEs and papers and describe the approach in your own words. Do not copy or translate their code.
+- Pretrained models count as third-party code; check the model weights' licence too.
+- If a licence is unclear, stop and ask Jasper.

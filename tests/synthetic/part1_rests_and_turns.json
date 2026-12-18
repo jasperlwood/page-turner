@@ -1,0 +1,17 @@
+{
+  "name": "part1_rests_and_turns",
+  "provenance": "Self-written original exercise for Page Turner testing (CC0)",
+  "movements": [
+    {
+      "movement": "I",
+      "bars": 51
+    }
+  ],
+  "total_bars": 51,
+  "systems": 12,
+  "multibar_rests": [
+    { "system": 1, "count": 4 },
+    { "system": 11, "count": 3 }
+  ],
+  "expected_good_turn_bar": 39
+}
