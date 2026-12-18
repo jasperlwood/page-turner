@@ -1276,11 +1276,43 @@ def _refine_local_line_ys(
     return tuple(refined)
 
 
+_KEYSIG_SHARP_SLOTS: dict[str, tuple[int, ...]] = {
+    "treble": (0, 3, -1, 2, 5, 1, 4),
+    "bass": (2, 5, 1, 4, 7, 3, 6),
+    "alto": (1, 4, 0, 3, 6, 2, 5),
+    "tenor": (6, 2, 5, 1, 4, 0, 3),
+}
+
+_KEYSIG_FLAT_SLOTS: dict[str, tuple[int, ...]] = {
+    "treble": (4, 1, 5, 2, 6, 3, 7),
+    "bass": (6, 3, 7, 4, 8, 5, 9),
+    "alto": (5, 2, 6, 3, 7, 4, 8),
+    "tenor": (3, 0, 4, 1, 5, 2, 6),
+}
+
+
+def _is_valid_keysig_slot(
+    clef: str,
+    is_flat: bool,
+    slot_idx: int,
+    glyph_y: float,
+    y0: float,
+    s: float,
+) -> bool:
+    """Return True if glyph_y matches the expected staff slot for key-signature accidental slot_idx."""
+    if slot_idx < 0 or slot_idx >= 7:
+        return False
+    table = _KEYSIG_FLAT_SLOTS if is_flat else _KEYSIG_SHARP_SLOTS
+    slots = table.get(clef, table["treble"])
+    expected_y = y0 + slots[slot_idx] * 0.5 * s
+    return abs(glyph_y - expected_y) <= 0.48 * s
+
+
 def _detect_opening_clef_and_key(
     bw: np.ndarray,
     system: System,
     cfg: Config,
-) -> tuple[str, int, float, BBox, BBox | None]:
+) -> tuple[str, int, float, BBox, BBox | None, list[float]]:
     """Classify opening clef and measure header right edge (clef + key sig)."""
     h, w = bw.shape
     s = system.staff_space
@@ -1423,43 +1455,46 @@ def _detect_opening_clef_and_key(
     ]
 
     acc_boxes.sort(key=lambda b: b[0])
-    # Keep tight contiguous cluster of accidentals starting near clef
+    # Keep tight contiguous cluster of accidentals starting near clef,
+    # validating each accidental's type and vertical staff slot for the active clef.
     key_accs: list[tuple[int, int, int, int]] = []
+    key_is_flat: bool | None = None
     cursor = 0
     for b in acc_boxes:
+        bx, by, bw_a, bh_a = b
         if not key_accs:
-            if b[0] <= 1.4 * s:
-                key_accs.append(b)
-                cursor = b[0] + b[2]
-            else:
+            if bx > 1.4 * s:
                 break
-        else:
-            if b[0] - cursor <= 1.1 * s:
-                key_accs.append(b)
-                cursor = b[0] + b[2]
-            else:
-                break
+        elif bx - cursor > 1.1 * s:
+            break
+
+        p0 = ks_clean[by : by + bh_a, bx : bx + bw_a]
+        top_half = float((p0[: bh_a // 2, :] > 0).sum())
+        bot_half = float((p0[bh_a // 2 :, :] > 0).sum())
+        cand_is_flat = (bot_half / max(1.0, top_half)) > 1.35
+        if key_is_flat is not None and cand_is_flat != key_is_flat:
+            break
+
+        glyph_y = float(ks_y0 + by + (0.64 if cand_is_flat else 0.50) * bh_a)
+        if not _is_valid_keysig_slot(clef, cand_is_flat, len(key_accs), glyph_y, y0, s):
+            break
+
+        key_is_flat = cand_is_flat
+        key_accs.append(b)
+        cursor = bx + bw_a
 
     if key_accs:
         kx0 = float(ks_search_x0 + key_accs[0][0])
         kx1 = float(ks_search_x0 + max(b[0] + b[2] for b in key_accs))
         keysig_bbox: BBox | None = BBox(kx0, y0 - 1.2 * s, kx1, y4 + 0.8 * s)
-        # Estimate sharp (+) vs flat (-) from median bottom/top ink ratio across detected accidentals
-        ratios: list[float] = []
-        for bx, by, bw_a, bh_a in key_accs:
-            p0 = ks_clean[by : by + bh_a, bx : bx + bw_a]
-            top_half = float((p0[: bh_a // 2, :] > 0).sum())
-            bot_half = float((p0[bh_a // 2 :, :] > 0).sum())
-            ratios.append(bot_half / max(1.0, top_half))
-        is_flat = float(np.median(ratios)) > 1.35
-        key_count = -len(key_accs) if is_flat else len(key_accs)
+        key_count = -len(key_accs) if key_is_flat else len(key_accs)
         content_x0 = kx1 + 0.4 * s
     else:
         keysig_bbox = None
         key_count = 0
         content_x0 = abs_clef_x1 + 0.4 * s
 
-    return (clef, key_count, float(content_x0), clef_bbox, keysig_bbox)
+    return (clef, key_count, float(content_x0), clef_bbox, keysig_bbox, [float(ks_search_x0 + b[0] + b[2]) for b in key_accs])
 
 
 def _detect_mid_system_clef_change(
@@ -2984,14 +3019,16 @@ def analyze_systems_symbols(
     mvt_start_indices = set(mvt_candidates)
 
     # Pass 0: Opening clef, key signature, and opening time signature per system
+    sys_header_parts: list[tuple[BBox, BBox | None, list[float], float]] = []
     for sys_i, sys in enumerate(systems):
         page = page_map[sys.orig_page]
         bw = bw_cache[sys.orig_page]
         s = sys.staff_space
 
-        op_clef, op_key, content_x0, clef_bbox, keysig_bbox = _detect_opening_clef_and_key(
+        op_clef, op_key, content_x0, clef_bbox, keysig_bbox, acc_x1s = _detect_opening_clef_and_key(
             bw, sys, cfg
         )
+        sys_header_parts.append((clef_bbox, keysig_bbox, acc_x1s, content_x0))
         sys.opening_clef = op_clef
         sys.opening_key = op_key
         hdr_x1 = keysig_bbox.x1 if keysig_bbox is not None else clef_bbox.x1
@@ -3085,6 +3122,60 @@ def analyze_systems_symbols(
         for j in range(start_i, end_i):
             if systems[j].opening_time_sig is not None:
                 last_known_ts = systems[j].opening_time_sig
+
+        # Track active key signature across systems in this section: do not let a single
+        # system with a first-note accidental invent a different key signature.
+        sec_len = end_i - start_i
+        if sec_len >= 2:
+            sec_keys = [systems[j].opening_key for j in range(start_i, end_i)]
+            # Majority/consensus key (prefer 0 on ties)
+            counts: dict[int, int] = {}
+            for kv in sec_keys:
+                counts[kv] = counts.get(kv, 0) + 1
+            consensus_key = max(counts, key=lambda kv: (counts[kv], kv == 0, -abs(kv)))
+            if counts[consensus_key] >= 2:
+                for j in range(start_i, end_i):
+                    sj = systems[j]
+                    if sj.opening_key == consensus_key:
+                        continue
+                    prev_same = j > start_i and systems[j - 1].opening_key == sj.opening_key
+                    next_same = j + 1 < end_i and systems[j + 1].opening_key == sj.opening_key
+                    if prev_same or next_same:
+                        continue
+                    # Isolated outlier system: clamp to consensus_key (if 0 or smaller magnitude of same sign)
+                    if consensus_key == 0 or (
+                        sj.opening_key * consensus_key > 0 and abs(sj.opening_key) > abs(consensus_key)
+                    ):
+                        clef_bb, ks_bb, acc_x1s, _ = sys_header_parts[j]
+                        s_j = sj.staff_space
+                        page_j = page_map[sj.orig_page]
+                        sj.opening_key = consensus_key
+                        if consensus_key == 0:
+                            new_hdr_x1 = clef_bb.x1
+                            new_ks_bb = None
+                        else:
+                            idx_last = min(len(acc_x1s), abs(consensus_key)) - 1
+                            new_hdr_x1 = acc_x1s[idx_last] if idx_last >= 0 else clef_bb.x1
+                            new_ks_bb = BBox(ks_bb.x0, ks_bb.y0, new_hdr_x1, ks_bb.y1) if ks_bb is not None else None
+                        sj.header_bbox = BBox(
+                            sj.staff_x0,
+                            max(0.0, sj.line_ys[0] - 2.4 * s_j),
+                            new_hdr_x1 + 0.15 * s_j,
+                            min(float(page_j.height), sj.line_ys[4] + 2.2 * s_j),
+                        )
+                        sj.content_x0 = max(new_hdr_x1 + 0.4 * s_j, sj.staff_x0)
+                        sig_key_j = (sj.opening_clef, consensus_key)
+                        if sig_key_j not in header_library:
+                            header_library[sig_key_j] = ClefKeyState(
+                                clef=sj.opening_clef,
+                                key_accidentals=consensus_key,
+                                source_page=sj.orig_page,
+                                source_system=sj.orig_system,
+                                header_bbox=sj.header_bbox,
+                                clef_bbox=clef_bb,
+                                keysig_bbox=new_ks_bb,
+                                staff_line_ys=sj.line_ys,
+                            )
 
     # Measure normal notehead sizes per page (after exact content_x0 is known)
     page_nh_sizes, global_nh_size = _estimate_page_notehead_sizes(bw_cache, systems)
