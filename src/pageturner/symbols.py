@@ -1332,37 +1332,54 @@ def _detect_opening_clef_and_key(
     rel_ys = _refine_local_line_ys(sub, nom_clef_ys, s)
     clean = erase_staff_lines(sub, rel_ys, s)
 
-    # Scan columns to find the first glyph (clef)
-    col_sums = (clean > 0).sum(axis=0)
-    active = np.where(col_sums >= max(2, int(round(0.25 * s))))[0]
-    if len(active) == 0:
-        clef_bbox = BBox(float(sx0), y0 - s, float(sx0 + 2.2 * s), y4 + s)
-        return ("treble", 0, sx0 + 2.6 * s, clef_bbox, None)
+    # Find clef glyph using connected components (with staff lines erased) so a close
+    # accidental to the right is never absorbed into clef_bbox.
+    n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    min_cc_area = max(4, int(round(0.04 * s * s)))
+    cands: list[tuple[int, int, int, int, int]] = []
+    for lbl in range(1, n_cc):
+        ax, ay, aw, ah, area = [int(v) for v in cc_stats[lbl]]
+        if area < min_cc_area:
+            continue
+        cands.append((ax, ay, aw, ah, area))
+    cands.sort(key=lambda b: b[0])
 
-    # Find first contiguous glyph cluster (allowing 0.35s gap inside clef)
-    clef_c0 = int(active[0])
-    clef_c1 = clef_c0
-    max_gap = max(2, int(round(0.35 * s)))
-    for c in active[1:]:
-        ci = int(c)
-        if ci - clef_c1 <= max_gap:
-            clef_c1 = ci
-        else:
-            break
-    # Ensure minimum clef width (~1.1s)
-    if clef_c1 - clef_c0 < 0.7 * s:
-        end_limit = min(clean.shape[1] - 1, clef_c0 + int(round(2.0 * s)))
-        more = active[(active > clef_c1) & (active <= end_limit)]
-        if len(more) > 0:
-            clef_c1 = int(more[-1])
+    # Drop a thin opening barline sliver at the far left if a real clef body follows
+    if len(cands) >= 2 and cands[0][0] <= 2 and cands[0][2] <= max(2, int(round(0.22 * s))) and cands[0][3] >= 3.2 * s:
+        cands = cands[1:]
+
+    main_cands = [b for b in cands if b[3] >= 1.1 * s]
+    if not main_cands:
+        clef_bbox = BBox(float(sx0), y0 - s, float(sx0 + 2.2 * s), y4 + s)
+        return ("treble", 0, sx0 + 2.6 * s, clef_bbox, None, [])
+
+    # Leftmost substantial clef component (if two fragments overlap horizontally, take the larger one)
+    first_x = main_cands[0][0]
+    left_group = [b for b in main_cands if b[0] <= first_x + max(2, int(round(0.4 * s)))]
+    main_box = max(left_group, key=lambda b: b[4])
+    clef_c0 = main_box[0]
+    clef_c1 = main_box[0] + main_box[2] - 1
+    glyph_top = cy_top + main_box[1]
+    glyph_bot = cy_top + main_box[1] + main_box[3] - 1
+
+    # Absorb only fragments overlapping/inside the clef's x-range, plus bass-clef dots
+    for ax, ay, aw, ah, _ in cands:
+        ax1 = ax + aw - 1
+        overlaps_clef_x = ax <= clef_c1 + 1 and ax1 >= clef_c0 - 1
+        is_bass_dot = (
+            aw <= 0.45 * s
+            and ah <= 0.45 * s
+            and 0 <= (ax - clef_c1) <= int(round(0.85 * s))
+            and (cy_top + ay) >= y0 - 0.2 * s
+            and (cy_top + ay + ah) <= y3 + 0.2 * s
+        )
+        if overlaps_clef_x or is_bass_dot:
+            clef_c0 = min(clef_c0, ax)
+            clef_c1 = max(clef_c1, ax1)
+            glyph_top = min(glyph_top, cy_top + ay)
+            glyph_bot = max(glyph_bot, cy_top + ay + ah - 1)
 
     clef_patch = clean[:, clef_c0 : clef_c1 + 1]
-    ys_c, xs_c = np.where(clef_patch > 0)
-    if len(ys_c) > 0:
-        glyph_top = cy_top + int(ys_c.min())
-        glyph_bot = cy_top + int(ys_c.max())
-    else:
-        glyph_top, glyph_bot = int(y0), int(y4)
 
     above_ext = (y0 - glyph_top) / s
     below_ext = (glyph_bot - y4) / s
@@ -1386,7 +1403,7 @@ def _detect_opening_clef_and_key(
     clef_bbox = BBox(abs_clef_x0, float(glyph_top), abs_clef_x1, float(glyph_bot))
 
     # Scan right of clef for key signature accidentals (# or b)
-    ks_search_x0 = int(round(abs_clef_x1 + 0.15 * s))
+    ks_search_x0 = int(round(abs_clef_x1))
     ks_search_x1 = min(w, int(round(abs_clef_x1 + 6.5 * s)))
     ks_y0 = max(0, int(round(y0 - 1.45 * s)))
     ks_y1 = min(h, int(round(y4 + 1.05 * s)))

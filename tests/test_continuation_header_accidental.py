@@ -188,3 +188,46 @@ def test_isolated_system_with_first_note_sharp_on_top_line_clamped_by_section() 
     assert sys1.opening_key == 0
     assert sys1.header_bbox is not None
     assert sys1.header_bbox.x1 < 95.0
+
+
+def test_close_accidental_within_02s_of_clef_not_swallowed_into_clef_bbox() -> None:
+    """0-accidental system with a sharp ~0.2*s (3px) after treble clef excludes the sharp from clef_bbox."""
+    page, systems = _make_system_page([
+        {"keysig": []},
+        {"keysig": []},
+    ])
+    # Draw a sharp on system 0 at x=88 (clef ends at x=85 -> gap = 3px = 0.25*s, well under 0.35*s)
+    sys0 = systems[0]
+    s = sys0.staff_space
+    cy = sys0.line_ys[0] + 7 * 0.5 * s  # bottom space F#4
+    _draw_sharp(page.gray, 87, cy, s)  # gap = 2px (~0.17*s < 0.35*s)
+
+    analyze_systems_symbols([page], systems, Config())
+    assert sys0.opening_key == 0
+    assert sys0.header_bbox is not None
+    assert sys0.header_bbox.x1 < 87.5
+
+    own = compute_page_staff_ownership(page, systems)
+    ln = LineSlice(
+        orig_page=1,
+        orig_system=1,
+        global_system_index=0,
+        movement_index=1,
+        x_start=401.0,
+        x_end=740.0,
+        staff_x0=sys0.staff_x0,
+        staff_x1=sys0.staff_x1,
+        crop_y0=sys0.crop_y0,
+        crop_y1=sys0.crop_y1,
+        line_ys=sys0.line_ys,
+        staff_space=sys0.staff_space,
+        bar_start=2,
+        bar_end=2,
+        start_barline_x_right=402.0,
+        end_barline_x_right=740.0,
+        is_continuation=True,
+        continuation_clef="treble",
+        continuation_key=0,
+    )
+    prep = _compose_line_crop(ln, systems, {0: sys0, 1: systems[1]}, {(1, 0): 0, (1, 1): 1}, {1: own}, {1: page}, Config())
+    assert prep.hdr_src_xb <= 87
