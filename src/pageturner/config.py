@@ -217,5 +217,5 @@ class Config:
 
     # Reference / diagnostics
     known_clef_names: tuple[str, ...] = field(
-        default=("treble", "alto", "bass")
+        default=("treble", "alto", "tenor", "bass")
     )

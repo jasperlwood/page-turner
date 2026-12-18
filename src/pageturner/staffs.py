@@ -32,16 +32,20 @@ def erase_staff_lines(
     a vertical stroke (a barline) fills every row and would be cut."""
     out = bw_crop.copy()
     h, w = out.shape
+    if h == 0 or w == 0:
+        return out
     probe = max(1, int(round(0.14 * s)))
     half_t = max(1, int(round(0.08 * s)))
-    row_cov = (bw_crop > 0).mean(axis=1) if w > 0 else np.zeros(h)
+    row_cov = (bw_crop > 0).mean(axis=1)
     reach = half_t + 2 if (fit_line_thickness and w >= 2.5 * s) else 0
     for ly in line_ys_rel:
         yc = int(round(ly))
+        if yc < 0 or yc >= h:
+            continue
         y_top = max(0, yc - half_t)
         y_bot = min(h, yc + half_t + 1)
         r = y_top - 1
-        while r >= max(0, yc - reach) and row_cov[r] >= 0.6:
+        while r >= max(0, yc - reach) and r < h and row_cov[r] >= 0.6:
             y_top = r
             r -= 1
         r = y_bot
@@ -66,7 +70,8 @@ def refine_local_line_ys(
 ) -> tuple[float, ...]:
     """Refine nominal 5 staff line y-rows within a horizontal sub-crop."""
     if sub_bw.shape[0] < 5 or sub_bw.shape[1] < 2:
-        return nominal_rel_ys
+        h_s = sub_bw.shape[0]
+        return tuple(float(np.clip(ly, 0.0, float(max(0, h_s - 1)))) for ly in nominal_rel_ys)
     r = max(2, int(round(0.45 * s)))
     h_sub, w_sub = sub_bw.shape
     min_hits = 0.40 * w_sub
@@ -82,7 +87,7 @@ def refine_local_line_ys(
             if window[best_off] >= min_hits:
                 refined.append(float(r0 + best_off))
                 continue
-        refined.append(float(ly))
+        refined.append(float(np.clip(ly, 0.0, float(h_sub - 1))))
     return tuple(refined)
 
 

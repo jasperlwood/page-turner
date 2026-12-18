@@ -13,12 +13,11 @@ I'm Jasper Wood, a Canadian violinist. I've taught at the University of British 
 
 I built it with AI coding tools working in turns: Gemini does the first build, Claude reviews, and Grok Build finishes and maintains the code. Grok Build took Page Turner to its public release. It added the open-source licence and this README, and checked the whole code history to make sure no copyrighted music or private files were included. When I tested it with my own Brahms part, Grok Build fixed the bugs I found: a failed download, a PDF that Acrobat and the iPad couldn't open cleanly, and overlapping lines hiding ink. Each fix came with an automated test. It also made custom page turns work the way a musician thinks, by naming the bar that starts the new page.
 
-- Code: [REPO LINK] (code only; no copyrighted music is included)
-- Demo on a public-domain part: [DEMO LINK]
+- Code: https://github.com/jasperlwood/page-turner (code only; no copyrighted music is included)
 
 **Next: Sheet Music Scanner.** A free, rule-based scanner made for sheet music. It turns phone photos into clean pages in a single PDF: it flattens each page using the staff lines, splits two-page spreads, works out which way is up, and crops to the music, cleaning up only by brightness and contrast so no marking is ever lost. It is in active development.
 
-**An open community.** The code will be public on GitHub. Musicians can suggest tweaks, report problems and share ideas, and teachers can pass the tools on to their students. I'd like this to be something players build together, not just one professor's project.
+**An open community.** The code is public on GitHub. Musicians can suggest tweaks, report problems and share ideas, and teachers can pass the tools on to their students. I'd like this to be something players build together, not just one professor's project.
 
 **Teaching other musicians.** I'm planning a separate YouTube channel and written guides that show musicians how AI can take care of the busy work around a music career, using Grok Bot: calendar, email, bookings, studio management, travel weather while driving, and flight status. The plan has four stages:
 1. Install Linux on an old mini PC (written for people coming from Windows)

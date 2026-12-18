@@ -65,7 +65,7 @@ class PageImage:
 class ClefKeyState:
     """Clef and key signature in force at a given point."""
 
-    clef: str = "treble"  # "treble", "alto", "bass"
+    clef: str = "treble"  # "treble", "alto", "tenor", "bass"
     key_accidentals: int = 0  # +N sharps, -N flats, 0 natural
     source_page: int = 0
     source_system: int = 0

@@ -355,16 +355,59 @@ def _extend_half_left_right_edge(
             xb += 1
         else:
             break
-    # Step 2: Extend up to 1.6s past barline while owned non-staff ink touches the right edge
+    # Step 2: Find the earliest clean white column within 1.6s past the barline.
+    # If a crossing marking (e.g. slur/tie) prevents a completely white column, do not march
+    # into the next bar's notes/accidentals: pick the column with fewest dark pixels near base_xb.
     max_r_ext = min(src_page.width, base_xb + max(4, int(round(1.6 * s))))
-    while xb < max_r_ext:
-        allowed, _ = _allowed_staff_mask(ya, yb, xb - 1, ln, cur_slope, x_mid_s, line_band)
-        col_dark = (src_page.gray[ya:yb, xb - 1] < 200) & (~allowed) & (own_map[ya:yb, xb - 1] == local_k)
-        if col_dark.any():
-            xb += 1
-        else:
-            break
-    return xb
+    best_xb = base_xb
+    best_dark_cnt: int | None = None
+    near_limit = min(src_page.width, base_xb + max(3, int(round(0.55 * s))))
+    cur_xb = base_xb
+    while cur_xb < max_r_ext:
+        allowed, _ = _allowed_staff_mask(ya, yb, cur_xb - 1, ln, cur_slope, x_mid_s, line_band)
+        col_dark = (src_page.gray[ya:yb, cur_xb - 1] < 200) & (~allowed) & (own_map[ya:yb, cur_xb - 1] == local_k)
+        cnt = int(col_dark.sum())
+        if cnt == 0:
+            return cur_xb
+        if cur_xb <= near_limit and (best_dark_cnt is None or cnt < best_dark_cnt):
+            best_dark_cnt = cnt
+            best_xb = cur_xb
+        cur_xb += 1
+    return best_xb
+
+
+def _mask_next_bar_components(
+    crop: np.ndarray,
+    ya: int,
+    yb: int,
+    xa: int,
+    xb: int,
+    ln: LineSlice,
+    cur_slope: float,
+    x_mid_s: float,
+    line_band: int,
+) -> None:
+    """Whiten non-staff ink components lying strictly right of the ending barline (next bar)."""
+    if ln.end_barline_kind in ("repeat_start", "repeat_both") or ln.end_barline_x_right <= 0.0:
+        return
+    bar_rx = int(np.ceil(ln.end_barline_x_right)) - xa
+    if bar_rx < 0 or bar_rx >= crop.shape[1] - 1:
+        return
+    # Build non-staff dark mask on the right tail [bar_rx + 1 .. end]
+    tail_x0 = bar_rx + 1
+    tail = crop[:, tail_x0:]
+    if tail.size == 0:
+        return
+    dark = (tail < 200).astype(np.uint8)
+    for col_rel in range(tail.shape[1]):
+        allowed, _ = _allowed_staff_mask(ya, yb, xa + tail_x0 + col_rel, ln, cur_slope, x_mid_s, line_band)
+        dark[allowed, col_rel] = 0
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    for lbl in range(1, n_cc):
+        cx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        # Only remove components strictly detached to the right of the barline (not touching bar_rx+1)
+        if cx > 0:
+            crop[:, tail_x0:][labels == lbl] = 255
 
 
 def _edge_col_has_ink(
@@ -473,8 +516,9 @@ def _compose_line_crop(
         xa = max(0, int(round(ln.staff_x0 - pad_left)))
         if printed_bn_tuple is not None:
             xa = min(xa, max(0, int(np.floor(printed_bn_tuple[0])) - 2))
-        # Owned ink (e.g. a clef on a scan whose staff lines start faint) may begin left of the
-        # padded staff start: widen until the left edge is clear, as the right edge does.
+        # Owned ink (e.g. a clef on a scan whose staff lines start faint or curve) may begin left
+        # of the padded staff start: widen until the left edge is clear, as the right edge does.
+        # The walk stops at the first clean column, so margin marks apart from the staff stay out.
         min_xa = max(0, xa - max(4, int(round(3.0 * s))))
         while xa > min_xa and (
             (src_page.gray[ya:yb, xa] < 200) & (own.owner_map[ya:yb, xa] == local_k)
@@ -488,6 +532,8 @@ def _compose_line_crop(
             right_edge = max(ln.x_end, ln.end_barline_x_right)
             base_xb = min(src_page.width, int(np.ceil(right_edge + max(2.0, 0.35 * s))))
             xb = base_xb
+            # Widen while owned ink touches the edge (a curved staff's last bar can run past the
+            # barline estimate); the walk stops at the first clean column.
             max_r_ext = min(src_page.width, base_xb + max(4, int(round(8.0 * s))))
             while xb < max_r_ext and (
                 (src_page.gray[ya:yb, xb - 1] < 200)
@@ -507,6 +553,8 @@ def _compose_line_crop(
             left_non_owned = (owner_sub[mask_y:, :mask_x] != local_k) & (crop[mask_y:, :mask_x] < 245)
             f_mask[mask_y:, :mask_x] |= left_non_owned
         crop[f_mask] = 255
+        if ln.is_half_left:
+            _mask_next_bar_components(crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band)
         return _PreparedCrop(
             ln=ln,
             crop=crop,
@@ -608,6 +656,8 @@ def _compose_line_crop(
         own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
     )
     music_crop[music_f_mask] = 255
+    if ln.is_half_left:
+        _mask_next_bar_components(music_crop, ya, yb, music_xa, music_xb, ln, cur_slope, x_mid_s, line_band)
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
     hdr_page = page_map[hdr_sys.orig_page]
@@ -1080,6 +1130,14 @@ def compose_output_pdf(
                 prep = _trim_prepared_whitespace(prep, ln.staff_space)
                 prepared.append(prep)
 
+            safe_left_px = max(4.0, 0.015 * ref_page.width)
+            safe_right_px = ref_page.width - safe_left_px
+            printable_w_px = max(1.0, safe_right_px - safe_left_px)
+            max_crop_w = max((float(item.crop.shape[1]) for item in prepared), default=1.0)
+            if max_crop_w * scale > printable_w_px:
+                scale = min(scale, printable_w_px / max_crop_w)
+                plan.scale = round(scale, 4)
+
             # Enforce strictly non-overlapping spacing above bottom margin
             usable_bot_px = ref_page.height * (1.0 - cfg.bottom_margin_frac)
             avail_h_px = max(1.0, usable_bot_px - cur_y_px)
@@ -1148,6 +1206,10 @@ def compose_output_pdf(
                 disp_w = prep.crop.shape[1] * scale
                 disp_h = prep.crop.shape[0] * scale
                 x_left_px = target_staff_x0_px - prep.sx0_in_crop * scale
+                if x_left_px < safe_left_px:
+                    x_left_px = safe_left_px
+                if x_left_px + disp_w > safe_right_px:
+                    x_left_px = max(safe_left_px, safe_right_px - disp_w)
                 realized_sx0_px = x_left_px + prep.sx0_in_crop * scale
                 page_x0s.append(realized_sx0_px)
 

@@ -18,6 +18,24 @@ from pageturner.models import (
 )
 
 
+def _integrity_line(integ: dict) -> str:
+    """The report's image-integrity line. Edge clipping and stray or missing ink are warnings, not
+    failures, so the line says how many there are; each one is listed under it."""
+    n = int(integ.get("verified_lines", 0))
+    clipped = int(integ.get("edge_clipped_lines", 0))
+    other = max(0, len(integ.get("warnings", [])) - clipped)
+    if clipped == 0 and other == 0:
+        return (
+            f"- **Image integrity check:** PASS ({n}/{n} lines pixel-exact, 0 clipped edges, "
+            "0 overlaps, 0 foreign ink, all lines numbered)"
+        )
+    return (
+        f"- **Image integrity check:** PASS WITH WARNINGS ({n}/{n} lines pixel-exact, "
+        f"{clipped} line(s) with ink at a crop edge, {other} stray- or missing-ink warning(s), "
+        "0 overlaps, all lines numbered; check the lines listed below)"
+    )
+
+
 def _build_tempo_sections(
     systems: list[System],
     mvt_label_map: dict[int, str],
@@ -463,7 +481,8 @@ def format_report_markdown(data: dict) -> str:
         ),
         f"- **Added line-start bar numbers:** {data['added_bar_numbers_count']}",
         f"- **DP candidates scored:** {data.get('dp_diagnostics', {}).get('transitions_scored', 0)} transitions ({data.get('dp_diagnostics', {}).get('full_100_scored', 0)} full 100%, {data.get('dp_diagnostics', {}).get('short_100_scored', 0)} short 100% incl. {data.get('dp_diagnostics', {}).get('four_line_scored', 0)} at 4 lines, {data.get('dp_diagnostics', {}).get('shrunk_scored', 0)} shrunk <100%)",
-        f"- **Image integrity check:** PASS ({data.get('image_integrity', {}).get('verified_lines', 0)}/{data.get('image_integrity', {}).get('verified_lines', 0)} lines pixel-exact, 0 clipped edges, 0 overlaps, 0 foreign ink, all lines numbered)",
+        _integrity_line(data.get("image_integrity", {})),
+        *(f"  - Check: {w}" for w in data.get("image_integrity", {}).get("warnings", [])),
         "",
         "## Bar-Count Check per Movement",
         "| Movement | Start | End | Original Bars | Output Bars | Status |",

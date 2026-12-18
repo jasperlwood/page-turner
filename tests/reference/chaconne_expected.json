@@ -1,7 +1,7 @@
 {
   "piece": "Chaconne, violin part",
   "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
-  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score",
+  "generated": "2026-12-14 from wip-staffline-fix auto mode (dpi auto, min scale 90%); verified line-by-line against printed score; 2026-12-18 turns regenerated (fix/continuation-header-accidental): the whole treble clef is now the header, so its right bulge is no longer read as a one-sharp key and the false key changes between lines are gone (see DECISIONS.md)",
   "output_pages": 7,
   "movements": [
     {
@@ -46,9 +46,9 @@
     {
       "movement": "I",
       "orig_page": 5,
-      "orig_system": 9,
-      "cut_after_bar": 107,
-      "next_start_bar": 108,
+      "orig_system": 7,
+      "cut_after_bar": 105,
+      "next_start_bar": 106,
       "mid_line": false
     },
     {

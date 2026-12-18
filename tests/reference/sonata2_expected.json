@@ -1,7 +1,7 @@
 {
   "piece": "Sonata 2, violin part",
   "source_file": "private, not in repo; found by name in PAGE_TURNER_PRIVATE_DIR",
-  "generated": "2026-12-15 from web-ui auto mode (dpi auto, min scale 90%); verified against printed score and previous wip-staffline-fix reference",
+  "generated": "2026-12-15 from web-ui auto mode (dpi auto, min scale 90%); verified against printed score and previous wip-staffline-fix reference; 2026-12-18 turns regenerated (fix/continuation-header-accidental): the whole treble clef is now the header, so its right bulge is no longer read as a one-sharp key and the false key changes between lines are gone (see DECISIONS.md)",
   "output_pages": 12,
   "movements": [
     {
@@ -91,26 +91,26 @@
     {
       "movement": "I",
       "orig_page": 2,
-      "orig_system": 7,
-      "cut_after_bar": 96,
-      "next_start_bar": 97,
-      "mid_line": false
+      "orig_system": 6,
+      "cut_after_bar": 88,
+      "next_start_bar": 89,
+      "mid_line": true
     },
     {
       "movement": "I",
       "orig_page": 3,
-      "orig_system": 6,
-      "cut_after_bar": 144,
-      "next_start_bar": 145,
+      "orig_system": 3,
+      "cut_after_bar": 128,
+      "next_start_bar": 129,
       "mid_line": false
     },
     {
       "movement": "I",
       "orig_page": 4,
-      "orig_system": 2,
-      "cut_after_bar": 168,
-      "next_start_bar": 169,
-      "mid_line": true
+      "orig_system": 1,
+      "cut_after_bar": 166,
+      "next_start_bar": 167,
+      "mid_line": false
     },
     {
       "movement": "I",
