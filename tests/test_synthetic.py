@@ -16,7 +16,7 @@ from pageturner.layout import compose_output_pdf
 from pageturner.render import render_pdf
 from pageturner.staffs import detect_all_systems
 from pageturner.symbols import analyze_systems_symbols
-from pageturner.turns import ManualTurnError, plan_pages
+from pageturner.turns import ManualTurnError, plan_manual_pages, plan_pages
 from tests.synthetic.engraver import engrave_mscx_to_pdf
 
 SYNTH_DIR = Path(__file__).parent / "synthetic"
@@ -172,16 +172,16 @@ def test_midline_fragments_standalone_aligned_with_engraved_clef_key(tmp_path: P
     header_library = analyze_systems_symbols(pages, systems, cfg=cfg)
     movements = reconcile_movements_and_bar_numbers(pages, systems)
 
-    # Halve usable page height via tighter top/bottom margins to split across 2+ pages at 100% scale
+    # Force a real mid-line cut via plan_manual_pages (an untouched 1-page PDF stays verbatim in auto mode).
     split_cfg = Config(
-        top_margin_frac=0.25,
-        bottom_margin_frac=0.25,
         min_lines_normal_page=4,
         target_lines_per_page=5,
         penalty_mid_line_cut=25.0,
         penalty_mid_line_short_fragment=0.0,
+        include_bar_numbers=True,
     )
-    plans = plan_pages(pages, systems, movements, cfg=split_cfg)
+    mid_bar = systems[1].measures[1].bar_end
+    plans = plan_manual_pages(pages, systems, movements, turns_spec=str(mid_bar), cfg=split_cfg)
     out_pdf = tmp_path / "part2_midline_out.pdf"
     metrics, _, max_dev = compose_output_pdf(
         pages=pages,

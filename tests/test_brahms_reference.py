@@ -41,8 +41,8 @@ def test_brahms_reference_acceptance(tmp_path: Path) -> None:
 
     out1 = tmp_path / "brahms_1"
     out2 = tmp_path / "brahms_2"
-    rep1 = run_pipeline(pdf_path, out_dir=out1, dpi="auto", min_scale=0.90)
-    rep2 = run_pipeline(pdf_path, out_dir=out2, dpi="auto", min_scale=0.90)
+    rep1 = run_pipeline(pdf_path, out_dir=out1, dpi="auto", min_scale=0.90, include_bar_numbers=True)
+    rep2 = run_pipeline(pdf_path, out_dir=out2, dpi="auto", min_scale=0.90, include_bar_numbers=True)
 
     # AT 1 & 14: outputs exist and runs are deterministic
     out_pdf = Path(rep1["output_pdf"])

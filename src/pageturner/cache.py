@@ -27,8 +27,9 @@ def compute_code_fingerprint() -> str:
 
 
 def compute_config_sha256(cfg: Config) -> str:
-    """Compute canonical SHA-256 digest of all settings in `Config`."""
+    """Compute canonical SHA-256 digest of analysis-affecting settings in `Config`."""
     raw = dataclasses.asdict(cfg)
+    raw.pop("include_bar_numbers", None)
     canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), default=list)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

@@ -114,7 +114,7 @@
       const fd = new FormData();
       fd.append("file", state.selectedFile);
       const incBnEl = document.getElementById("includeBarNumbersCheck");
-      fd.append("include_bar_numbers", (!incBnEl || incBnEl.checked) ? "true" : "false");
+      fd.append("include_bar_numbers", incBnEl && incBnEl.checked ? "true" : "false");
       const res = await fetch("/api/sessions", { method: "POST", body: fd });
       let data = {};
       try {

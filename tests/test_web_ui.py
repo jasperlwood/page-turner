@@ -67,7 +67,12 @@ def test_web_2_candidates_api_returns_ranked_feasible_and_infeasible(tmp_path: P
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
 
-    sess = _upload_pdf(client, pdf_path).get_json()
+    with pdf_path.open("rb") as fh:
+        sess = client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name), "include_bar_numbers": "true"},
+            content_type="multipart/form-data",
+        ).get_json()
     cand_resp = client.get(f"/api/sessions/{sess['session_id']}/candidates/1")
     assert cand_resp.status_code == 200
     body = cand_resp.get_json()
@@ -137,7 +142,12 @@ def test_web_4_non_barline_snaps_and_below_90_fix_accepted_with_warning(tmp_path
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
 
-    sess = _upload_pdf(client, pdf_path).get_json()
+    with pdf_path.open("rb") as fh:
+        sess = client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name), "include_bar_numbers": "true"},
+            content_type="multipart/form-data",
+        ).get_json()
     sid = sess["session_id"]
 
     # Typing 4 means the new page starts at bar 4. That bar is inside the 3-6
@@ -184,7 +194,12 @@ def test_web_5_fixing_turns_preserves_locks_scale_and_bar_counts(tmp_path: Path)
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
 
-    sess = _upload_pdf(client, pdf_path).get_json()
+    with pdf_path.open("rb") as fh:
+        sess = client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name), "include_bar_numbers": "true"},
+            content_type="multipart/form-data",
+        ).get_json()
     sid = sess["session_id"]
     cur_t1 = sess["turns"][0]
 
@@ -331,7 +346,12 @@ def test_web_10_checks_and_warnings_present_and_mismatch_blocks_download(tmp_pat
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
 
-    sess = _upload_pdf(client, pdf_path).get_json()
+    with pdf_path.open("rb") as fh:
+        sess = client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name), "include_bar_numbers": "true"},
+            content_type="multipart/form-data",
+        ).get_json()
     sid = sess["session_id"]
     assert isinstance(sess["bar_count_checks"], list) and len(sess["bar_count_checks"]) == 1
     assert isinstance(sess["warnings"], list)
@@ -358,7 +378,12 @@ def test_web_clean_exported_pdf_has_no_footers_or_percentages(tmp_path: Path) ->
     client = app.test_client()
     pdf_path = _make_part1_pdf(tmp_path)
 
-    sess = _upload_pdf(client, pdf_path).get_json()
+    with pdf_path.open("rb") as fh:
+        sess = client.post(
+            "/api/sessions",
+            data={"file": (fh, pdf_path.name), "include_bar_numbers": "true"},
+            content_type="multipart/form-data",
+        ).get_json()
     dl = client.get(f"/api/sessions/{sess['session_id']}/download")
     assert dl.status_code == 200
     assert dl.data.startswith(b"%PDF")
@@ -909,3 +934,25 @@ def test_web_page_start_wording_edges_and_old_sidecar_round_trip(tmp_path: Path)
         (t["movement_index"], t["cut_after_bar"], t["mid_line"]) for t in loaded_body["turns"]
     ]
     assert reloaded["forbidden_turns"] == loaded_body["forbidden_turns"]
+
+
+def test_web_session_toggle_include_bar_numbers_keeps_cache(tmp_path: Path) -> None:
+    """Creating sessions with include_bar_numbers=False and True both succeed without cache invalidation."""
+    from pageturner.cache import compute_config_sha256
+    from pageturner.config import Config
+    from pageturner.web.service import SessionManager
+
+    assert compute_config_sha256(Config(include_bar_numbers=False)) == compute_config_sha256(
+        Config(include_bar_numbers=True)
+    )
+
+    pdf_bytes = _make_part1_pdf(tmp_path).read_bytes()
+    mgr = SessionManager(work_dir=tmp_path / "sessions")
+
+    s_off = mgr.create_session(pdf_bytes, "part1.pdf", include_bar_numbers=False)
+    assert s_off["output_pages"] >= 1
+    assert "candidates" in mgr.get_candidates_for_page(s_off["session_id"], 1)
+
+    s_on = mgr.create_session(pdf_bytes, "part1.pdf", include_bar_numbers=True)
+    assert s_on["output_pages"] >= 1
+    assert "candidates" in mgr.get_candidates_for_page(s_on["session_id"], 1)
