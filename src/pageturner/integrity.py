@@ -39,6 +39,7 @@ class PastedLineRecord:
     music_x_offset: int
     foreign_mask: np.ndarray  # bool mask (src_yb - src_ya, src_xb - src_xa)
     needs_bar_number: bool
+    cut_clear_mask: np.ndarray | None = None
     music_y_offset: int = 0
     bn_point_pt: tuple[float, float] | None = None
     printed_bn_bbox_orig: tuple[float, float, float, float] | None = None
@@ -525,6 +526,8 @@ def _verify_single_line_pixels(
 
     src_patch = orig_page.gray[rec.src_ya : rec.src_yb, rec.src_xa : rec.src_xb]
     keep_mask = ~rec.foreign_mask
+    if rec.cut_clear_mask is not None:
+        keep_mask &= ~rec.cut_clear_mask
     diff_mask = emb_music[keep_mask] != src_patch[keep_mask]
     if diff_mask.any():
         abs_diff = np.abs(
@@ -539,6 +542,12 @@ def _verify_single_line_pixels(
     if rec.foreign_mask.any() and (emb_music[rec.foreign_mask] < 254).any():
         raise ImageIntegrityError(
             f"Non-white foreign-mask residue on output p{out_pg} line {rec.line_index} "
+            f"(orig p{rec.orig_page} S{rec.orig_system})."
+        )
+
+    if rec.cut_clear_mask is not None and rec.cut_clear_mask.any() and (emb_music[rec.cut_clear_mask] < 254).any():
+        raise ImageIntegrityError(
+            f"Non-white cut-clear-mask residue on output p{out_pg} line {rec.line_index} "
             f"(orig p{rec.orig_page} S{rec.orig_system})."
         )
 

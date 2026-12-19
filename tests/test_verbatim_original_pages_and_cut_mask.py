@@ -225,6 +225,8 @@ def test_half_left_next_bar_mask_updates_foreign_mask_and_passes_integrity(tmp_p
     cv2.rectangle(p1.gray, (nx, ny - 6), (nx + 10, ny + 4), 0, -1)
 
     ownership = compute_page_staff_ownership(p1, [sy])
+    # Explicitly mark the detached next-bar ink as owned by this same staff (local_system_index=0)
+    ownership.owner_map[ny - 6 : ny + 5, nx : nx + 11] = 0
     ln_half = LineSlice(
         orig_page=1,
         orig_system=1,
@@ -262,13 +264,16 @@ def test_half_left_next_bar_mask_updates_foreign_mask_and_passes_integrity(tmp_p
         cfg=cfg,
     )
 
-    # Verify the detached next-bar ink was whitened AND recorded in foreign_mask
+    # Verify the detached next-bar ink was whitened and recorded in cut_clear_mask (NOT foreign_mask)
     rel_x = nx - prep.src_xa
     rel_y = ny - prep.src_ya
     patch_crop = prep.crop[rel_y - 4 : rel_y + 2, rel_x + 2 : rel_x + 8]
     patch_fmask = prep.foreign_mask[rel_y - 4 : rel_y + 2, rel_x + 2 : rel_x + 8]
+    assert prep.cut_clear_mask is not None
+    patch_cmask = prep.cut_clear_mask[rel_y - 4 : rel_y + 2, rel_x + 2 : rel_x + 8]
     assert np.all(patch_crop == 255)
-    assert np.all(patch_fmask)
+    assert np.all(patch_cmask)
+    assert not np.any(patch_fmask)
 
     # Full compose_output_pdf + verify_image_integrity must succeed cleanly with zero pixel mismatch
     plan = PagePlan(output_page=1, include_title=False, scale=1.0, system_gap_px=30.0, lines=[ln_half])

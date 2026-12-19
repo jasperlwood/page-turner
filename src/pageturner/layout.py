@@ -52,6 +52,7 @@ class _PreparedCrop:
     music_x_offset: int
     foreign_mask: np.ndarray
     printed_bn_bbox_orig: tuple[float, float, float, float] | None
+    cut_clear_mask: np.ndarray | None = None
     music_y_offset: int = 0
     hdr_orig_page: int | None = None
     hdr_orig_system: int | None = None
@@ -557,9 +558,11 @@ def _compose_line_crop(
             left_non_owned = (owner_sub[mask_y:, :mask_x] != local_k) & (crop[mask_y:, :mask_x] < 245)
             f_mask[mask_y:, :mask_x] |= left_non_owned
         crop[f_mask] = 255
+        cut_clear_mask: np.ndarray | None = None
         if ln.is_half_left:
+            cut_clear_mask = np.zeros(crop.shape, dtype=bool)
             _mask_next_bar_components(
-                crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band, foreign_mask=f_mask
+                crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band, foreign_mask=cut_clear_mask
             )
         return _PreparedCrop(
             ln=ln,
@@ -574,6 +577,7 @@ def _compose_line_crop(
             local_system_index=local_k,
             music_x_offset=0,
             foreign_mask=f_mask,
+            cut_clear_mask=cut_clear_mask,
             printed_bn_bbox_orig=printed_bn_tuple,
         )
 
@@ -662,9 +666,20 @@ def _compose_line_crop(
         own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
     )
     music_crop[music_f_mask] = 255
+    cut_clear_mask: np.ndarray | None = None
     if ln.is_half_left:
+        cut_clear_mask = np.zeros(music_crop.shape, dtype=bool)
         _mask_next_bar_components(
-            music_crop, ya, yb, music_xa, music_xb, ln, cur_slope, x_mid_s, line_band, foreign_mask=music_f_mask
+            music_crop,
+            ya,
+            yb,
+            music_xa,
+            music_xb,
+            ln,
+            cur_slope,
+            x_mid_s,
+            line_band,
+            foreign_mask=cut_clear_mask,
         )
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
@@ -783,6 +798,7 @@ def _compose_line_crop(
         local_system_index=local_k,
         music_x_offset=hdr_w + bridge_w,
         foreign_mask=music_f_mask,
+        cut_clear_mask=cut_clear_mask,
         printed_bn_bbox_orig=None,
         music_y_offset=music_y_offset,
         hdr_orig_page=hdr_sys.orig_page,
@@ -833,6 +849,8 @@ def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
     prep.src_ya = prep.src_ya + delta_m0
     prep.src_yb = prep.src_ya + (delta_m1 - delta_m0)
     prep.foreign_mask = prep.foreign_mask[delta_m0:delta_m1, :]
+    if prep.cut_clear_mask is not None:
+        prep.cut_clear_mask = prep.cut_clear_mask[delta_m0:delta_m1, :]
     prep.music_y_offset = keep_m0 - y_top
 
     if prep.hdr_orig_page is not None:
@@ -1337,6 +1355,7 @@ def compose_output_pdf(
                         music_x_offset=prep.music_x_offset,
                         music_y_offset=prep.music_y_offset,
                         foreign_mask=prep.foreign_mask,
+                        cut_clear_mask=prep.cut_clear_mask,
                         needs_bar_number=bool(ln.needs_bar_number and cfg.include_bar_numbers),
                         is_half_left=ln.is_half_left,
                         start_barline_x_left=ln.start_barline_x_left,
