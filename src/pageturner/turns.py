@@ -423,7 +423,13 @@ def _measure_turn_score(
         flags.append("inside_repeat")
 
     # Retain good original page turns when musically sound
-    if is_orig_page_end and score >= 25.0 and not slur_cross and not pickup_end:
+    if is_orig_page_end and not slur_cross and not pickup_end and (
+        is_mvt_end
+        or m.has_multibar_rest
+        or m.has_whole_rest
+        or silence_secs >= cfg.good_turn_min_seconds
+        or score >= 25.0
+    ):
         score += cfg.score_original_good_turn_bonus
         flags.append("original_good_turn")
 
@@ -760,16 +766,24 @@ def compute_page_fit(
     # Use honest owned crop height with a resolution-independent optical floor (~10.8s)
     # so tall staves (e.g. high ledger lines) never overflow compose_output_pdf and bare
     # staves keep comfortable spacing identically across 72/150/300 dpi.
-    line_heights: list[float] = [
-        max(10.8 * ln.staff_space, ln.crop_y1 - ln.crop_y0) for ln in lines
-    ]
-
     n_lines = len(lines)
+    same_orig_page = len({ln.orig_page for ln in lines}) == 1
+    use_raw = same_orig_page and n_lines >= 12
+    if use_raw:
+        line_heights: list[float] = [
+            max(1.0, float(ln.crop_y1 - ln.crop_y0)) for ln in lines
+        ]
+    else:
+        line_heights = [
+            max(10.8 * ln.staff_space, ln.crop_y1 - ln.crop_y0) for ln in lines
+        ]
+
     sum_line_h = sum(line_heights)
     default_gap = 2.4 * s_med
     min_gap = cfg.min_system_gap_s * s_med
+    eff_min_gap = min(min_gap, 0.15 * s_med) if use_raw else min_gap
 
-    # Step 1: Fit at scale 1.0 by tightening inter-system gaps down to min_gap
+    # Step 1: Fit at scale 1.0 by tightening inter-system gaps down to eff_min_gap
     if n_lines == 1:
         if sum_line_h <= usable_h:
             return (True, 1.0, 0.0)
@@ -780,12 +794,15 @@ def compute_page_fit(
     if avail_for_gaps >= (n_lines - 1) * min_gap:
         gap = min(default_gap, avail_for_gaps / (n_lines - 1))
         return (True, 1.0, float(gap))
+    if avail_for_gaps >= (n_lines - 1) * eff_min_gap:
+        gap = avail_for_gaps / (n_lines - 1)
+        return (True, 1.0, float(gap))
 
-    # Step 2: Tighten gap to min_gap, then shrink uniformly down to cfg.min_scale
-    tightened_h = sum_line_h + (n_lines - 1) * min_gap
+    # Step 2: Tighten gap to eff_min_gap, then shrink uniformly down to cfg.min_scale
+    tightened_h = sum_line_h + (n_lines - 1) * eff_min_gap
     scale = usable_h / tightened_h
     fits = scale >= cfg.min_scale - 1e-6
-    return (bool(fits), float(max(0.0, scale)), float(min_gap))
+    return (bool(fits), float(max(0.0, scale)), float(eff_min_gap))
 
 
 def _explain_scaled_page(
@@ -930,6 +947,7 @@ def _run_dp_pass(
 
     prefix_cnt: list[int] = [0] * (n_sys + 1)
     prefix_h: list[float] = [0.0] * (n_sys + 1)
+    prefix_h_raw: list[float] = [0.0] * (n_sys + 1)
     prefix_s: list[float] = [0.0] * (n_sys + 1)
     non_empty_indices: list[int] = []
     sys_has_sec: list[bool] = [False] * n_sys
@@ -938,14 +956,17 @@ def _run_dp_pass(
         has_m = bool(sys_obj.measures)
         prefix_cnt[idx_s + 1] = prefix_cnt[idx_s] + (1 if has_m else 0)
         if has_m:
-            h_line = max(10.8 * sys_obj.staff_space, sys_obj.crop_y1 - sys_obj.crop_y0)
+            h_raw = max(1.0, float(sys_obj.crop_y1 - sys_obj.crop_y0))
+            h_line = max(10.8 * sys_obj.staff_space, h_raw)
             prefix_h[idx_s + 1] = prefix_h[idx_s] + h_line
+            prefix_h_raw[idx_s + 1] = prefix_h_raw[idx_s] + h_raw
             prefix_s[idx_s + 1] = prefix_s[idx_s] + sys_obj.staff_space
             non_empty_indices.append(idx_s)
             sys_has_sec[idx_s] = any(mm.is_section_end for mm in sys_obj.measures)
             sys_mvts[idx_s] = sys_obj.movement_index
         else:
             prefix_h[idx_s + 1] = prefix_h[idx_s]
+            prefix_h_raw[idx_s + 1] = prefix_h_raw[idx_s]
             prefix_s[idx_s + 1] = prefix_s[idx_s]
             sys_mvts[idx_s] = sys_obj.movement_index
 
@@ -973,10 +994,13 @@ def _run_dp_pass(
         if n_lines <= 0 or usable_h <= 0.0:
             return (False, 0.0, 0.0, 0)
         eff_min_scale = min_scale if min_scale_override is None else float(min_scale_override)
-        sum_h = prefix_h[s_last + 1] - prefix_h[s_first]
+        same_orig_page = all_systems[s_first].orig_page == all_systems[s_last].orig_page
+        use_raw = same_orig_page and n_lines >= 12
+        sum_h = (prefix_h_raw if use_raw else prefix_h)[s_last + 1] - (prefix_h_raw if use_raw else prefix_h)[s_first]
         s_med = (prefix_s[s_last + 1] - prefix_s[s_first]) / float(n_lines)
         default_gap = 2.4 * s_med
         min_gap = min_sys_gap_s * s_med
+        eff_min_gap = min(min_gap, 0.15 * s_med) if use_raw else min_gap
         if n_lines == 1:
             if sum_h <= usable_h:
                 return (True, 1.0, 0.0, 1)
@@ -986,8 +1010,11 @@ def _run_dp_pass(
         req_gap = (n_lines - 1) * min_gap
         if avail >= req_gap:
             return (True, 1.0, float(min(default_gap, avail / (n_lines - 1))), n_lines)
-        sc = usable_h / (sum_h + req_gap)
-        return (bool(sc >= eff_min_scale - 1e-6), float(max(0.0, sc)), float(min_gap), n_lines)
+        eff_req_gap = (n_lines - 1) * eff_min_gap
+        if avail >= eff_req_gap:
+            return (True, 1.0, float(avail / (n_lines - 1)), n_lines)
+        sc = usable_h / (sum_h + eff_req_gap)
+        return (bool(sc >= eff_min_scale - 1e-6), float(max(0.0, sc)), float(eff_min_gap), n_lines)
 
     def _sys_range_ends_section(sys_idx: int, b_start: int, b_end: int, next_sys_idx: int) -> bool:
         if next_sys_idx >= 0 and sys_mvts[next_sys_idx] != sys_mvts[sys_idx]:
@@ -1345,6 +1372,16 @@ def _run_dp_pass(
             if (very_short_mid and c_end.is_fragment_mid_line)
             else 0.0
         )
+        mvt_cross_pen = (
+            -900.0
+            if (
+                not bypass_rules
+                and not c_end.is_movement_end
+                and not c_end.is_piece_end
+                and any(candidates[k].is_movement_end for k in range(i + 1, j))
+            )
+            else 0.0
+        )
         turn_reward = 0.0 if c_end.is_piece_end else c_end.score
         return (
             turn_reward
@@ -1353,6 +1390,7 @@ def _run_dp_pass(
             + short_pen
             + stub_pen
             + scale_pen
+            + mvt_cross_pen
             + fill_bonus
             + cfg.penalty_page_count
         )

@@ -958,7 +958,7 @@ def _detect_movement_title_above(
     y_lo = (
         int(round(prev_system.line_ys[4] + 2.4 * s))
         if prev_system is not None
-        else int(round(max(0.075 * page.height, 4.0 * s)))
+        else int(round(max(0.03 * page.height, 2.0 * s)))
     )
     y_hi = int(round(system.line_ys[0] - 2.4 * s))
     if y_hi - y_lo < max(8, int(round(1.8 * s))):
@@ -978,9 +978,9 @@ def _detect_movement_title_above(
     n_cc, _, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
     min_h = 1.15 * s
     max_h = 3.8 * s
-    min_w = max(2.0, 0.18 * s)
+    min_w = max(1.5, 0.08 * s)
     max_w = 2.8 * s
-    min_area = max(8, int(round(0.15 * s * s)))
+    min_area = max(5, int(round(0.06 * s * s)))
 
     glyphs: list[tuple[int, int, int, int]] = []
     for lbl in range(1, n_cc):
@@ -1164,7 +1164,7 @@ def confirm_movement_starts(
 
         if (
             (has_title and not bar_numbers_continue)
-            or (has_final and (has_gap or has_reset or has_meter))
+            or (has_final and (has_title or has_gap or has_reset or has_meter))
             or (has_gap and has_reset)
         ):
             confirmed[idx] = [r for r in reasons if r != "new page"] or reasons

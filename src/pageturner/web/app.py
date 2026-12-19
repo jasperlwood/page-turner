@@ -39,7 +39,15 @@ def create_app(work_dir: str | Path | None = None, cfg: Config | None = None) ->
         if not raw or not raw.lstrip().startswith(b"%PDF"):
             return (jsonify({"error": "Uploaded file is not a valid PDF."}), 400)
         try:
-            payload = manager.create_session(raw, uploaded.filename)
+            raw_inc_bn = request.form.get("include_bar_numbers")
+            include_bar_numbers = (
+                True
+                if raw_inc_bn is None
+                else raw_inc_bn.strip().lower() not in ("0", "false", "no", "off")
+            )
+            payload = manager.create_session(
+                raw, uploaded.filename, include_bar_numbers=include_bar_numbers
+            )
         except Exception as exc:
             app.logger.exception("Error creating session for %s", uploaded.filename)
             return (jsonify({"error": str(exc)}), 422)

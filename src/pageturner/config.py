@@ -114,7 +114,7 @@ class Config:
     #                       | score_section_end_no_rest (tie)     |   +15.0
     #                       | score_held_note_fermata             |  +120.0
     #                       | score_held_note                     |   +20.0
-    #                       | score_original_good_turn_bonus      |   +14.0
+    #                       | score_original_good_turn_bonus      |   +80.0
     # Turn hazards          | penalty_bad_turn (<1.8s / hazard)   |  -820.0
     #                       | penalty_slur_crossing_turn          |  -220.0
     #                       | penalty_pickup_last_beat            |  -160.0
@@ -172,7 +172,7 @@ class Config:
     score_section_end_no_rest: float = 15.0
     score_held_note_fermata: float = 120.0
     score_held_note: float = 20.0
-    score_original_good_turn_bonus: float = 14.0
+    score_original_good_turn_bonus: float = 80.0
 
     penalty_bad_turn: float = -820.0
     penalty_slur_crossing_turn: float = -220.0
@@ -214,6 +214,9 @@ class Config:
     ownership_page_time_limit_s: float = 45.0  # per-page ownership budget before a one-shot fallback
     counted_bar_numbers_max_printed_frac: float = 0.25
     read_meter_at_plain_barlines: bool = True  # also look for meter changes at ordinary barlines  # below this share of printed numbers => "counted"
+
+    # Output options
+    include_bar_numbers: bool = True
 
     # Reference / diagnostics
     known_clef_names: tuple[str, ...] = field(

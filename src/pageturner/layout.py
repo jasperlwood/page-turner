@@ -1245,7 +1245,7 @@ def compose_output_pdf(
                         music_x_offset=prep.music_x_offset,
                         music_y_offset=prep.music_y_offset,
                         foreign_mask=prep.foreign_mask,
-                        needs_bar_number=ln.needs_bar_number,
+                        needs_bar_number=bool(ln.needs_bar_number and cfg.include_bar_numbers),
                         is_half_left=ln.is_half_left,
                         start_barline_x_left=ln.start_barline_x_left,
                         start_barline_x_right=ln.start_barline_x_right,
@@ -1287,7 +1287,7 @@ def compose_output_pdf(
                         rendered_width=round(disp_w, 2),
                         is_half_left=ln.is_half_left,
                         is_continuation=ln.is_continuation,
-                        added_bar_number=ln.bar_start if ln.needs_bar_number else None,
+                        added_bar_number=ln.bar_start if (ln.needs_bar_number and cfg.include_bar_numbers) else None,
                     )
                 )
                 cur_y_px += disp_h + gap_px
@@ -1319,14 +1319,17 @@ def compose_output_pdf(
                 if dev > max_x_dev_px:
                     max_x_dev_px = dev
 
-            placed_bn_pts = draw_missing_bar_numbers(
-                out_page=out_page,
-                line_positions=line_positions_for_bn,
-                scale=scale,
-                px_per_pt_x=px_per_pt_x,
-                px_per_pt_y=px_per_pt_y,
-                style=bar_num_style,
-            )
+            if cfg.include_bar_numbers:
+                placed_bn_pts = draw_missing_bar_numbers(
+                    out_page=out_page,
+                    line_positions=line_positions_for_bn,
+                    scale=scale,
+                    px_per_pt_x=px_per_pt_x,
+                    px_per_pt_y=px_per_pt_y,
+                    style=bar_num_style,
+                )
+            else:
+                placed_bn_pts = {}
             for idx_l, rec in enumerate(pending_records):
                 rec.bn_point_pt = placed_bn_pts.get(idx_l)
                 pasted_records.append(rec)
@@ -1385,6 +1388,7 @@ def compose_output_pdf(
         px_per_pt_x=px_per_pt_x,
         px_per_pt_y=px_per_pt_y,
         reused_pages=reused_pages,
+        include_bar_numbers=cfg.include_bar_numbers,
     )
     if reused_line_count:
         integrity_summary["verified_lines"] = int(integrity_summary.get("verified_lines", 0)) + reused_line_count

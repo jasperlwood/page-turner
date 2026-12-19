@@ -204,7 +204,12 @@ def _assign_outer_margin_band(
         cx, cy, cw, ch, _ = [int(v) for v in stats[lbl]]
         cy_mid = cy + 0.5 * ch
         if direction < 0 and cy_mid < sys.line_ys[0]:
-            if (cy + ch) <= header_band_ceil or (cy + ch) < sys.line_ys[0] - 4.8 * s:
+            if sys.orig_page == 1 and sys.orig_system == 1 and sys.line_ys[0] > 0.12 * page_h:
+                if (cx + cw) >= sys.staff_x0 - 3.0 * s and cx <= sys.staff_x1 + 3.0 * s:
+                    owner_of_lbl[lbl] = sys_idx
+                else:
+                    owner_of_lbl[lbl] = -1
+            elif (cy + ch) <= header_band_ceil or (cy + ch) < sys.line_ys[0] - 4.8 * s:
                 owner_of_lbl[lbl] = -1
             else:
                 candidates.append(lbl)
