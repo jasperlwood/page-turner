@@ -52,6 +52,7 @@ class _PreparedCrop:
     music_x_offset: int
     foreign_mask: np.ndarray
     printed_bn_bbox_orig: tuple[float, float, float, float] | None
+    cut_clear_mask: np.ndarray | None = None
     music_y_offset: int = 0
     hdr_orig_page: int | None = None
     hdr_orig_system: int | None = None
@@ -386,6 +387,7 @@ def _mask_next_bar_components(
     cur_slope: float,
     x_mid_s: float,
     line_band: int,
+    foreign_mask: np.ndarray | None = None,
 ) -> None:
     """Whiten non-staff ink components lying strictly right of the ending barline (next bar)."""
     if ln.end_barline_kind in ("repeat_start", "repeat_both") or ln.end_barline_x_right <= 0.0:
@@ -407,7 +409,10 @@ def _mask_next_bar_components(
         cx = int(stats[lbl, cv2.CC_STAT_LEFT])
         # Only remove components strictly detached to the right of the barline (not touching bar_rx+1)
         if cx > 0:
-            crop[:, tail_x0:][labels == lbl] = 255
+            comp_mask = labels == lbl
+            crop[:, tail_x0:][comp_mask] = 255
+            if foreign_mask is not None:
+                foreign_mask[:, tail_x0:] |= comp_mask
 
 
 def _edge_col_has_ink(
@@ -553,8 +558,12 @@ def _compose_line_crop(
             left_non_owned = (owner_sub[mask_y:, :mask_x] != local_k) & (crop[mask_y:, :mask_x] < 245)
             f_mask[mask_y:, :mask_x] |= left_non_owned
         crop[f_mask] = 255
+        cut_clear_mask: np.ndarray | None = None
         if ln.is_half_left:
-            _mask_next_bar_components(crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band)
+            cut_clear_mask = np.zeros(crop.shape, dtype=bool)
+            _mask_next_bar_components(
+                crop, ya, yb, xa, xb, ln, cur_slope, x_mid_s, line_band, foreign_mask=cut_clear_mask
+            )
         return _PreparedCrop(
             ln=ln,
             crop=crop,
@@ -568,6 +577,7 @@ def _compose_line_crop(
             local_system_index=local_k,
             music_x_offset=0,
             foreign_mask=f_mask,
+            cut_clear_mask=cut_clear_mask,
             printed_bn_bbox_orig=printed_bn_tuple,
         )
 
@@ -656,8 +666,21 @@ def _compose_line_crop(
         own.owner_map[ya:yb, music_xa:music_xb], local_k, src_page.gray[ya:yb, music_xa:music_xb]
     )
     music_crop[music_f_mask] = 255
+    cut_clear_mask: np.ndarray | None = None
     if ln.is_half_left:
-        _mask_next_bar_components(music_crop, ya, yb, music_xa, music_xb, ln, cur_slope, x_mid_s, line_band)
+        cut_clear_mask = np.zeros(music_crop.shape, dtype=bool)
+        _mask_next_bar_components(
+            music_crop,
+            ya,
+            yb,
+            music_xa,
+            music_xb,
+            ln,
+            cur_slope,
+            x_mid_s,
+            line_band,
+            foreign_mask=cut_clear_mask,
+        )
 
     hdr_sys = find_recent_clef_key_header(ln, systems, page_map)
     hdr_page = page_map[hdr_sys.orig_page]
@@ -775,6 +798,7 @@ def _compose_line_crop(
         local_system_index=local_k,
         music_x_offset=hdr_w + bridge_w,
         foreign_mask=music_f_mask,
+        cut_clear_mask=cut_clear_mask,
         printed_bn_bbox_orig=None,
         music_y_offset=music_y_offset,
         hdr_orig_page=hdr_sys.orig_page,
@@ -825,6 +849,8 @@ def _trim_prepared_whitespace(prep: _PreparedCrop, s: float) -> _PreparedCrop:
     prep.src_ya = prep.src_ya + delta_m0
     prep.src_yb = prep.src_ya + (delta_m1 - delta_m0)
     prep.foreign_mask = prep.foreign_mask[delta_m0:delta_m1, :]
+    if prep.cut_clear_mask is not None:
+        prep.cut_clear_mask = prep.cut_clear_mask[delta_m0:delta_m1, :]
     prep.music_y_offset = keep_m0 - y_top
 
     if prep.hdr_orig_page is not None:
@@ -1010,6 +1036,29 @@ def _page_plan_signature(plan: PagePlan, *, include_footer: bool) -> tuple:
     )
 
 
+def _untouched_orig_page(
+    plan: PagePlan,
+    orig_page_systems: dict[int, list[System]],
+) -> int | None:
+    """Return orig_page if `plan` is a complete, unsplit original page in order, else None."""
+    if not plan.lines or plan.compressed:
+        return None
+    if any(ln.is_half_left or ln.is_continuation for ln in plan.lines):
+        return None
+    orig_pg = plan.lines[0].orig_page
+    if any(ln.orig_page != orig_pg for ln in plan.lines):
+        return None
+    page_syss = [sy for sy in orig_page_systems.get(orig_pg, []) if sy.measures]
+    if not page_syss or len(plan.lines) != len(page_syss):
+        return None
+    for ln, sy in zip(plan.lines, page_syss):
+        if ln.orig_system != sy.orig_system:
+            return None
+        if ln.global_system_index != sy.global_index:
+            return None
+    return orig_pg
+
+
 def compose_output_pdf(
     pages: list[PageImage],
     systems: list[System],
@@ -1089,6 +1138,10 @@ def compose_output_pdf(
     reused_pages: set[int] = set()
     reused_line_count = 0
 
+    orig_page_systems: dict[int, list[System]] = {}
+    for sy in sorted(systems, key=lambda item: (item.orig_page, item.orig_system)):
+        orig_page_systems.setdefault(sy.orig_page, []).append(sy)
+
     try:
         for plan in page_plans:
             cur_sig = _page_plan_signature(plan, include_footer=include_footer)
@@ -1110,6 +1163,63 @@ def compose_output_pdf(
                         flagged_crossings.append(replace(fc_item, output_page=plan.output_page))
                     reused_pages.add(plan.output_page)
                     continue
+
+            untouched_pg = _untouched_orig_page(plan, orig_page_systems)
+            if untouched_pg is not None and untouched_pg in page_map:
+                src_pg = page_map[untouched_pg]
+                out_page = out_doc.new_page(width=page_w_pt, height=page_h_pt)
+                src_rect = pymupdf.Rect(0.0, 0.0, float(page_w_pt), float(page_h_pt))
+                out_page.insert_image(
+                    src_rect,
+                    stream=_gray_to_png_bytes(src_pg.gray),
+                    alpha=0,
+                    keep_proportion=True,
+                )
+                plan.scale = 1.0
+                sx_ratio = page_w_pt / max(1.0, float(src_pg.width))
+                sy_ratio = page_h_pt / max(1.0, float(src_pg.height))
+                fit_scale = min(sx_ratio, sy_ratio)
+                img_w_pt = float(src_pg.width) * fit_scale
+                img_h_pt = float(src_pg.height) * fit_scale
+                off_x_pt = 0.5 * (page_w_pt - img_w_pt)
+                off_y_pt = 0.5 * (page_h_pt - img_h_pt)
+                pg_x0s = [ln.staff_x0 for ln in plan.lines]
+                if pg_x0s:
+                    dev = max(pg_x0s) - min(pg_x0s)
+                    if dev > max_x_dev_px:
+                        max_x_dev_px = dev
+                line_positions_for_bn: list[tuple[LineSlice, float, float]] = []
+                for idx_l, ln in enumerate(plan.lines):
+                    rendered_metrics.append(
+                        RenderedLineMetrics(
+                            output_page=plan.output_page,
+                            line_index=idx_l + 1,
+                            orig_page=ln.orig_page,
+                            orig_system=ln.orig_system,
+                            bar_start=ln.bar_start,
+                            bar_end=ln.bar_end,
+                            rendered_staff_x0=round(ln.staff_x0, 3),
+                            rendered_width=round(max(1.0, ln.staff_x1 - ln.staff_x0), 2),
+                            is_half_left=False,
+                            is_continuation=False,
+                            added_bar_number=ln.bar_start if (ln.needs_bar_number and cfg.include_bar_numbers) else None,
+                        )
+                    )
+                    reused_line_count += 1
+                    out_sx0_px = (off_x_pt + ln.staff_x0 * fit_scale) * px_per_pt_x
+                    out_y0_px = (off_y_pt + ln.line_ys[0] * fit_scale) * px_per_pt_y
+                    line_positions_for_bn.append((ln, out_sx0_px, out_y0_px))
+                if cfg.include_bar_numbers:
+                    draw_missing_bar_numbers(
+                        out_page=out_page,
+                        line_positions=line_positions_for_bn,
+                        scale=1.0,
+                        px_per_pt_x=px_per_pt_x,
+                        px_per_pt_y=px_per_pt_y,
+                        style=bar_num_style,
+                    )
+                reused_pages.add(plan.output_page)
+                continue
 
             out_page = out_doc.new_page(width=page_w_pt, height=page_h_pt)
             scale = plan.scale
@@ -1245,6 +1355,7 @@ def compose_output_pdf(
                         music_x_offset=prep.music_x_offset,
                         music_y_offset=prep.music_y_offset,
                         foreign_mask=prep.foreign_mask,
+                        cut_clear_mask=prep.cut_clear_mask,
                         needs_bar_number=bool(ln.needs_bar_number and cfg.include_bar_numbers),
                         is_half_left=ln.is_half_left,
                         start_barline_x_left=ln.start_barline_x_left,

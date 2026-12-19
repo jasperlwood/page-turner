@@ -747,6 +747,7 @@ def compute_page_fit(
     page_h: float,
     cfg: Config = Config(),
     title_height_px: float = 0.0,
+    all_orig_page_counts: dict[int, int] | None = None,
 ) -> tuple[bool, float, float]:
     """Determine if `lines` fit on an output page (tighten gaps first, then shrink >= min_scale).
 
@@ -767,8 +768,16 @@ def compute_page_fit(
     # so tall staves (e.g. high ledger lines) never overflow compose_output_pdf and bare
     # staves keep comfortable spacing identically across 72/150/300 dpi.
     n_lines = len(lines)
-    same_orig_page = len({ln.orig_page for ln in lines}) == 1
-    use_raw = same_orig_page and n_lines >= 12
+    no_split = all(not ln.is_half_left and not ln.is_continuation for ln in lines)
+    same_orig_page = no_split and len({ln.orig_page for ln in lines}) == 1
+    if (
+        same_orig_page
+        and all_orig_page_counts is not None
+        and n_lines == all_orig_page_counts.get(lines[0].orig_page, -1)
+        and [ln.orig_system for ln in lines] == sorted(ln.orig_system for ln in lines)
+    ):
+        return (True, 1.0, 0.0)
+    use_raw = same_orig_page
     if use_raw:
         line_heights: list[float] = [
             max(1.0, float(ln.crop_y1 - ln.crop_y0)) for ln in lines
@@ -952,10 +961,12 @@ def _run_dp_pass(
     non_empty_indices: list[int] = []
     sys_has_sec: list[bool] = [False] * n_sys
     sys_mvts: list[int] = [0] * n_sys
+    orig_page_cnt: dict[int, int] = {}
     for idx_s, sys_obj in enumerate(all_systems):
         has_m = bool(sys_obj.measures)
         prefix_cnt[idx_s + 1] = prefix_cnt[idx_s] + (1 if has_m else 0)
         if has_m:
+            orig_page_cnt[sys_obj.orig_page] = orig_page_cnt.get(sys_obj.orig_page, 0) + 1
             h_raw = max(1.0, float(sys_obj.crop_y1 - sys_obj.crop_y0))
             h_line = max(10.8 * sys_obj.staff_space, h_raw)
             prefix_h[idx_s + 1] = prefix_h[idx_s] + h_line
@@ -994,8 +1005,13 @@ def _run_dp_pass(
         if n_lines <= 0 or usable_h <= 0.0:
             return (False, 0.0, 0.0, 0)
         eff_min_scale = min_scale if min_scale_override is None else float(min_scale_override)
-        same_orig_page = all_systems[s_first].orig_page == all_systems[s_last].orig_page
-        use_raw = same_orig_page and n_lines >= 12
+        no_split = not (c_start.index > 0 and c_start.mid_line) and not (
+            not c_end.is_piece_end and c_end.mid_line
+        )
+        same_orig_page = no_split and all_systems[s_first].orig_page == all_systems[s_last].orig_page
+        if same_orig_page and n_lines == orig_page_cnt.get(all_systems[s_first].orig_page, -1):
+            return (True, 1.0, 0.0, n_lines)
+        use_raw = same_orig_page
         sum_h = (prefix_h_raw if use_raw else prefix_h)[s_last + 1] - (prefix_h_raw if use_raw else prefix_h)[s_first]
         s_med = (prefix_s[s_last + 1] - prefix_s[s_first]) / float(n_lines)
         default_gap = 2.4 * s_med
@@ -2589,13 +2605,19 @@ def plan_manual_pages(
                 is_piece_end=(pos == n_mvts - 1),
             )
             prev_c = _make_movement_start_candidate(m_syss[0])
+            orig_page_counts: dict[int, int] = {}
+            for _sy in systems:
+                if _sy.measures:
+                    orig_page_counts[_sy.orig_page] = orig_page_counts.get(_sy.orig_page, 0) + 1
             for next_c in cut_cands + [end_c]:
                 slices = _slice_system_span(systems, prev_c, next_c)
                 if not slices:
                     raise ManualTurnError(
                         f"Empty page slice encountered in Movement {m.label} at cut {next_c.cut_after_bar}."
                     )
-                fits, scale, gap_px = compute_page_fit(slices, page_h, cfg, title_height_px=0.0)
+                fits, scale, gap_px = compute_page_fit(
+                    slices, page_h, cfg, title_height_px=0.0, all_orig_page_counts=orig_page_counts
+                )
                 if not fits:
                     raise ManualTurnError(
                         f"Manual turn span in Movement {m.label} (bars {slices[0].bar_start}-"

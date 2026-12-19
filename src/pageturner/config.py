@@ -216,7 +216,7 @@ class Config:
     read_meter_at_plain_barlines: bool = True  # also look for meter changes at ordinary barlines  # below this share of printed numbers => "counted"
 
     # Output options
-    include_bar_numbers: bool = True
+    include_bar_numbers: bool = False
 
     # Reference / diagnostics
     known_clef_names: tuple[str, ...] = field(

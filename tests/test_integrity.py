@@ -171,7 +171,9 @@ def test_tight_crops_preserve_high_notes_and_zero_ghost_halos(tmp_path: Path) ->
     _build_tight_synthetic_part_pdf(pdf_path, dpi=150, num_systems=4, bars_per_system=4)
 
     out_dir = tmp_path / "out_tight"
-    rep = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto")
+    # Use a manual page break after bar 12 so page 1 is re-laid out as 3 sliced strips (S1-S3)
+    # rather than passed through verbatim as an untouched 1-page PDF.
+    rep = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", turns="13", include_bar_numbers=True)
     assert rep["image_integrity"]["pixel_exact"] is True
     assert rep["image_integrity"]["zero_overlaps"] is True
     assert rep["image_integrity"]["zero_foreign_ink"] is True
@@ -183,7 +185,7 @@ def test_tight_crops_preserve_high_notes_and_zero_ghost_halos(tmp_path: Path) ->
     with pymupdf.open(rep["output_pdf"]) as doc:
         p0 = doc[0]
         img_infos = _line_images(p0.get_image_info(xrefs=True))
-        assert len(img_infos) == 4
+        assert len(img_infos) == 3
         imgs = [
             cv2.imdecode(np.frombuffer(doc.extract_image(int(info["xref"]))["image"], np.uint8), cv2.IMREAD_GRAYSCALE)
             for info in img_infos
@@ -220,7 +222,7 @@ def test_every_line_has_bar_number_and_consistent_style(tmp_path: Path) -> None:
     # Part B: Synthetic MuseScore part with a mid-line split -> verify EVERY output line has a bar number
     part2_pdf = tmp_path / "part2_midline.pdf"
     engrave_mscx_to_pdf(SYNTH_DIR / "part2_midline_and_clefs.mscx", part2_pdf, target_dpi=150)
-    rep = run_pipeline(part2_pdf, out_dir=tmp_path / "out_part2", dpi="auto")
+    rep = run_pipeline(part2_pdf, out_dir=tmp_path / "out_part2", dpi="auto", include_bar_numbers=True)
     assert rep["image_integrity"]["all_lines_numbered"] is True
     with pymupdf.open(rep["output_pdf"]) as doc:
         for page in doc:
@@ -466,7 +468,7 @@ def test_midline_continuation_unclipped_clef_continuous_bridge_and_numbered(tmp_
     pdf_path = tmp_path / "part2_cont.pdf"
     engrave_mscx_to_pdf(SYNTH_DIR / "part2_midline_and_clefs.mscx", pdf_path, target_dpi=150)
     out_dir = tmp_path / "out_cont"
-    rep = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", turns="6")
+    rep = run_pipeline(pdf_path, out_dir=out_dir, dpi="auto", turns="6", include_bar_numbers=True)
 
     integ = rep["image_integrity"]
     assert integ["pixel_exact"] is True

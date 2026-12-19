@@ -418,7 +418,7 @@ class SessionManager:
         self,
         pdf_bytes: bytes,
         filename: str | None = None,
-        include_bar_numbers: bool = True,
+        include_bar_numbers: bool = False,
     ) -> dict[str, Any]:
         orig_name, safe_stem = _sanitize_pdf_name(filename)
         session_id = secrets.token_hex(8)

@@ -41,9 +41,9 @@ def create_app(work_dir: str | Path | None = None, cfg: Config | None = None) ->
         try:
             raw_inc_bn = request.form.get("include_bar_numbers")
             include_bar_numbers = (
-                True
+                False
                 if raw_inc_bn is None
-                else raw_inc_bn.strip().lower() not in ("0", "false", "no", "off")
+                else raw_inc_bn.strip().lower() in ("1", "true", "yes", "on")
             )
             payload = manager.create_session(
                 raw, uploaded.filename, include_bar_numbers=include_bar_numbers

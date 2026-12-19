@@ -374,9 +374,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--bar-numbers",
+        action="store_true",
+        help="Stamp missing bar numbers onto output lines.",
+    )
+    parser.add_argument(
         "--no-bar-numbers",
         action="store_true",
-        help="Do not stamp missing bar numbers onto output lines.",
+        help="Do not stamp missing bar numbers onto output lines (default).",
     )
     args = parser.parse_args(argv)
 
@@ -389,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
             min_scale=args.min_scale,
             turns=args.turns,
             fixes=args.fixes,
-            include_bar_numbers=not args.no_bar_numbers,
+            include_bar_numbers=bool(args.bar_numbers and not args.no_bar_numbers),
         )
     except BarCountMismatchError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
